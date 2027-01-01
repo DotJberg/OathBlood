@@ -177,15 +177,21 @@ fn ringing(kind: std.sys.IoKind) -> bool {
     patient(kind) || match std.os.target() { .MacOs => kind is .Other { code: 36 }, .Windows => kind is .Invalid | .Other { code: 103 } | .Other { code: 112 }, _ => kind is .Other { code: 115 } }
 }
 
-/// Reads what has arrived. False once the other side is gone. It stops while `most` bytes wait, so nobody can
-/// fill the memory.
-fn receive(fd: std.os.Fd, mut inbox: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+/// What reading from a line tells about it: it goes on, the other side hung up, or it broke, as a call does that
+/// nobody takes.
+enum Heard { More, Over, Broken }
+
+/// Reads what has arrived. It stops while `most` bytes wait, so nobody can fill the memory.
+fn listen_in(fd: std.os.Fd, mut inbox: std.bytes.Bytes, most: u64) -> Heard needs { std.sys.Net } {
     while inbox.len() < most {
-        let n = try { std.sys.Net.recv_upto(fd, mut inbox, std.num.min(most - inbox.len(), 65536))? } catch { std.sys.IoError { kind, .. } => if patient(kind) { return true } else { 0 } }
-        if n == 0 { return false }
+        let n = try { std.sys.Net.recv_upto(fd, mut inbox, std.num.min(most - inbox.len(), 65536))? } catch { std.sys.IoError { kind, .. } => return if patient(kind) { .More } else { .Broken } }
+        if n == 0 { return .Over }
     }
-    true
+    .More
 }
+
+/// Reads what has arrived. False once the other side is gone.
+fn receive(fd: std.os.Fd, mut inbox: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } { listen_in(fd, mut inbox, most) is .More }
 
 /// Moves bytes between a socket and two buffers without waiting. False once the other side is gone.
 fn trade(socket: i32, mut inbox: std.bytes.Bytes, mut outbox: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net, std.os.Libc } {

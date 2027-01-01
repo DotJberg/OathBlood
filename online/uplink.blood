@@ -136,8 +136,9 @@ pub fn Uplink.pump(move u: Uplink, mut w: Wire, relay: str, now: u64) -> Uplink 
             let _ = known.learn(Address.of(relay))
             // Whoever answered and hung up doesn't want this caller. Whoever can't be reached may be there in a moment.
             if rx.len() == 0 && turned_down(socket) { return call_again(socket, mut w, move known, SILENT, now) }
-            let nothing = std.bytes.Bytes.new()
-            let open = trade(socket, mut rx, mut nothing, GREETING.len() + 2 + LONGEST_CERTIFICATE)
+            let fd = std.os.from_raw(socket)
+            let heard = listen_in(fd, mut rx, GREETING.len() + 2 + LONGEST_CERTIFICATE)
+            let _ = std.os.into_raw(move fd)
             let to = Address.of(relay)
             known.listen(mut w, rx.len() > 0, now)
             match greeted_by(rx, to.mark) {
@@ -148,8 +149,9 @@ pub fn Uplink.pump(move u: Uplink, mut w: Wire, relay: str, now: u64) -> Uplink 
                 }
                 .No => give_up(socket, mut w, move known, if web_page(rx) { LOGIN } else { STRANGER })
                 .Wait => {
-                    if !open { return give_up(socket, mut w, move known, SILENT) }
-                    if now < since + known.patience() { return .Asking { socket, rx, since, known } }
+                    // A Mac may turn the call down only now, after the look above. Reading tells that just once.
+                    if heard is .Over || heard is .Broken && rx.len() > 0 { return give_up(socket, mut w, move known, SILENT) }
+                    if heard is .More && now < since + known.patience() { return .Asking { socket, rx, since, known } }
                     call_again(socket, mut w, move known, SILENT, now)
                 }
             }
