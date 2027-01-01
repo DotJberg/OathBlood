@@ -1,0 +1,52 @@
+namespace rules
+
+test "a view that names a striker or a winner who isn't there is refused" {
+    let m = drawn(.Rout, "..w.")?
+    let _ = m.add(T_FOOT, 0, 0, 0, 0)
+    let v = m.view_for(0, m.board)
+    // The screen looks both up by their number, so a host with a changed game could close a guest's game with them.
+    v.events = [.Struck { by: 9, at: at(2, 0), damage: 1 }]
+    assert refused(m, v)
+    v.events = [.Struck { by: 0, at: at(2, 0), damage: 1 }]
+    assert !refused(m, v)
+    v.over = true
+    v.winner = .Some(5)
+    assert refused(m, v)
+    v.winner = .Some(1)
+    assert !refused(m, v)
+}
+
+test "in a rout among several sides a team that is out doesn't win, whatever its last blow did" {
+    let m = four(.Rout, [0, 1, 2, 3], T_IMP)?
+    m.round = 2
+    m.turn = 1
+    m.jump(0, at(5, 8))
+    m.jump(1, at(6, 8))
+    // The last squad of player 0 falls, and what it bursts into takes its side past the goal.
+    m.squads[0].hp = 1
+    m.score[0] = m.rout_goal() - 1
+    m.act(1, at(6, 8), .Some(.Squad(0)))?
+    assert m.score[0] >= m.rout_goal() && !m.players[0].playing
+    assert !m.over
+    // Nor when the map took its last squad and the round hasn't counted it out yet.
+    let m = four(.Rout, [0, 1, 2, 3], T_IMP)?
+    m.score[0] = m.rout_goal()
+    for i in 0..m.squads.len() { if m.squads[i].owner == 0 { m.squads[i].hp = 0 } }
+    m.settle_evenly(m.shares())
+    assert !m.over
+}
+
+test "a view with impossible health, or two squads in one place, is refused" {
+    let m = drawn(.Rout, "....")?
+    let a = m.add(T_FOOT, 0, 0, 0, 0)
+    let b = m.add(T_FOOT, 1, 2, 0, 0)
+    let v = m.view_for(0, m.board)
+    assert !refused(m, v)
+    v.squads[a].hp = 101
+    assert refused(m, v)
+    v.squads[a].hp = -1
+    assert refused(m, v)
+    v.squads[a].hp = 100
+    v.squads[b].at = at(0, 0)
+    assert refused(m, v)
+}

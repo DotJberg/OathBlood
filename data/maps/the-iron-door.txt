@@ -1,0 +1,34 @@
+# A siege: the first start defends, the keep is its base.
+# mood: sky .46 .46 .54 sun .08 .06 .04 long .3 haze .70 .45 .30 thick .03 lamps 1.5
+name: The Iron Door
+points: 2000
+mode: siege 17
+land: dwarves
+land: orcs 0 0 14 23
+start: 22 4 8 15 27 11
+start: 0 5 5 13 1 11
+story: The dwarves built one door and swore that it would never open for an army. It never did. Everybody comes in through the wall beside it.
+map:
+oooo^^^..ff....ooo^^ooooooooooo
+oo^^^^^..f.....oo^^oooooooooooo
+^^^^....cc.....oo^^ooooooo...oo
+^^...TT.......hh.^^oo#.#..c..oo
+^^..fTT..woo...h....p#.#111..oo
+.....f...woo......v..#.#111.woo
+..........oo..c...v..#3#....11o
+==....c......cc.oo...#...c..11o
+.===.......w....oo...r........o
+...===...S.w....oov.p#..##.##.o
+.....====.........v..#..#....#o
+........==============...=....o
+.....====.........v..#..#....#o
+...===...S.w......v..#..##.##oo
+.===.......w...ooo...r......11o
+==....c......ccooo...#..wc.c11o
+...........o..cooovw.#3#......o
+.....c...w.o......v..#.#222.ooo
+.ff.fff..w.....h....p#.#222..oo
+^^^^v.v.......cc...oo#.#..c..oo
+^^^^....cc.......^^ooooo...oooo
+oo^^.^^..f....ooo^^oooooooooooo
+oooo^^^..ff...oooo^^ooooooooooo

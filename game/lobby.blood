@@ -1,0 +1,688 @@
+namespace game
+
+const DEAF: str = "This computer won't let the game listen for friends."
+const OTHER_VERSION: str = "Someone tried to join with another version. Both need the newest OathBlood."
+
+/// Opens a room, for friends or only for the computer. False if that didn't work.
+fn App.open_table(mut a: App, friends: bool) -> bool needs { std.sys.Net, std.sys.Random, std.sys.Env, std.sys.Fs } {
+    a.notice = ""
+    try {
+        // The units for a match with friends are drawn in the room.
+        let t = online.Table.open(if friends { online.Game { draw: .None, ..a.game() } } else { a.game() }, a.book, a.mine.name, friends, a.relay)?
+        side_with(mut t, a.attacks)
+        if friends {
+            a.recall_last_army()
+            // The room this player had when the game was closed, so the invite they sent still works.
+            a.room = load_room()
+            t.reopen(first_line(a.room))
+            if a.kept_settings() is .Some(k) { t.settle_like(k) }
+        }
+        a.line.table.push(move t)
+        return true
+    } catch {
+        std.sys.IoError { .. } => a.notice = DEAF.clone()
+        std.os.Errno { .. } => a.notice = "This computer has no random numbers to offer."
+    }
+    false
+}
+
+/// In a siege the host attacks or defends as chosen, and whoever sits opposite takes the other side.
+fn side_with(mut t: online.Table, attacks: bool) {
+    if !(t.game.goal is .Siege) || attacks == t.attacks() { return }
+    let places = t.game.board.starts.len()
+    for i in 0..places { if i == 0 || places > 2 { t.swap_team(i) } }
+}
+
+/// The settings of the room that was open when the game was closed.
+fn App.kept_settings(a: App) -> Option<online.Kept> { online.read_kept(second_line(a.room)) }
+
+/// Chooses on the Play screen what the room had that was open when the game was closed.
+fn App.recall_room(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    a.room = load_room()
+    let k = a.kept_settings() ?? return
+    let map = a.boards.find_index({ m => m.name == k.map }) ?? return
+    let game = online.Game { board: a.boards[map].clone(), goal: k.goal, points: k.points, teams: k.teams, horde: k.horde, same: k.same }
+    if !game.sound() { return }
+    a.take_terms(game, k.attacks())
+    a.friends = true
+}
+
+/// Leaves for good: a guest gives up their place, and a host's room closes, so there is nothing to open again.
+fn App.part(mut a: App) needs { std.sys.Net, std.sys.Env, std.sys.Fs } {
+    if a.line.alone() { return }
+    if !a.line.table.is_empty() && !a.room.is_empty() {
+        a.room = ""
+        store_room("")
+    }
+    a.line.leave()
+}
+
+/// The host of a room ends the running match for everyone and is back in the room with them. False without a room.
+fn App.end_for_all(mut a: App) -> bool needs { std.sys.Net, std.sys.Random } {
+    if a.line.table.is_empty() || !a.line.table[0].online() { return false }
+    for t in mut a.line.table { t.call_off() }
+    a.open_again()
+    true
+}
+
+/// The host has seen the result and opens the room for the next match.
+fn App.open_again(mut a: App) needs { std.sys.Net, std.sys.Random } {
+    for t in mut a.line.table { t.again() catch { std.os.Errno { .. } => a.notice = "This computer has no random numbers to offer." } }
+}
+
+/// The host comes back from choosing another map or objective. The room says no when more people and computers are
+/// there than the map has places, and then nothing changes.
+fn App.change_match(mut a: App) {
+    let (game, same, attacks) = (a.game(), a.same, a.attacks)
+    a.notice = ""
+    for t in mut a.line.table {
+        if t.set_game(game) is .Some(why) {
+            a.notice = why
+            return
+        }
+        t.set_same(same)
+        side_with(mut t, attacks)
+    }
+    a.go(.Lobby)
+}
+
+/// Keeps the room going behind every screen but the match. Returns the match when the host starts it.
+fn App.gather(mut a: App) -> Option<Battle> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { rules.Illegal } {
+    if a.resumed is .Some(_) { return std.mem.take(mut a.resumed) }
+    let now = std.sys.Clock.now()
+    let away = a.screen is .Armies | .Draft | .Boxes
+    for t in mut a.line.table {
+        let _ = t.pump(a.book, now)
+        // While the host chooses another match, the choices on the screen are their own.
+        if !(a.screen is .Play) {
+            a.points = t.game.points
+            a.same = t.game.same
+            a.draw = t.game.draw
+        }
+        // A room in the home network has no key, and its settings are kept all the same.
+        if t.online() {
+            let now = t.kept_settings()
+            let room = "${t.kept_room()}\n${if now.is_empty() { second_line(a.room) } else { now }}"
+            if room != a.room {
+                a.room = room
+                store_room(a.room)
+            }
+        }
+    }
+    let lost: Option<str> = .None
+    let coins: i32 = 0
+    let seated = false
+    for g in mut a.line.guest {
+        g.pump(now)
+        // Whoever has seen the result follows the host back into the room.
+        if a.after.is_empty() && g.invited_back() { g.again() }
+        lost = if g.ended is .Some(why) { .Some(online.renamed(why)) } else { .None }
+        coins = g.abandoned_pay()
+        if g.game is .Some(game) {
+            // An army is chosen for the host's map, not for the one this player looked at last.
+            a.map = a.boards.find_index({ m => m.name == game.board.name }) ?? a.map
+            a.points = game.points
+            a.same = game.same
+            a.draw = game.draw
+            seated = !g.over() && !g.aside
+        }
+        if g.started && !g.aside && g.behind() {
+            let b = Battle.new(g.begin(a.book)?, g.player, g.names.clone(), mut a.rng)
+            return .Some(b)
+        }
+    }
+    if !a.line.table.is_empty() || seated { a.line.build(away) }
+    if seated && a.screen is .Join { a.go(.Lobby) }
+    if lost is .Some(why) {
+        a.remember()
+        a.line.hang_up()
+        // Whoever is reading a result reads on. The room is gone, and the way back says so.
+        if !a.after.is_empty() {
+            for f in mut a.after { f.gone = if online.no_match(why) { "The room has closed" } else if why == online.PLACE_CLOSED { "The host closed your place" } else { "The line to the room is gone" } }
+            return .None
+        }
+        a.notice = why.clone()
+        // An invite that leads nowhere any more is no use a second time.
+        if online.no_match(why) { a.code = "" }
+        // Back to where one pastes, with what went wrong.
+        a.friends = true
+        a.go(.Play)
+        if coins > 0 {
+            a.fresh()
+            a.mine.coins += coins
+            a.notice = "$why You earned $coins coins. ${store(a.mine)}"
+        }
+    }
+    .None
+}
+
+/// Calls the host whose invite or code was pasted.
+fn App.call(mut a: App) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    a.slip = Slip {}
+    let .Some(way) = online.way_to(a.code) else {
+        a.notice = online.paste_problem(a.code)
+        return
+    }
+    a.notice = ""
+    a.recall_last_army()
+    try {
+        a.line.guest.push(online.Guest.join(way, a.book, a.mine.name, std.sys.Clock.now())?)
+        a.go(.Join)
+    } catch { std.os.Errno { .. } => a.notice = "This computer has no random numbers to offer." }
+}
+
+/// Waiting: for a host to answer, for the line back into a match, for the others to finish it, or for the host to come back to the room.
+fn App.join(mut a: App, mut kit: Kit) needs { raylib.RL, Lettering, std.sys.Net, std.sys.Clock } {
+    let back = a.header("Friends", mut kit)
+    if a.line.guest.is_empty() { return a.go(.Play) }
+    let hope = a.line.guest[0].hope()
+    let aside = a.line.guest[0].aside && !a.line.guest[0].over()
+    let over = a.line.guest[0].over() || aside
+    let room = Lettering.sheet()
+    let middle = room.w / 2
+    let words = if hope is .Some(ms) { "Calling the host. Your place is kept for ${left_text(ms)}." } else if aside { "The others are still fighting. You are back in the room as soon as they are done, without a code." } else if over { "The host is still reading the result. You are back in the room as soon as they are." } else { "Calling your friend's room." }
+    let at = Area { x: middle - 300, y: room.h / 2 - 160, w: 600, h: 290 }
+    parchment(at)
+    seal(PACT, Area { x: middle - 40, y: at.y - 34, w: 80, h: 80 }, 0, WHITE)
+    carve_centred(if hope is .Some(_) { "Back to your match" } else if aside { "You left the battle" } else if over { "The match is over" } else { "Knocking at the gate" }, middle, at.y + 58, 38, SEPIA)
+    let _ = wrapped_centred(words, middle, at.y + 116, 500, 20, SEPIA)
+    if !(button(Area { x: middle - 100, y: at.y + at.h - 76, w: 200, h: 46 }, if over { "Leave the room" } else { "Back" }, false, true) || back) { return }
+    a.line.back_out()
+    a.notice = ""
+    if hope is .Some(ms) {
+        // Their place is still there.
+        a.offer = .Some(Offer { hosted: false, until: std.sys.Clock.now() + ms * 1_000_000 })
+        a.go(.Menu)
+    } else {
+        a.friends = true
+        a.go(.Play)
+    }
+}
+
+/// The times for a turn that one can choose.
+fn clock_names() -> Vec<str> { [if n == 0 { "Off" } else { "$n s" } for n in online.TIMERS] }
+
+fn timer_text(seconds: u64) -> str { if seconds == 0 { "no clock" } else { "$seconds seconds a turn" } }
+
+/// Who is here, the terms, and the invite for the others. Returns the match when the host starts it.
+fn App.lobby(mut a: App, mut kit: Kit) -> Option<Battle> needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs, std.sys.Net } {
+    let hosting = !a.line.table.is_empty()
+    // After a match a guest is only back in the room when the host is.
+    if !hosting && (a.line.guest[0].over() || a.line.guest[0].aside) {
+        a.go(.Join)
+        return .None
+    }
+    let (game, chairs, seat) = if hosting { (a.line.table[0].game.clone(), a.line.table[0].chairs(), 0u64) } else { (a.line.guest[0].game.clone() ?? a.game(), a.line.guest[0].chairs.clone(), a.line.guest[0].seat) }
+    if a.header("Room", mut kit) {
+        a.part()
+        a.code = ""
+        a.friends = true
+        a.go(.Play)
+        return .None
+    }
+    let all = content(1480)
+    // A small window gives the places what the sides can spare.
+    let side: i32 = if all.w < 1400 { 340 } else { 400 }
+    let left = Area { x: all.x, y: all.y, w: side, h: all.h }
+    map_sheet(game.board, chapter(game.board), true, game.teams || game.goal is .Waves, left)
+    let table = Area { x: left.x + side + 16, y: all.y, w: all.w - 2 * side - 32, h: all.h }
+    panel(table)
+    let x = table.x + 24
+    let w = table.w - 48
+    icon(goal_icon(game.goal), x, table.y + 22, 26, GOLD)
+    carve("${goal_name(game.goal)}, ${game.points} points", x + 36, table.y + 22, 28, PAPER)
+    let waves = if game.goal is .Waves { " ${title(online.level_name(game.horde))} waves." } else { "" }
+    let rows = std.num.max(paragraph("${goal_rule(game.goal, game.board, game.teams, std.num.min(seated(chairs), game.board.starts.len()))}.$waves ${title(timer_text(game.timer))}.${if game.same { " Same units for all." } else { "" }}", x, table.y + 56, w, 16, DIM) + 6, table.y + 90)
+    let bots = [c.level is .Some(_) for c in chairs]
+    for i in 0..chairs.len() { a.chair_row(Area { x, y: rows + i.to_i32() * 62, w, h: 56 }, chairs[i], online.computer_name(bots, i), i, seat, hosting, game) }
+    let y = rows + chairs.len().to_i32() * 62 + 10
+    if hosting { a.terms(game, x, y, w) }
+    let foot = table.y + table.h - 24
+    let missing: Option<str> = if hosting { a.line.table[0].missing() } else { .None }
+    let crowd = online.too_many(chairs, game.board.starts.len()) is .Some(_)
+    let words = if hosting { if missing == .Some(online.NOT_READY) { a.army_words() } else { (missing ?? "").clone() } } else if crowd { "This map has room for ${game.board.starts.len()} and you are ${online.sitting(chairs)}. The host has to pick a bigger map." } else if game.same && game.draw is .None { online.draw_note(a.line.guest[0].redrawn) } else { "The host starts the match when everyone is ready." }
+    // Grows upwards, because the button is right below.
+    let size: i32 = if crowd { 20 } else { 16 }
+    let _ = wrapped_centred(words, x + w / 2, foot - 64 - wrap(words, w, size).len().to_i32() * (size + 4), w, size, if missing is .Some(_) || crowd { GOLD } else { DIM })
+    let right = Area { x: table.x + table.w + 16, y: all.y, w: side, h: all.h }
+    panel(right)
+    let low = right.y + right.h - 24
+    let ready = a.readied()
+    let was = (a.counts.clone(), a.extras)
+    // The recruiters, without giving up the place.
+    if icon_button(Area { x: right.x + 24, y: low - 200, w: side - 48, h: 36 }, I_COIN, "Recruit", false, true) { a.go(.Boxes) }
+    let why = a.army_row(right.x + 24, low - 156, side - 48)
+    let foot_row = Area { x: right.x + 24, y: low - 62, w: side - 48, h: 62 }
+    if ready {
+        well(foot_row)
+        icon(I_CHECK, foot_row.x + 14, foot_row.y + 18, 26, GOOD)
+        // "Army is ready" would run under the button.
+        carve("Ready", foot_row.x + 52, foot_row.y + 20, 22, GOOD)
+        if button(Area { x: foot_row.x + foot_row.w - 124, y: foot_row.y + 11, w: 112, h: 40 }, "Take back", false, true) { a.bring([]) } else if (a.counts.clone(), a.extras) != was { a.bring_army() }
+    } else if big_button(foot_row, "Ready", if why.is_empty() { slight(a.total(), a.points) } else { why }, why.is_empty(), 0.0) { a.bring_army() }
+    if hosting { a.codes(right.x + 24, right.y + 22, side - 48, low - 208) } else { a.guest_notes(right.x + 24, right.y + 22, side - 48) }
+    if !hosting { return .None }
+    if !big_button(Area { x, y: foot - 58, w, h: 58 }, "Start the match", "", missing is .None, 0.0) { return .None }
+    // Without friends it is a match alone, and only one of those can wait.
+    if !a.line.table[0].has_guests() && a.must_ask() { return .None }
+    // A place may have changed in this very frame.
+    let drafts = [a.rival_army(c.level ?? .Normal) for c in a.line.table[0].chairs()]
+    let (m, _) = a.line.table[0].start(a.book, drafts)
+    .Some(host_battle(mut a.line.table[0], move m, mut a.rng))
+}
+
+/// What a person in a place is doing, as everyone in the room reads it.
+fn chair_state(c: online.Chair) -> str {
+    if c.away is .Some(ms) { "connection lost, place kept ${left_text(ms)}" } else if c.reading { "still at the results" } else if c.building { "building an army" } else if c.ready { "ready" } else { "not ready yet" }
+}
+
+/// One place in the room. The host says what a place is that nobody holds, and can close one that somebody holds.
+fn App.chair_row(mut a: App, at: Area, c: online.Chair, bot: str, i: u64, seat: u64, hosting: bool, game: online.Game) needs { raylib.RL, Lettering } {
+    let teams = game.teams && !(game.goal is .Waves)
+    let empty = c.free || c.closed
+    well(at)
+    // Only in a siege is it known before the match who starts where, and so in which colour.
+    fill(Area { w: 5, ..at }, rgb(if empty { EDGE } else if game.goal is .Siege { SIDES[c.team] } else { 0x8a7458 }))
+    icon(if c.human { I_PERSON } else if c.free { I_LINK } else if c.closed { I_LOCK } else { I_GEAR }, at.x + 16, at.y + 14, 28, if empty { ASLEEP } else { PAPER })
+    let right = at.x + at.w - 12
+    if teams && !empty {
+        let side = if !(game.goal is .Siege) { "Team ${c.team + 1}" } else if c.team == rules.ATTACKERS { "Attacks" } else { "Defends" }
+        if button(Area { x: right - 96, y: at.y + 10, w: 96, h: 36 }, side, false, hosting) { a.line.table[0].swap_team(i) }
+        right -= 104
+    }
+    if hosting && !c.human {
+        // Open for a friend, a computer player of one of three levels, or closed.
+        let widths: [i32; 5] = [52, 48, 66, 48, 62]
+        let names: [str; 5] = ["Open", "Easy", "Normal", "Hard", "Closed"]
+        let sitters: [online.Sitter; 5] = [.Open, .Computer(.Easy), .Computer(.Normal), .Computer(.Hard), .Closed]
+        let lit = if c.free { 0u64 } else if c.closed { 4 } else { 1 + place_of(c.level ?? .Normal) }
+        let from = at.x + 52
+        let (mx, my) = mouse()
+        for n in 0..5u64 {
+            let b = Area { x: from, y: at.y + 10, w: widths[n], h: 36 }
+            if n > 0 && n < 4 && b.has(mx, my) { a.tip = a.level_words(level_of(n - 1)) }
+            if button(b, names[n], lit == n, true) && lit != n { a.line.table[0].set_place(i, sitters[n]) }
+            from += widths[n] + 5
+        }
+        return
+    }
+    if hosting && i != seat {
+        if button(Area { x: right - 76, y: at.y + 10, w: 76, h: 36 }, "Remove", false, true) { a.line.table[0].set_place(i, .Closed) }
+        right -= 84
+    }
+    let name = if c.human { c.name.clone() } else if c.free { "Open" } else if c.closed { "Closed" } else { bot.clone() }
+    let state = if c.human { chair_state(c) } else if c.free { "waiting for a friend" } else if c.closed { "nobody plays here" } else { "${online.level_name(c.level ?? .Normal)}, ready" }
+    text(short(name, right - at.x - 58, 20), at.x + 58, at.y + 8, 20, if empty { DIM } else { PAPER })
+    text(short(state, right - at.x - 58, 16), at.x + 58, at.y + 32, 16, if c.away is .Some(_) { GOLD } else if c.ready && !empty { GOOD } else { DIM })
+    // Only your own: what the others bought shows when the match starts.
+    if c.extras != 0 {
+        let names = if rules.chosen(c.extras) is .Some(o) { "${rules.OATHS[o].name}" } else { "" }
+        for n in 0..rules.EXTRAS.len() { if rules.has_extra(c.extras, n) { names.push("${if names.is_empty() { "" } else { ", " }}${rules.EXTRAS[n].name}") } }
+        let from = at.x + 58 + width(state, 16) + 14
+        icon(I_STAR, from, at.y + 32, 16, GOLD)
+        text(short(names, right - 20 - from, 16), from + 20, at.y + 32, 16, GOLD)
+    }
+}
+
+/// Puts the army on the table, for the host to see that we are ready. An army that isn't allowed is taken back
+/// instead, so nobody is ready with one: a match that starts over the limit ends at every guest's check.
+fn App.bring_army(mut a: App) {
+    let army: Vec<u64> = if a.army_problem().is_empty() { a.army() } else { [] }
+    a.bring(army)
+}
+
+/// Whether this player has said in the room that they are ready.
+fn App.readied(a: App) -> bool {
+    for t in a.line.table { return t.chairs()[0].ready }
+    for g in a.line.guest { return g.seat < g.chairs.len() && g.chairs[g.seat].ready }
+    false
+}
+
+/// An empty army takes back what was brought.
+fn App.bring(mut a: App, army: Vec<u64>) {
+    let extras = if army.is_empty() { 0u32 } else { a.extras }
+    for t in mut a.line.table { t.bring_with(army, extras) }
+    for g in mut a.line.guest { g.bring_with(army, extras) }
+}
+
+const CLOCK_RUNS: str = "Off\nOnly when you play alone. Among friends the clock always runs, so nobody has to wait for someone who is away."
+
+/// The army size and the turn time, for the host to choose, and the way to everything else about the match.
+fn App.terms(mut a: App, game: online.Game, x: i32, y: i32, w: i32) needs { raylib.RL, Lettering } {
+    let size = size_row(game.board, game.points, Area { x, y, w: w - 8 - SAME, h: 38 })
+    if size != game.points { a.line.table[0].set_points(size) }
+    if a.same_switch(Area { x: x + w - SAME, y, w: SAME, h: 38 }) { a.line.table[0].set_same(!a.same) }
+    text("Turn time", x, y + 53, 20, PAPER)
+    // Among people there is always a clock, or one who does nothing would hold up all the others.
+    let off: u64 = if a.line.table[0].has_guests() { 1 } else { 0 }
+    let now = online.TIMERS.find_index({ n => n == game.timer }) ?? 0
+    let picked = choices_from(off, Area { x: x + 110, y: y + 44, w: w - 110, h: 38 }, clock_names(), now)
+    if picked != now { a.line.table[0].set_timer(online.TIMERS[picked]) }
+    let (mx, my) = mouse()
+    if off == 1 && (Area { x: x + 110, y: y + 44, w: (w - 110) / online.TIMERS.len().to_i32(), h: 38 }).has(mx, my) { a.tip = CLOCK_RUNS }
+    // The map, the objective and the sides are chosen where they always are. Everybody keeps their place meanwhile.
+    if icon_button(Area { x, y: y + 88, w, h: 38 }, I_PENCIL, "Change map or rules", false, true) {
+        a.take_terms(game, a.line.table[0].attacks())
+        a.friends = true
+        a.notice = ""
+        a.go(.Play)
+    }
+}
+
+/// What a guest should know while waiting.
+fn App.guest_notes(a: App, x: i32, y: i32, w: i32) needs { raylib.RL, Lettering } {
+    let g = a.line.guest[0]
+    if g.hope() is .Some(ms) {
+        carve("Connection lost", x, y, 28, GOLD)
+        let _ = paragraph("Calling the host. Your place is kept for ${left_text(ms)}.", x, y + 40, w, 20, PAPER)
+        return
+    }
+    carve("You are in", x, y, 28, GOLD)
+    let below = if a.readied() { paragraph("You are ready. You can still change your army until the match starts.", x, y + 40, w, 20, PAPER) } else { paragraph("${if g.unfit { "The host changed the match. " } else { "" }}${a.army_words()}.", x, y + 40, w, 20, if g.unfit { GOLD } else { PAPER }) }
+    if !g.server().is_empty() { let _ = paragraph("The server keeps a record of each match for 15 days.", x, below + 10, w, 16, DIM) }
+}
+
+/// What whoever isn't ready has to do about their army.
+fn App.army_words(a: App) -> str {
+    let why = a.army_problem()
+    if a.spent() == 0 { "Choose an army, then click Ready" } else if why.is_empty() { "Your army is chosen. Click Ready to play with it" } else { "${title(why)}. Change your army, then click Ready" }
+}
+
+/// "3rd", as in "3rd try".
+fn nth(n: u64) -> str { "$n${if n % 100 >= 11 && n % 100 <= 13 { "th" } else if n % 10 == 1 { "st" } else if n % 10 == 2 { "nd" } else if n % 10 == 3 { "rd" } else { "th" }}" }
+
+/// What to expect from Windows the first time the game listens for friends, or nothing on other systems.
+fn firewall_note() -> str { if std.os.target() is .Windows { " Windows asks once whether OathBlood may use the network: choose Allow, or friends at home can't join." } else { "" } }
+
+/// How the others get here. Nothing is drawn below `foot`.
+fn App.codes(mut a: App, x: i32, y: i32, w: i32, foot: i32) needs { std.sys.Env, raylib.RL, Lettering, std.sys.Net } {
+    let t = a.line.table[0]
+    let wish: Option<bool> = .None
+    let (home, change) = (false, false)
+    let offer = if a.notice == DEAF { DEAF.clone() } else { "Friends in your home network can also join without the server.${firewall_note()}" }
+    let below = y
+    carve("Invite friends", x, below, 28, GOLD)
+    below += 40
+    if !a.relay.is_empty() {
+        if t.code.is_empty() {
+            let fault = if t.given_up() { online.fault(t.post.why) } else { "" }
+            icon(if fault.is_empty() { I_HOURGLASS } else { I_WARN }, x, below, 24, GOLD)
+            carve(if fault.is_empty() { "Calling the server" } else { fault }, x + 34, below, 22, GOLD)
+            // What is known, what happens next, and a way to stop it. Only a computer without any network hears about its own.
+            let (calls, wait) = t.calls()
+            let why = if online.my_addresses().is_empty() { "This computer has no network." } else { online.renamed(t.trouble()).replace(" under Play > Friends > Server", "") }
+            let next = if t.given_up() { "" } else if t.stopped() { "Stopped." } else { "Trying again in $wait s (${nth(calls + 1)} try)." }
+            // The message stays while the next call is under way, which is most of the time.
+            // Beside the codes for home a line has to do.
+            let says = if t.at_home() && !t.given_up() && t.unreached() { if t.stopped() { "Stopped calling the server." } else { "The server isn't answering. Trying again." } } else if t.trouble().is_empty() { if t.stopped() { next } else { "It gives you an invite for your friends." } } else { "$why $next" }
+            // A long reason is written smaller, so the button for home stays above `foot`.
+            let note = if t.other_version { 12 + high(OTHER_VERSION, w, 16) } else { 0 }
+            let rest = 60 + if t.unreached() { 12 + high(offer, w, 16) + 46 + note } else { 0 }
+            let size = if t.at_home() || below + 32 + high(says, w, 20) + rest > foot { 16 } else { 20 }
+            below = paragraph(says, x, below + 32, w, size, PAPER) + 8
+            if t.given_up() {
+                change = button(Area { x, y: below, w: 200, h: 38 }, "Change the server", false, true)
+                below += 46
+            } else if calls > 0 || t.stopped() {
+                if button(Area { x, y: below, w: 150, h: 38 }, if t.stopped() { "Try again" } else { "Stop" }, false, true) { wish = .Some(!t.stopped()) }
+                below += 46
+            }
+            below += 6
+        } else {
+            let fresh = a.now - a.copied < 4.0
+            if icon_button(Area { x, y: below, w, h: 46 }, if fresh { I_CHECK } else { I_COPY }, if fresh { "Copied" } else { "Invite" }, fresh, true) {
+                copy(t.invite())
+                a.copied = a.now
+            }
+            below = paragraph(if fresh { "Now paste it to your friend, in a chat or a mail." } else if t.other_version { OTHER_VERSION } else { "Copies an invite to send to your friends. It opens this room and nothing else, and works at home too." }, x, below + 54, w, 16, if t.other_version && !fresh { GOLD } else { PAPER }) + 4
+            below = paragraph("The server keeps a record of each match for 15 days.", x, below, w, 16, DIM) + 12
+        }
+        // Friends at home need no server. But the game only listens for them when the host says so.
+        if t.at_home() || t.unreached() {
+            fill(Area { x, y: below, w, h: 1 }, rgb(0x8a7458))
+            below += 12
+        }
+        if t.unreached() && !t.at_home() {
+            below = paragraph(offer, x, below, w, 16, if a.notice == DEAF { GOLD } else { PAPER }) + 8
+            home = button(Area { x, y: below, w, h: 38 }, "Open the room at home", false, true)
+            below += 50
+        }
+    }
+    // Without a server the way to one is right here.
+    let none = a.relay.is_empty()
+    if t.at_home() { a.home_codes(x, below, w, if none { foot - 72 } else { foot }) } else { let _ = a.version_note(x, below, w, foot) }
+    if none {
+        text("For friends elsewhere you need a server.", x, foot - 66, 16, PAPER)
+        change = button(Area { x, y: foot - 42, w: 170, h: 36 }, "Set a server", false, true)
+    }
+    if change { a.open_server() }
+    if home { a.line.table[0].open_at_home() catch { std.sys.IoError { .. } => a.notice = DEAF.clone() } }
+    if wish is .Some(stop) { a.line.table[0].stop_calls(stop) }
+}
+
+/// Says that someone's game doesn't fit, if there is room above `foot`. Beside an invite it stands there already.
+fn App.version_note(a: App, x: i32, y: i32, w: i32, foot: i32) -> i32 needs { raylib.RL, Lettering } {
+    let t = a.line.table[0]
+    if t.other_version && t.code.is_empty() && y + high(OTHER_VERSION, w, 16) <= foot { paragraph(OTHER_VERSION, x, y, w, 16, GOLD) + 10 } else { y }
+}
+
+/// The codes for friends in the home network. The others are for when the first doesn't work.
+fn App.home_codes(mut a: App, x: i32, y: i32, w: i32, foot: i32) needs { raylib.RL, Lettering, std.sys.Net } {
+    let t = a.line.table[0]
+    let addresses = online.my_addresses()
+    let says = "Friends in your home network can join with one of these codes."
+    let below = y + high(says, w, 16) + 6
+    if addresses.is_empty() { text("This computer isn't on a network.", x, below, 20, GOLD) }
+    below = a.version_note(x, below, w, foot - 90)
+    // As many codes as there is room for: three at most, and one beside an invite in the smallest window.
+    let shown: i32 = 0
+    for i in 0..if a.more_codes { std.num.min(addresses.len(), 3) } else { std.num.min(addresses.len(), 1) } {
+        if i > 0 && below + 80 > foot { break }
+        shown += 1
+        code_strip(Area { x, y: below, w, h: 58 }, online.code_of(addresses[i], t.port))
+        if a.more_codes { text("through ${addresses[i].text()}", x + 4, below + 61, 16, DIM) }
+        below += if a.more_codes { 88 } else { 66 }
+    }
+    if addresses.len() > 1 && !a.more_codes && button(Area { x, y: below, w: 170, h: 34 }, "Doesn't work?", false, true) { a.more_codes = true }
+    // Above the codes, but written last: only now it is known how many there are.
+    let _ = paragraph(if shown > 1 { says } else { says.replace("one of these codes", "this code") }, x, y, w, 16, PAPER)
+}
+
+/// A code to read out, on a strip of parchment, with a button to copy it.
+fn code_strip(at: Area, code: str) needs { raylib.RL, Lettering } {
+    cover(Lettering.paints().vellum, at, WHITE)
+    outline(at, 1, rgb(FADED))
+    carve(code, at.x + 16, at.y + 12, 38, BLOOD)
+    if icon_button(Area { x: at.x + at.w - 54, y: at.y + 8, w: 46, h: 42 }, I_COPY, "", false, true) { copy(code) }
+}
+
+test "tries are counted the way people say them" {
+    assert [nth(n) for n in [1u64, 2, 3, 4, 11, 12, 13, 21, 102]] == ["1st", "2nd", "3rd", "4th", "11th", "12th", "13th", "21st", "102nd"]
+}
+
+test "whoever goes back while the host lets them in leaves no place behind, and can come again" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("back")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            assert a.open_table(true)
+            for _ in 0..3u64 {
+                let line = Line { guest: [online.Guest.join(.Near { ip: 0x7f000001, port: a.line.table[0].port }, a.book, "Ada", std.sys.Clock.now())?] }
+                // The host has given them a place, and they have not read the answer yet.
+                for _ in 0..2000u64 {
+                    if a.line.table[0].chairs().any({ c => c.name == "Ada" }) { break }
+                    line.guest[0].pump(std.sys.Clock.now())
+                    let _ = a.line.table[0].pump(a.book, std.sys.Clock.now())
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+                assert a.line.table[0].chairs().any({ c => c.name == "Ada" })
+                line.back_out()
+                line.hang_up()
+                for _ in 0..2000u64 {
+                    if !a.line.table[0].chairs().any({ c => c.name == "Ada" }) { break }
+                    let _ = a.line.table[0].pump(a.book, std.sys.Clock.now())
+                    std.sys.Clock.sleep(std.time.millis(1))
+                }
+                assert !a.line.table[0].chairs().any({ c => c.name == "Ada" })
+            }
+            a.part()
+            a.line.hang_up()
+        }
+    }
+}
+
+test "the room: its places in words, the match changed from the Play screen, an army built meanwhile, and the room kept until the host leaves" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("room")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let c = online.Chair { name: "Ann", human: true, free: false, ready: false, team: 0, extras: 0 }
+            assert chair_state(c) == "not ready yet" && chair_state(online.Chair { building: true, ..c.clone() }) == "building an army" && chair_state(online.Chair { reading: true, ..c.clone() }) == "still at the results"
+            assert chair_state(online.Chair { away: .Some(65_000), ..c.clone() }) == "connection lost, place kept 1:05" && chair_state(online.Chair { ready: true, ..c }) == "ready"
+            let a = load()?
+            // The room this player had is asked for again, and stays in its file while the room is open.
+            store_room("ABC-DEF key")
+            a.goal = .Shrines
+            assert a.open_table(true) && a.line.table[0].game.goal is .Shrines && a.room == "ABC-DEF key" && a.line.table[0].kept_room() == a.room
+            let _ = a.gather()?
+            assert first_line(load_room()) == "ABC-DEF key" && !a.line.table[0].chairs()[0].building
+            // On the army screen the others read that, and back in the room they don't.
+            a.screen = .Armies
+            let _ = a.gather()?
+            assert a.line.table[0].chairs()[0].building && a.home() == .Lobby
+            a.screen = .Lobby
+            let _ = a.gather()?
+            assert !a.line.table[0].chairs()[0].building
+            // Another map and objective, chosen where they always are. The room has them when the host says so, and not before.
+            let was = a.line.table[0].game.board.name.clone()
+            a.screen = .Play
+            let four = a.boards.find_index({ b => b.starts.len() == 4 && b.name != was && b.mode(.Rout) is .Some(_) }) ?? return assert false
+            a.choose_map(four)
+            a.goal = .Rout
+            let _ = a.gather()?
+            assert a.line.table[0].game.board.name == was && a.points == a.boards[four].points
+            a.change_match()
+            assert a.screen == .Lobby && a.notice.is_empty() && a.line.table[0].game.board.name == a.boards[four].name && a.line.table[0].game.goal is .Rout && a.line.table[0].chairs().len() == 4
+            // The game is closed and opened again: the choices are those of the room, and so are its time and its places.
+            for t in mut a.line.table {
+                t.set_same(true)
+                t.set_timer(60)
+                t.set_place(1, .Closed)
+                t.set_place(2, .Computer(.Hard))
+                t.swap_team(0)
+            }
+            let _ = a.gather()?
+            let room = a.line.table[0].chairs()
+            let again = load()?
+            again.recall_room()
+            assert again.friends && again.same && again.goal is .Rout && again.points == a.points && again.boards[again.map].name == a.boards[four].name
+            assert again.open_table(true)
+            assert again.line.table[0].kept_settings() == a.line.table[0].kept_settings() && again.line.table[0].game.timer == 60 && first_line(again.room) == "ABC-DEF key"
+            assert [(c.closed, c.level, c.team) for c in again.line.table[0].chairs()] == [(c.closed, c.level, c.team) for c in room]
+            again.line.hang_up()
+            // Leaving on purpose closes the room, so nothing is kept to open it again.
+            a.part()
+            assert load_room().is_empty() && a.room.is_empty()
+            a.line.hang_up()
+            assert a.home() == .Menu
+        }
+    }
+}
+
+test "ready, then Random: the new army is brought, and one over the limit is taken back" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("lobby")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            for u in a.book.units { a.mine.owned.insert(u.id.clone(), 9) }
+            assert a.open_table(false)
+            a.random_army()
+            a.bring_army()
+            let first = a.army()
+            assert a.line.table[0].chairs()[0].ready && a.line.table[0].chairs()[0].extras == a.extras
+            // Random again while ready: the old extras don't stay with the new squads.
+            a.extras = rules.EXTRA_BANNER | rules.EXTRA_OATH
+            a.random_army()
+            a.bring_army()
+            assert a.army_problem().is_empty() && a.line.table[0].chairs()[0].ready && a.line.table[0].chairs()[0].extras == a.extras
+            assert a.spent() + rules.extras_cost(a.extras) <= a.points && (a.army() != first || a.army().len() < 3)
+            // Extras for more points than are left: nobody is ready with that.
+            a.extras = rules.EXTRA_BANNER | rules.EXTRA_OATH | rules.EXTRA_SHIELDS
+            a.bring_army()
+            assert !a.army_problem().is_empty() && !a.line.table[0].chairs()[0].ready && a.line.table[0].chairs()[0].extras == 0
+            a.line.hang_up()
+        }
+    }
+}
+
+test "a guest chooses an army for the host's map, whatever map their own game had open" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("guest")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            for u in a.book.units { a.mine.owned.insert(u.id.clone(), 9) }
+            a.map = a.boards.find_index({ b => b.name == "The Long Peace" }) ?? return assert false
+            a.points = 750
+            let game = a.game()
+            a.map = a.boards.find_index({ b => b.name == "First Landing" }) ?? return assert false
+            a.points = 500
+            a.code = "127.0.0.1"
+            a.call()
+            assert a.line.guest.len() == 1
+            a.line.guest[0].game = .Some(game)
+            a.screen = .Lobby
+            let _ = a.gather()?
+            a.random_army()
+            assert a.board().name == "The Long Peace" && a.points == 750 && a.army_problem().is_empty()
+            a.line.hang_up()
+        }
+    }
+}
+
+test "after a match the army is still chosen, and being ready is a click of its own" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("lobby")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            for u in a.book.units { a.mine.owned.insert(u.id.clone(), 9) }
+            assert a.open_table(false)
+            a.go(.Lobby)
+            a.random_army()
+            let army = a.army()
+            // Chosen, and still not ready.
+            a.draft()
+            a.drafted()
+            assert a.screen == .Lobby && !a.readied()
+            a.bring_army()
+            assert a.readied()
+            // Whoever is ready and chooses another stays ready, with that one.
+            a.draft()
+            a.random_army()
+            army = a.army()
+            a.drafted()
+            assert a.readied()
+            for t in mut a.line.table {
+                t.set_place(1, .Computer(.Easy))
+                let drafts = [army.clone() for _ in t.chairs()]
+                let _ = t.start(a.book, drafts)
+                t.call_off()
+            }
+            a.open_again()
+            let _ = a.gather()?
+            a.fresh_units()
+            assert !a.readied() && a.army() == army && a.army_problem().is_empty()
+            // The room asks for a click, not for an army.
+            assert a.line.table[0].missing() == .Some(online.NOT_READY) && a.army_words() == "Your army is chosen. Click Ready to play with it"
+            a.bring_army()
+            assert a.readied()
+            // In a smaller match it doesn't fit, so nobody is ready with it.
+            a.bring([])
+            a.points = 100
+            a.bring_army()
+            assert !a.army_problem().is_empty() && !a.readied()
+            assert a.army_words() == "Your army is ${a.total() - 100} points too big. Change your army, then click Ready"
+            a.start_fresh()
+            assert a.army_words() == online.NOT_READY
+            a.line.hang_up()
+        }
+    }
+}

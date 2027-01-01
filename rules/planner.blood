@@ -1,0 +1,569 @@
+namespace rules
+
+// How a hard computer player thinks a go through. It makes a trial match of what its team knows, plays in it the next
+// goes of the table, its own squads in some order and quick opponents in between, and sees how well off that leaves it.
+// So it finds out which squad has to go now, because the enemy answers after every one. It plays that go, looks at what
+// really happened, and thinks again, from what it had planned.
+
+/// How many ways to go on it tries out in one go.
+const TRIALS: i32 = 400
+/// How many orders it may weigh for that, so that a go in a large battle takes no longer. A count and not a clock: the
+/// same match has to come out the same on every computer.
+const WORK: i32 = 5000
+/// How many goes a trial looks ahead for each side, so that everyone's answers are in it.
+const AHEAD: i32 = 3
+/// With fewer goes than this left in a round, a trial goes on to the end of the next one.
+const ROUND_ENDS: i32 = 5
+/// Rounds it reckons with a squad it has lost sight of where it last saw it.
+const REMEMBERS: i32 = 2
+
+/// What decides the match outweighs everything on the board.
+const WON: i64 = 100_000_000
+
+/// The go of one squad: its order, and where it walks on to after its blow.
+@derive(Copy, Eq, std.Json)
+struct Step { squad: u64, to: Spot, target: Option<Target>, rest: Option<Spot> = .None }
+
+/// A go being thought out.
+struct Search {
+    /// The match as far as its team knows it.
+    base: Match
+    me: u64
+    team: u64
+    mind: Mind
+    best: Vec<Step> = []
+    worth: i64 = -1_000_000_000
+    /// Trials left, and orders it may still weigh in them.
+    left: i32
+    work: i32 = WORK
+    /// Its squads that haven't been tried as the one that goes now, the most urgent last, and how well the others did.
+    untried: Vec<u64> = []
+    openers: Vec<(i64, u64)> = []
+    /// For each of its squads, how far every tile is from where it is going.
+    fields: Vec<Vec<i32>>
+    /// And how far every tile is from each shrine, on foot.
+    roads: Vec<Vec<i32>>
+    /// For each of its squads, the wall it has to break to get there, and the health that has now.
+    gates: Vec<Option<(Spot, i32)>>
+    outlook: Outlook
+    /// Whoever answers, one for each player.
+    foes: Vec<Bot>
+    tilt: Vec<i64>
+    /// What is in sight from where, handed from one trial to the next.
+    views: Views
+    /// How many goes a trial plays, and how many this one has played.
+    span: i32
+    /// The round at whose end every trial is judged, so that all of them are compared at the same moment.
+    until: i32
+    gone: i32 = 0
+    /// What the others would do, by what they have around them.
+    intents: Map<u64, Intent>
+}
+
+/// Notes where everyone it sees is. Whoever fell before its eyes, or left with their army, is gone.
+fn Bot.note(mut b: Bot, m: Match, team: u64) {
+    let known = m.known_to(team)
+    if b.memory.is_empty() {
+        b.memory = m.squads.clone()
+        b.noted = Vec.filled(m.squads.len(), 0)
+    }
+    for i in 0..known.len() {
+        if known[i] {
+            b.memory[i] = m.squads[i]
+            b.noted[i] = m.round
+        } else if m.mourned.contains((i, team)) || !m.players[m.squads[i].owner].playing {
+            b.memory[i].hp = 0
+            b.noted[i] = m.round
+        }
+    }
+}
+
+/// A trial match from what `team` knows: no hidden squads but those it remembers, and none of the luck to come.
+fn Bot.imagine(b: Bot, m: Match, team: u64) -> Match {
+    let known = m.known_to(team)
+    let d = m.clone()
+    d.orders.clear()
+    d.events.clear()
+    d.board.story = ""
+    // Everyone knows that more waves come, but not who.
+    d.waves = Vec.filled(m.waves.len(), 0)
+    d.steady = true
+    d.mourned = Set.new()
+    // What the others heard is their secret.
+    d.rumours = [r for r in m.rumours if r.team == team]
+    d.forget(team, known)
+    // Spores nobody has seen aren't in the trial, so everyone may know of those that are.
+    for t in 0..d.board.tiles.len() { d.board.tiles[t] = Tile { spores: m.knows_spores(team, t), ..d.board.tiles[t] } }
+    d.spored = Vec.filled(m.spored.len(), true)
+    d.unseen = [if m.players[p].team == team || !m.players[p].playing { 0 } else if m.horde(p) { m.come() } else { m.players[p].brought } for p in 0..m.players.len()]
+    for i in 0..d.squads.len() {
+        let s = m.squads[i]
+        if m.players[s.owner].team == team { continue }
+        if b.noted[i] == 0 { continue }
+        d.unseen[s.owner] -= m.stats[s.kind].cost
+        if known[i] || b.memory[i].hp == 0 { continue }
+        let old = b.memory[i]
+        let u = m.stats[old.kind]
+        // It is still there for all anyone knows, unless its tile is in plain sight.
+        let ghost = Squad { hunted: 0, placed: 0, fresh: 0, done: false, ..old }
+        d.squads[i] = ghost
+        let gone = m.round - b.noted[i] > REMEMBERS || d.sees(team, i) || d.squad_at(old.at) is .Some(_) || !m.stands(u, old.at)
+        if gone {
+            d.squads[i].hp = 0
+            d.unseen[s.owner] += u.cost * old.hp / u.hp
+        } else {
+            d.set_at(old.at, i.to_i32())
+        }
+    }
+    for i in 0..d.squads.len() {
+        // Only whoever fell before its eyes is known to be dead, and can be raised.
+        if d.squads[i].hp == 0 && d.team_of(i) != team && (b.noted[i] == 0 || b.memory[i].hp > 0) { d.squads[i].lost = -1 }
+    }
+    for p in 0..d.unseen.len() { d.guess(p, team) }
+    for p in 0..d.unseen.len() { d.unseen[p] = std.num.max(d.unseen[p], 0) }
+    for t in 0..d.score.len() { if t != team { d.relook(t) } }
+    d
+}
+
+/// Squads for the points it can't place, of any kind, where that army could have got to and nobody has looked:
+/// near the rest of it, or on the way from its start to the middle.
+fn Match.guess(mut d: Match, p: u64, team: u64) {
+    let seen = [i for i in 0..d.squads.len() if d.squads[i].owner == p && d.squads[i].hp > 0]
+    // A wave nobody has seen yet could be anywhere.
+    if d.unseen[p] < CHEAP || d.horde(p) && seen.is_empty() { return }
+    let base = d.board.starts[d.players[p].start].base
+    let from = base
+    if seen.is_empty() {
+        // An army goes about four tiles in a turn.
+        let middle = Spot { x: d.board.w / 2, y: d.board.h / 2 }
+        let way = std.num.max(base.steps_to(middle), 1)
+        let gone = std.num.min((d.round - 1) * PACE, way * 3 / 4)
+        from = Spot { x: base.x + (middle.x - base.x) * gone / way, y: base.y + (middle.y - base.y) * gone / way }
+    } else {
+        let (x, y) = (0i32, 0i32)
+        for i in seen { x += d.squads[i].at.x; y += d.squads[i].at.y }
+        let n = seen.len().to_i32()
+        from = Spot { x: x / n, y: y / n }
+    }
+    // The same guess all turn.
+    let rng = std.rand.seeded(std.rand.splitmix_word(d.round.to_u64(), p))
+    // Not on a base either, because its owner always knows who stands there.
+    let free = [t for t in 0..d.board.tiles.len() if !d.sees_tile(team, t.to_i32() % d.board.w, t.to_i32() / d.board.w) && d.board.starts.find_index({ z => d.board.tile_index(z.base.x, z.base.y) == t }) is .None]
+    rng.shuffle(mut free)
+    let places = [d.board.spot(t * FLOORS.to_u64()) for t in free]
+    places.sort_by { a, b => a.steps_to(from).cmp(b.steps_to(from)) }
+    for _ in 0..40u64 {
+        let kind = rng.below(d.stats.len())
+        let u = d.stats[kind]
+        if u.cost > d.unseen[p] || u.cost > heaviest(d.players[p].brought) || u.has(STEALTH) { continue }
+        let .Some(at) = d.first_free(places, kind) else { return }
+        d.set_at(at, d.squads.len().to_i32())
+        d.squads.push(Squad { kind, owner: p, at, hp: u.hp, shield: u.soak() })
+        // Some would be seen there after all: a flyer above a wall, or someone at a window.
+        if d.sees(team, d.squads.len() - 1) {
+            d.set_at(at, -1)
+            d.squads[d.squads.len() - 1].hp = 0
+            continue
+        }
+        d.unseen[p] -= u.cost
+        if d.unseen[p] < CHEAP { return }
+    }
+}
+
+/// Less than any squad costs, and the tiles an army goes in a turn.
+const CHEAP: i32 = 50
+const PACE: i32 = 4
+
+/// Starts to think about the next go. False when there is nothing to think about.
+fn Bot.begin(mut b: Bot, m: Match) -> bool {
+    let me = m.turn
+    let team = m.players[me].team
+    b.look_round(m, team)
+    b.note(m, team)
+    if !m.has_go(me) { return false }
+    let base = b.imagine(m, team)
+    // With nobody to fight it only marches.
+    if [i for i in 0..base.squads.len() if base.squads[i].hp > 0 && base.team_of(i) != team].is_empty() {
+        b.plan.clear()
+        return false
+    }
+    let known = base.known_to(team)
+    let goals = b.goals(base, team, known)
+    let ways = Ways { walk: base.distances(goals, .None, false), goals, guards: base.guards_of(me), terrain: base.terrain, keys: [], fields: [] }
+    let fields: Vec<Vec<i32>> = []
+    // The fallen may stand up again.
+    for i in 0..base.squads.len() { fields.push(if base.squads[i].owner == me { ways.field_for(base, i) } else { [] }) }
+    let gates: Vec<Option<(Spot, i32)>> = []
+    for i in 0..fields.len() {
+        let gate: Option<Spot> = if fields[i].is_empty() { .None } else { base.gate(i, fields[i]) }
+        gates.push(if gate is .Some(g) { .Some((g, base.board.tile(g.x, g.y).hp)) } else { .None })
+    }
+    let walk = ways.walk.clone()
+    // Near the end of a round a trial goes on into the next one, because whoever goes last here soon goes first there.
+    let waiting = base.waiting()
+    let late = waiting < ROUND_ENDS
+    let views = Views {}
+    std.mem.swap(mut views, mut b.views)
+    if views.terrain != base.terrain { views = Views { terrain: base.terrain } }
+    let s = Search {
+        views, me, team, mind: b.mind, gates, fields, tilt: b.tilt.clone()
+        roads: [base.distances([q.at], .None, false) for q in base.shrines]
+        intents: Map.new()
+        left: b.trials
+        span: AHEAD * base.score.len().to_i32() + if late { waiting } else { 0 }
+        until: base.round + if late { 1 } else { 0 }
+        outlook: Outlook { mind: b.mind, doomed: [], areas: Vec.filled(base.squads.len(), []), prey: [], walk, prize: [], knows: b.knows }
+        foes: [Bot { last_seen: [], knows: b.knows, ..Bot.new(base, 1, .Hard) } for _ in base.players]
+        base
+    }
+    s.best = [t for t in b.plan if s.base.squads[t.squad].owner == me && s.base.can_act(t.squad)]
+    let _ = s.attempt(mut b.rng, s.best.clone(), Vec.filled(s.best.len(), false), s.mind, .None)
+    s.untried = s.by_urge()
+    b.search = [move s]
+    true
+}
+
+fn Match.can_act(m: Match, i: u64) -> bool { m.squads[i].hp > 0 && !m.squads[i].done }
+
+/// The goes of a player's squads in a trial match: what each was told, and where it walked on to.
+fn steps_of(d: Match, me: u64) -> Vec<Step> {
+    let out: Vec<Step> = []
+    let last: Option<u64> = .None
+    for o in d.orders {
+        let .Act { squad, to, target, .. } = o else { last = .None; continue }
+        if d.squads[squad].owner == me {
+            let n = out.len()
+            if last == .Some(squad) && n > 0 && out[n - 1].squad == squad {
+                if target is .None && out[n - 1].rest is .None { out[n - 1].rest = .Some(to) }
+            } else {
+                out.push(Step { squad, to, target })
+            }
+        }
+        last = .Some(squad)
+    }
+    out
+}
+
+/// Thinks a little more about the next go, and says whether there is more to think about. Always the same for
+/// the same match and bot, however fast the computer is. Whoever is in a hurry may stop at any time.
+pub fn Bot.ponder(mut b: Bot, m: Match) -> bool {
+    // The squad of this go plays on as planned.
+    if b.trials == 0 || m.over || m.chosen is .Some(_) { return false }
+    if b.search.is_empty() {
+        // An oath comes first, because the round is another one after it.
+        let after = m.clone()
+        return !b.swears(mut after) && b.begin(m)
+    }
+    if b.search[0].left <= 0 || b.search[0].work <= 0 { return false }
+    b.search[0].vary(mut b.rng)
+    true
+}
+
+/// Gives the best order found so far for the player whose go it is: for the squad it has planned to play now, or the
+/// next one of the squad that is playing. `Illegal` means the bot and the rules disagree, which is a bug.
+pub fn Bot.give(mut b: Bot, mut m: Match) fails { Illegal } {
+    if b.search.is_empty() && b.swears(mut m) {
+        b.plan.clear()
+        return
+    }
+    if !b.search.is_empty() {
+        b.plan = b.search[0].best.clone()
+        std.mem.swap(mut b.views, mut b.search[0].views)
+        b.search.clear()
+    }
+    let team = m.players[m.turn].team
+    b.look_round(m, team)
+    b.obey_plan(mut m)?
+    // The others go now, and what its squad saw on the way may be out of sight when its next go comes.
+    if b.trials > 0 { b.note(m, team) }
+}
+
+/// Goes on with its plan, or thinks of something at once where that doesn't work any more.
+fn Bot.obey_plan(mut b: Bot, mut m: Match) fails { Illegal } {
+    if m.chosen is .Some(i) {
+        // Where it meant to walk on to, if that still works. Then whatever is still worth doing.
+        if b.plan.find_index({ s => s.squad == i && s.rest == .Some(s.to) }) is .Some(n) {
+            let s = b.plan.remove(n) ?? return
+            if try { m.act(i, s.to, .None)?; true } catch { Illegal { .. } => false } { return }
+        }
+        return b.snap(mut m)?
+    }
+    while !b.plan.is_empty() {
+        let s = b.plan.remove(0) ?? return
+        if m.squads[s.squad].owner != m.turn || !m.can_act(s.squad) { continue }
+        // What came to light since may have closed the way.
+        if try { m.act(s.squad, s.to, s.target)?; true } catch { Illegal { .. } => false } {
+            if s.rest is .Some(to) && m.chosen == .Some(s.squad) { b.plan.push(Step { squad: s.squad, to, target: .None, rest: .Some(to) }) }
+            return
+        }
+    }
+    b.snap(mut m)?
+}
+
+/// Thinks, and gives one order.
+pub fn Bot.play(mut b: Bot, mut m: Match) fails { Illegal } {
+    while b.ponder(m) {}
+    b.give(mut m)?
+}
+
+/// A mind in another mood, so the same squad has other ideas.
+fn Mind.moody(m: Mind, mut rng: std.rand.Rng) -> Mind {
+    let speed = [-4i32, 0, 2, 5, 5, 8, 12]
+    let care = [0i32, 15, 30, 50, 80, 120]
+    let share = [0i32, 50, 100, 100, 200]
+    Mind {
+        progress: speed[rng.below(speed.len())]
+        danger: care[rng.below(care.len())]
+        shrine: m.shrine * share[rng.below(share.len())] / 100
+        base: m.base * share[rng.below(share.len())] / 100
+        kill: m.kill * share[rng.below(share.len())] / 100
+        focus: share[rng.below(share.len())]
+        noise: 1 + rng.below(12).to_i32()
+    }
+}
+
+/// Its squads that could go now, the one with the most to win last.
+fn Search.by_urge(mut s: Search) -> Vec<u64> {
+    let known = s.base.known_to(s.team)
+    s.way_for(s.base, s.me, known)
+    let d = s.base.clone()
+    let o = s.outlook_of(d, s.me, s.mind, known)
+    let out = [s.intent(d, i, known, o) for i in 0..d.squads.len() if d.squads[i].owner == s.me && d.can_act(i)]
+    out.sort_by { a, b => a.gain.cmp(b.gain) }
+    [t.squad for t in out]
+}
+
+/// Changes something about the best plan so far, and keeps it if that is better.
+fn Search.vary(mut s: Search, mut rng: std.rand.Rng) {
+    s.left -= 1
+    // Everyone gets a chance to be the squad of this go.
+    if !s.untried.is_empty() {
+        let i = s.untried.remove(s.untried.len() - 1) ?? return
+        s.open_with(mut rng, i, s.mind, .None)
+        if s.untried.is_empty() { s.openers.sort_by { a, b => b.0.cmp(a.0) } }
+        return
+    }
+    let mind = s.mind.moody(mut rng)
+    // Someone everyone goes for.
+    let prey: Option<u64> = .None
+    if rng.below(3) == 0 {
+        let foes = [e for e in 0..s.base.squads.len() if s.base.squads[e].hp > 0 && s.base.team_of(e) != s.team]
+        prey = .Some(foes[rng.below(foes.len())])
+    }
+    let steps = s.best.clone()
+    let n = steps.len()
+    let how = rng.below(10)
+    // Mostly it is this go that counts: another order for the squad it would play, or for one that did nearly as well.
+    if n == 0 || how < 3 {
+        let one = rng.below(std.num.min(s.openers.len(), PROMISING))
+        return s.open_with(mut rng, s.openers[one].1, mind, prey)
+    }
+    if how < 6 { return s.open_with(mut rng, steps[0].squad, mind, prey) }
+    let anew: Vec<bool> = Vec.filled(n, false)
+    let k = rng.below(n)
+    if how < 8 || n == 1 {
+        anew[k] = true
+    } else {
+        // Someone goes sooner or later than the others.
+        let j = rng.below(n)
+        let one = steps[k]
+        steps[k] = steps[j]
+        steps[j] = one
+        anew[j] = rng.below(2) == 0
+    }
+    let _ = s.attempt(mut rng, steps, anew, mind, prey)
+}
+
+/// So many of the squads that did best as the one that goes now get more thought.
+const PROMISING: u64 = 4
+
+/// Tries the best plan with this squad before all others, and a new order for it.
+fn Search.open_with(mut s: Search, mut rng: std.rand.Rng, i: u64, mind: Mind, prey: Option<u64>) {
+    let steps: Vec<Step> = [Step { squad: i, to: s.base.squads[i].at, target: .None }]
+    for t in s.best { if t.squad != i { steps.push(t) } }
+    let anew: Vec<bool> = Vec.filled(steps.len(), false)
+    anew[0] = true
+    let worth = s.attempt(mut rng, steps, anew, mind, prey)
+    if s.openers.find_index({ o => o.1 == i }) is .Some(n) { s.openers[n].0 = std.num.max(s.openers[n].0, worth) } else { s.openers.push((worth, i)) }
+}
+
+/// Whether a trial still has goes to play.
+fn Search.on(s: Search, d: Match) -> bool { !d.over && d.players[s.me].playing && d.round <= s.until && s.gone < s.span }
+
+/// Lets the others play in the trial until it is this player's go. False if the trial ends before that.
+fn Search.my_go(mut s: Search, mut d: Match) -> bool {
+    while s.on(d) && d.turn != s.me { s.reply(mut d) }
+    s.on(d)
+}
+
+/// Plays the trial to its end with quick goes for everyone.
+fn Search.play_on(mut s: Search, mut d: Match) {
+    while s.on(d) { s.reply(mut d) }
+}
+
+/// Tries a plan, and keeps what came of it if that is better. Says how well off it leaves its team.
+fn Search.attempt(mut s: Search, mut rng: std.rand.Rng, steps: Vec<Step>, anew: Vec<bool>, mind: Mind, prey: Option<u64>) -> i64 {
+    let (worth, done) = s.trial(mut rng, steps, anew, mind, prey)
+    if worth > s.worth {
+        s.worth = worth
+        s.best = done
+    }
+    worth
+}
+
+/// Plays the next goes in a trial match: its own squads in the order of `steps`, with new orders where `anew` says so or
+/// where the old one doesn't work any more, and the others in between. Says how well off that leaves it, and what it did.
+fn Search.trial(mut s: Search, mut rng: std.rand.Rng, steps: Vec<Step>, anew: Vec<bool>, mind: Mind, prey: Option<u64>) -> (i64, Vec<Step>) {
+    let d = s.base.clone()
+    std.mem.swap(mut d.views, mut s.views)
+    s.gone = 0
+    // A copy of a large battle takes its time too, and so does judging it.
+    s.work -= d.squads.len().to_i32() / 4
+    for k in 0..steps.len() {
+        if !s.on(d) { break }
+        let i = steps[k].squad
+        if !d.can_act(i) || !s.my_go(mut d) { continue }
+        let old = Idea { to: steps[k].to, target: steps[k].target, value: 0, rest: steps[k].rest }
+        let (round, waiting) = (d.round, d.waiting())
+        if !(!anew[k] && d.obey(i, old)) && !d.obey(i, s.decide(mut rng, d, i, mind, prey)) { continue }
+        s.gone += 1
+        s.woke(d, round, waiting)
+    }
+    // Whoever the plan has nothing for, and everyone's answers.
+    s.play_on(mut d)
+    let done = steps_of(d, s.me)
+    // Positions are judged as a round begins, with the shrines and bases counted.
+    let waiting: Vec<bool> = []
+    while !d.over && d.round <= s.until {
+        waiting = [q.hp > 0 && !q.done for q in d.squads]
+        d.end_round()
+    }
+    let worth = s.judge(d, waiting)
+    std.mem.swap(mut d.views, mut s.views)
+    (worth, done)
+}
+
+/// Plays the go of a squad as it has in mind: the order, the steps after its attack, and the end of the go. False if
+/// the order doesn't work in this trial, and the go is still to play.
+fn Match.obey(mut d: Match, i: u64, idea: Idea) -> bool {
+    if !(try { d.act(i, idea.to, idea.target)?; true } catch { Illegal { .. } => false }) { return false }
+    if idea.rest is .Some(to) && d.chosen == .Some(i) && !d.over { let _ = try { d.act(i, to, .None)?; true } catch { Illegal { .. } => false } }
+    if d.chosen == .Some(i) && !d.over { d.end_turn() }
+    true
+}
+
+/// The best order for one squad, to someone of this mind.
+fn Search.decide(mut s: Search, mut rng: std.rand.Rng, d: Match, i: u64, mind: Mind, prey: Option<u64>) -> Idea {
+    s.work -= 1
+    let known = d.known_to(s.team)
+    for e in 0..known.len() {
+        if known[e] && d.team_of(e) != s.team && s.outlook.areas[e].is_empty() { s.outlook.areas[e] = d.strikes(e, known) }
+    }
+    s.outlook.mind = mind
+    s.outlook.doomed = d.doomed(known, mind)
+    s.outlook.prey = [d.standing_in(area, s.team) for area in s.outlook.areas]
+    s.outlook.prize = [if known[e] && d.team_of(e) != s.team { d.prize(e, mind) + if prey == .Some(e) { PRIZED } else { 0 } } else { 0 } for e in 0..known.len()]
+    d.best_order(mut rng, i, known, s.fields[i], .Hard, s.outlook)
+}
+
+/// Points on top for whoever everyone goes for.
+const PRIZED: i32 = 60
+
+/// What a squad means to do, and how much it has to win by going now.
+@derive(Copy)
+struct Intent { squad: u64, idea: Idea, gain: i32 }
+
+/// How many squads still have their go in this round.
+fn Match.waiting(d: Match) -> i32 { [q for q in d.squads if q.hp > 0 && !q.done].len().to_i32() }
+
+/// After a go in the trial: whoever it has woken has another go, and the trial is that much longer, so that waking
+/// someone is worth what they then do.
+fn Search.woke(mut s: Search, d: Match, round: i32, before: i32) {
+    if d.round == round { s.gone -= std.num.max(d.waiting() - before + 1, 0) }
+}
+
+/// Plays the go of whoever has it in the trial, quickly but not badly: the squad with the most to win goes.
+fn Search.reply(mut s: Search, mut d: Match) {
+    let (round, waiting) = (d.round, d.waiting())
+    s.gone += 1
+    s.quick(mut d)
+    s.woke(d, round, waiting)
+}
+
+fn Search.quick(mut s: Search, mut d: Match) {
+    let p = d.turn
+    let team = d.players[p].team
+    let known = d.known_to(team)
+    s.way_for(d, p, known)
+    let mind = if p == s.me { s.mind } else { Level.Hard.mind(d) }
+    let o = s.outlook_of(d, p, mind, known)
+    let top: Option<Intent> = .None
+    for i in 0..d.squads.len() {
+        if d.squads[i].owner != p || !d.can_act(i) { continue }
+        let t = s.intent(d, i, known, o)
+        if top is .None || top is .Some(best) && t.gain > best.gain { top = .Some(t) }
+    }
+    let .Some(t) = top else { return d.end_turn() }
+    if d.obey(t.squad, t.idea) { return }
+    // It can't do that after all, so it stays.
+    if !(try { d.act(t.squad, d.squads[t.squad].at, .None)?; true } catch { Illegal { .. } => false }) { d.end_turn() }
+}
+
+/// Where a player's squads are going, for their quick goes.
+fn Search.way_for(mut s: Search, d: Match, p: u64, known: Vec<bool>) {
+    if s.foes[p].ways.is_empty() {
+        // Where they go hardly depends on what is tried.
+        let goals = s.foes[p].goals(d, d.players[p].team, known)
+        s.foes[p].ways = [Ways { walk: d.distances(goals, .None, false), goals, guards: [], terrain: d.terrain, keys: [], fields: [] }]
+    }
+    s.foes[p].ways[0].guards = d.guards_of(p)
+}
+
+/// What a player looks at for a quick go. The same for all their squads.
+fn Search.outlook_of(s: Search, d: Match, p: u64, mind: Mind, known: Vec<bool>) -> Outlook {
+    Outlook { mind, doomed: d.doomed(known, mind), prey: [], prize: [if known[e] { d.prize(e, mind) } else { 0 } for e in 0..known.len()], areas: [], walk: s.foes[p].ways[0].walk.clone(), knows: s.outlook.knows }
+}
+
+/// What a squad would do in a quick go, and how much it has to win by it.
+fn Search.intent(mut s: Search, d: Match, i: u64, known: Vec<bool>, o: Outlook) -> Intent {
+    let sign = d.surroundings(i, known)
+    if s.intents.lookup(sign) is .Some(t) { return t }
+    s.work -= 1
+    let rng = std.rand.seeded(i)
+    let field = s.foes[d.squads[i].owner].ways[0].field_for(d, i)
+    let idea = d.best_order(mut rng, i, known, field, .Hard, o)
+    let out = Intent { squad: i, idea, gain: d.urge(i, idea, known, field, o) }
+    s.intents.insert(sign, out)
+    out
+}
+
+/// A number for everything near a squad that its next order depends on.
+fn Match.surroundings(m: Match, i: u64, known: Vec<bool>) -> u64 {
+    let me = m.squads[i]
+    // A skill may reach farther than its blows.
+    let far = m.stats[me.kind].moves + std.num.max(m.stats[me.kind].far, SKILLS[m.stats[me.kind].skill].range)
+    let h = std.rand.splitmix_word(i, m.terrain.to_u64())
+    for q in m.shrines { h = std.rand.splitmix_word(h, q.team ?? 99) }
+    for j in 0..m.squads.len() {
+        let s = m.squads[j]
+        if s.hp == 0 || !known[j] { continue }
+        let u = m.stats[s.kind]
+        if s.at.steps_to(me.at) > std.num.max(far, u.moves + u.far) + SWAY { continue }
+        h = std.rand.splitmix_word(h, j * 1_000_000 + m.board.cell(s.at))
+        h = std.rand.splitmix_word(h, (s.hp * 4096 + (s.shield + s.barrier) * 8 + s.wait).to_u64() * 4 + (if s.acted() { 1 } else { 0 }) + if m.on_spores(j) { 2 } else { 0 })
+        h = std.rand.splitmix_word(h, s.effects.to_u64())
+    }
+    h
+}
+
+/// How much farther than its reach things still matter to a squad.
+const SWAY: i32 = 4
+
+/// How well off its team is.
+fn Search.judge(s: Search, d: Match, waiting: Vec<bool>) -> i64 {
+    let value = d.worth_of(s.me, waiting, s.fields, s.gates, s.roads, s.tilt)
+    if !d.over && d.players[s.me].playing { return value }
+    // The sooner a match is won the better, and the later it is lost.
+    let soon = WON * (s.until + 2 - d.round).to_i64()
+    if d.over && d.winner == .Some(s.team) { value + soon } else if d.over && d.winner is .None { value - WON / 2 } else { value - soon }
+}

@@ -1,0 +1,383 @@
+namespace game
+
+// The first screens: the title, choosing a people, and choosing a name. Also what every menu has in common.
+
+/// The part of the window a menu uses: at most `most` units wide, below the header.
+fn content(most: i32) -> Area needs { Lettering } {
+    let room = Lettering.sheet()
+    let w = std.num.min(room.w - 48, most)
+    Area { x: (room.w - w) / 2, y: 78, w, h: room.h - 78 - 22 }
+}
+
+/// Whether a key was just pressed, for what lies on top.
+fn pressed(key: i32) -> bool needs { raylib.RL, Lettering } { Lettering.sheet().awake && if key == raylib.KEY_ENTER { entered() } else { raylib.RL.IsKeyPressed(key) } }
+
+/// Goes to another screen.
+fn App.go(mut a: App, screen: Screen) {
+    if screen is .Play {
+        a.fit_size()
+        // Below nought: the list of maps has yet to find the chosen one.
+        a.maps.y = -1.0
+    }
+    a.screen = screen
+    a.since = a.now
+    a.slip = Slip {}
+    a.close_card()
+}
+
+/// Puts the large card beside a unit away. What it stood beside is gone.
+fn App.close_card(mut a: App) {
+    a.pointed = .None
+    a.resting = .None
+    a.hover = .None
+    a.hover_until = -1.0
+}
+
+/// Where the army screen and the recruiters lead back to: the results for whoever came from there, the room for whoever is in one.
+fn App.home(a: App) -> Screen { if !a.after.is_empty() { .After } else if a.line.alone() { .Menu } else { .Lobby } }
+
+/// The wall and the bar along the top. True when the player wants to go back.
+fn App.header(mut a: App, name: str, mut kit: Kit) -> bool needs { raylib.RL, Lettering } {
+    wall()
+    // One dark beam carries everything along the top.
+    let room = Lettering.sheet()
+    fill(Area { x: 0, y: 0, w: room.w + 1, h: 68 }, tint(0x120f0d, 205))
+    fill(Area { x: 0, y: 68, w: room.w + 1, h: 1 }, rgb(0x5c4e3f))
+    let all = content(1480)
+    let back = icon_button(Area { x: all.x, y: 18, w: 48, h: 44 }, I_LEFT, "", false, true)
+    carve(name, all.x + 64, 20, 38, PAPER)
+    let right = all.x + all.w
+    if icon_button(Area { x: right - 46, y: 18, w: 46, h: 44 }, I_GEAR, "", false, true) { kit.open = true }
+    if icon_button(Area { x: right - 98, y: 18, w: 46, h: 44 }, I_BOOK, "", false, true) { kit.help = true }
+    purse(a.mine.coins, right - 114, 27)
+    back || std.mem.take(mut kit.back)
+}
+
+/// How many coins there are, ending at `x`.
+fn purse(coins: i32, x: i32, y: i32) needs { raylib.RL, Lettering } {
+    let w = carved_width("$coins", 28)
+    carve("$coins", x - w, y, 28, GOLD)
+    icon(I_COIN, x - w - 34, y, 26, GOLD)
+}
+
+fn App.menu(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+    if online.name_problem(a.mine.name) is .Some(_) { return a.go(.Name) }
+    let room = Lettering.sheet()
+    let left = std.num.max((room.w - 1700) / 2, 0) + 50
+    let w: i32 = 340
+    // A pillar of the same stone as everything else holds the menu. Nobody sees what lies under it, so it isn't drawn.
+    let pillar = Area { x: 0, y: -40, w: left + w + 62, h: room.h + 80 }
+    let open = place(Area { x: pillar.w - 32, y: 0, w: room.w - pillar.w + 33, h: room.h + 1 })
+    scissor(open.x.to_i32(), open.y.to_i32(), open.width.to_i32() + 1, open.height.to_i32() + 1)
+    // The fight behind the menu is a board like any other to whoever reads the screen: numbers rise over bars there.
+    if Lettering.watched() { Lettering.see(SEE_BOARD, rect(0.0, 0.0, 0.0, 0.0), "") }
+    a.battle_behind(mut kit)
+    if Lettering.watched() { Lettering.see(SEE_PANELS, rect(0.0, 0.0, 0.0, 0.0), "") }
+    unscissor()
+    for n in 1..9i32 { fill(Area { x: pillar.w, y: 0, w: n * 6, h: room.h }, tint(0x000000, 26)) }
+    cover(Lettering.paints().slate, pillar, WHITE)
+    border(STONE_FRAME, Area { x: -60, w: pillar.w + 60, ..pillar }, 32, WHITE)
+    // The other open game may be closed by now, or was only just crashing.
+    if a.barred { a.look_for_waiting() }
+    let offer = a.waiting_match()
+    // One button more needs the room above it in a low window.
+    let y: i32 = if offer is .None && a.waiting is .None { 278 } else { std.num.min(278, room.h - 502) }
+    // The name, from art/logo/make.py: as wide as the buttons below it, with 8 units of shadow around it.
+    stamp(Lettering.paints().title, rect(0.0, 0.0, 1068.0, 528.0), Area { x: left - 8, y: std.num.min(62, y - 180), w: 356, h: 176 }, WHITE)
+    if offer is .Some(o) {
+        if big_button(Area { x: left, y, w, h: 62 }, "Rejoin", "your match waits ${left_text(online.until(o.until, std.sys.Clock.now()))}", true, 0.8) { return a.rejoin(o) }
+        y += 72
+    } else if a.waiting is .Some(m) {
+        if big_button(Area { x: left, y, w, h: 62 }, "Continue your match", "${m.map}, round ${m.round}", true, 0.8) { return a.go_on() }
+        y += 72
+    }
+    // While a match waits, the way back to it is the only red button.
+    let at = Area { x: left, y, w, h: 62 }
+    if (if offer is .None && a.waiting is .None { big_button(at, "Play", "", true, 0.0) } else { plaque(at, I_FLAME, "Play", "") }) || pressed(raylib.KEY_ENTER) { return a.open_play() }
+    y += 72
+    let places: [(str, i32, Screen); 3] = [("Armies", I_FLAG, .Armies), ("Collection", I_CARDS, .Collection), ("Recruit", I_CHEST, .Boxes)]
+    for p in places {
+        if plaque(Area { x: left, y, w, h: 50 }, p.1, p.0, if p.2 is .Boxes { "${a.mine.coins / rules.ANY_BOX}" } else { "" }) {
+            return if p.2 is .Armies { a.open_armies() } else { a.go(p.2) }
+        }
+        y += 56
+    }
+    if plaque(Area { x: left, y, w, h: 50 }, I_SWORDS, "Past matches", "") { return a.open_history() }
+    y += 56
+    if plaque(Area { x: left, y, w, h: 50 }, I_STAR, "Learn to play", if a.mine.taught { "" } else { "+$LESSON_PAY" }) { a.teach() }
+    y += 62
+    let third = (w - 16) / 3
+    if icon_button(Area { x: left, y, w: third, h: 42 }, I_BOOK, "Rules", false, true) { kit.help = true }
+    if icon_button(Area { x: left + third + 8, y, w: third, h: 42 }, I_GEAR, "", false, true) { kit.open = true }
+    if button(Area { x: left + 2 * third + 16, y, w: third, h: 42 }, "Quit", false, true) { a.quit = true }
+    text("Version $VERSION", left, room.h - 27, 20, PAPER)
+    if std.mem.take(mut kit.back) { kit.open = true }
+    let right = room.w - 40
+    let wide = std.num.max(carved_width(a.mine.name, 28) + 52, 150)
+    backing(Area { x: right - wide - 16, y: 28, w: wide + 28, h: 98 })
+    purse(a.mine.coins, right, 40)
+    carve(a.mine.name, right - 52 - carved_width(a.mine.name, 28), 84, 28, PAPER)
+    if icon_button(Area { x: right - 40, y: 78, w: 40, h: 38 }, I_PENCIL, "", false, true) {
+        a.name = a.mine.name.clone()
+        a.go(.Name)
+    }
+    a.update_note(left, right, 140)
+    a.seals_owned(right, room.h - 30)
+    // Over the plate with the seals, so that it covers neither that nor the stone.
+    let lines = wrap(a.notice, room.w - pillar.w - 120, 20)
+    for i in 0..lines.len() { backed(lines[i], (pillar.w + room.w) / 2, room.h - 262 - 34 * (lines.len() - 1 - i).to_i32(), 20, GOLD) }
+}
+
+/// A long button for a place to go to, with a number at its end.
+fn plaque(at: Area, i: i32, name: str, count: str) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = touched(at)
+    let (kind, sink) = stone_for(false, true, over)
+    slab(kind, at)
+    icon(i, at.x + 16, at.y + (at.h - 26) / 2 + sink, 26, GOLD)
+    carve(name, at.x + 56, at.y + (at.h - 28) / 2 + sink, 28, PAPER)
+    if !count.is_empty() && count != "0" {
+        let w = width(count, 20) + 20
+        slab(WAX, Area { x: at.x + at.w - w - 14, y: at.y + (at.h - 28) / 2 + sink, w, h: 28 })
+        centred(count, at.x + at.w - w / 2 - 14, at.y + (at.h - 22) / 2 + sink, 20, PAPER)
+    }
+    hit
+}
+
+/// The seals in two rows, and how many of each people's units the player owns. They end at the right and at the bottom.
+fn App.seals_owned(a: App, right: i32, bottom: i32) needs { raylib.RL, Lettering } {
+    let per = (PEOPLES.to_i32() + 1) / 2
+    let (step, tall, size): (i32, i32, i32) = (58, 70, 48)
+    let (x, y) = (right - per * step, bottom - 2 * tall)
+    backing(Area { x: x - 6, y: y - 36, w: per * step + 12, h: 2 * tall + 38 })
+    let copies = a.mine.copies(a.book)
+    let kinds = kinds_of(a.book, copies)
+    centred("You own ${[c for c in copies if c > 0].len()} of ${a.book.units.len()} units", x + per * step / 2, y - 30, 20, DIM)
+    for p in 0..kinds.len() {
+        let (have, all) = kinds[p]
+        let at = Area { x: x + p.to_i32() % per * step + (step - size) / 2, y: y + p.to_i32() / per * tall, w: size, h: size }
+        seal(p, at, 0, if have > 0 { WHITE } else { rgb(0xc8c4bc) })
+        centred("$have", at.x + size / 2, at.y + size + 1, 16, if have == all { GOLD } else if have > 0 { 0xebe3d3 } else { DIM })
+    }
+}
+
+/// Picks one of the starting armies.
+fn App.starter(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs } {
+    wall()
+    let room = Lettering.sheet()
+    a.way_out(mut kit)
+    carve_centred("Whose blood is yours?", room.w / 2, 22, 60, PAPER)
+    backed("You begin with this army, and with coins to recruit three more squads, from any faction.", room.w / 2, 90, 20, PAPER)
+    backed("Once you have signed your name, this choice is for good. Every other faction can be recruited later.", room.w / 2, 124, 16, PAPER)
+    let names = rules.factions(a.book)
+    let all = content(1400)
+    let n = rules.STARTING.to_i32()
+    let w = (all.w - (n - 1) * 16) / n
+    for f in 0..rules.STARTING {
+        let at = Area { x: all.x + f.to_i32() * (w + 16), y: 156, w, h: room.h - 156 - 24 }
+        parchment(at)
+        let middle = at.x + w / 2
+        seal(f, Area { x: middle - 36, y: at.y + 16, w: 72, h: 72 }, 0, WHITE)
+        carve_centred(title(names[f]), middle, at.y + 88, 38, SEPIA)
+        let _ = wrapped_centred(MOTTOS[f], middle, at.y + 130, w - 70, 16, FADED)
+        // Their soldiers in two columns: the picture, the sign of what they are, the name. The mouse brings the card.
+        let squads = rules.starter(a.book, names[f])
+        let rows = (squads.len().to_i32() + 1) / 2
+        let tw = (w - 68) / 2
+        let th = std.num.min((at.h - 178 - 92) / rows - 8, tw)
+        for i in 0..squads.len() {
+            let u = a.book.units[squads[i].0]
+            let tile = Area { x: at.x + 30 + i.to_i32() % 2 * (tw + 8), y: at.y + 178 + i.to_i32() / 2 * (th + 8), w: tw, h: th }
+            likeness(a.book, squads[i].0, Area { h: th - 26, ..tile }, false, a.now, mut kit.art)
+            let strip = Area { y: tile.y + th - 26, h: 26, ..tile }
+            cover(Lettering.paints().slate, strip, WHITE)
+            icon(charge_of(u.stats), strip.x + 5, strip.y + 4, 18, GOLD)
+            text(short(title(u.id), tw - 32, 16), strip.x + 28, strip.y + 4, 16, PAPER)
+            if squads[i].1 > 1 {
+                let many = "x${squads[i].1}"
+                let mw = width(many, 16) + 12
+                fill(Area { x: tile.x + tw - mw, y: tile.y, w: mw, h: 22 }, tint(INK, 190))
+                text(many, tile.x + tw - mw + 6, tile.y + 2, 16, GOLD)
+            }
+            border(CARD_FRAME, tile, 12, rgb(shade(wax_of(f), 1.1)))
+            if touched(tile).0 { a.pointed = .Some((squads[i].0, tile)) }
+        }
+        if big_button(Area { x: at.x + 30, y: at.y + at.h - 82, w: w - 60, h: 50 }, "Choose", "", true, 0.0) {
+            return a.pledged(f)
+        }
+    }
+    a.hover_card(mut kit)
+    if !a.notice.is_empty() {
+        let at = Area { x: room.w / 2 - 520, y: room.h - 60, w: 1040, h: 44 }
+        slab(WAX, at)
+        centred(short(a.notice, 1000, 16), room.w / 2, at.y + 14, 16, PAPER)
+    }
+}
+
+/// The new player wants this people, and signs next.
+fn App.pledged(mut a: App, people: u64) needs { std.sys.Env, std.sys.Fs } {
+    // Another open game may have begun already.
+    a.fresh()
+    if a.mine.owned.len() > 0 { return a.go(.Menu) }
+    a.pledge = .Some(people)
+    a.go(.Name)
+}
+
+/// Back to the choice of a people, with nothing kept but the name typed so far.
+fn App.unpledged(mut a: App) {
+    a.pledge = .None
+    a.go(.Starter)
+}
+
+/// The name is signed. For a new player this is where everything begins.
+fn App.signed(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    a.fresh()
+    let new = false
+    if a.pledge is .Some(p) && a.mine.owned.len() == 0 {
+        a.mine = rules.Collection.begin(a.book, rules.factions(a.book)[p])
+        new = true
+    }
+    a.pledge = .None
+    a.mine.name = a.name.clone()
+    a.notice = store(a.mine)
+    if new && a.notice.is_empty() { a.first_army() }
+    a.go(.Menu)
+}
+
+/// The army sizes a new player has an army for, first that of the first map.
+const FIRST_SIZES: [i32; 2] = [500, 1000]
+
+/// The starting squads as saved armies, so that a new player can go to battle at once, and on to larger maps.
+fn App.first_army(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    if !a.armies.is_empty() { return }
+    a.armies = [first_army(a.book, a.mine, n) for n in FIRST_SIZES]
+    a.keep_armies()
+    a.take_army(FIRST_SIZES.find_index({ n => n == a.points }) ?? 0)
+}
+
+/// As much of a collection as an army of this size takes, without extras.
+fn first_army(book: rules.Book, mine: rules.Collection, points: i32) -> Army {
+    Army { name: if points == FIRST_SIZES[0] { "First army" } else { "Great army" }, points, squads: stacks(book, trim_army(book, mine.copies(book), points)) }
+}
+
+test "a new player is offered a duel, and has an army that fills it" {
+    provide { std.sys.Host } {
+        let a = load()?
+        let b = a.boards[first_duel(a.boards)]
+        assert b.starts.len() == 2 && b.points == 500 && b.modes[0].goal is .Shrines && b.sizes.contains(1000)
+        for f in 0..rules.STARTING {
+            let mine = rules.Collection.begin(a.book, rules.factions(a.book)[f])
+            for points in FIRST_SIZES {
+                let army = first_army(a.book, mine, points)
+                assert army.cost(a.book) <= points && slight(army.cost(a.book), points).is_empty()
+                assert not_owned(a.book, army.counts(a.book), mine.copies(a.book)) is .None
+            }
+        }
+    }
+}
+
+test "a new player can go back and choose another people until the name is signed" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("pledge")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            assert a.screen is .Starter && a.points == 500
+            a.pledged(1)
+            assert a.screen is .Name && a.pledge == .Some(1)
+            a.name = "Ada"
+            a.unpledged()
+            assert a.screen is .Starter && a.pledge is .None && a.name == "Ada"
+            // Closed in between, the game asks again.
+            a.pledged(1)
+            assert load()?.screen is .Starter
+            a.unpledged()
+            a.pledged(2)
+            a.signed()
+            let names = rules.factions(a.book)
+            assert a.screen is .Menu && a.pledge is .None && a.mine.name == "Ada" && a.notice.is_empty()
+            for (u, _) in rules.starter(a.book, names[2]) { assert a.mine.copies(a.book)[u] > 0 }
+            for (u, _) in rules.starter(a.book, names[1]) { assert a.mine.copies(a.book)[u] == 0 }
+            assert [r.points for r in a.armies] == [500, 1000] && a.army_problem().is_empty() && !a.army().is_empty()
+            // The other size has its own army, unless this one was changed.
+            for points in [1000i32, 500, 1000] {
+                a.points = points
+                a.resized()
+                assert a.army_title() == (if points == 500 { "First army" } else { "Great army" }) && slight(a.total(), points).is_empty()
+            }
+            let last = a.counts.find_index({ n => n > 0 }) ?? 0
+            a.counts[last] -= 1
+            a.points = 500
+            a.resized()
+            assert a.army_title() == "Great army"
+            a.start_fresh()
+            a.resized()
+            assert a.army_title() == "First army"
+            // From now on it is for good, in every open game.
+            let b = load()?
+            assert b.screen is .Menu && b.mine.name == "Ada" && b.armies.len() == 2
+            b.pledged(3)
+            assert b.screen is .Menu && b.pledge is .None
+            // A new name changes nothing else.
+            b.name = "Bea"
+            b.signed()
+            assert b.mine.name == "Bea" && b.mine.copies(b.book) == a.mine.copies(a.book) && b.armies.len() == 2
+        }
+    }
+}
+
+/// The settings and the way out, for the screens before the menu, which has both.
+fn App.way_out(mut a: App, mut kit: Kit) needs { raylib.RL, Lettering } {
+    let right = Lettering.sheet().w - 40
+    if icon_button(Area { x: right - 152, y: 24, w: 56, h: 42 }, I_GEAR, "", false, true) || std.mem.take(mut kit.back) { kit.open = true }
+    if button(Area { x: right - 88, y: 24, w: 88, h: 42 }, "Quit", false, true) { a.quit = true }
+}
+
+/// What to expect of the starting peoples.
+const MOTTOS: [str; 4] = ["Farmers, knights and siege crews who win by standing together.", "Hunters of the old forest, hard to see and hard to catch.", "Hard hitters who don't care for walls or waiting.", "Slow and stubborn: axes in front, guns and stone behind them."]
+
+/// Lines centred on `x`. Returns the height below them.
+fn wrapped_centred(s: str, x: i32, y: i32, w: i32, size: i32, hex: u32) -> i32 needs { raylib.RL, Lettering } {
+    let below = y
+    for l in wrap(s, w, size) {
+        centred(l, x, below, size, hex)
+        below += size + size / 4
+    }
+    below
+}
+
+/// Asks what to call the player: at the first start, and whenever they want another name.
+fn App.naming(mut a: App, mut kit: Kit) needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs } {
+    wall()
+    let first = online.name_problem(a.mine.name) is .Some(_)
+    let room = Lettering.sheet()
+    let middle = room.w / 2
+    let at = Area { x: middle - 320, y: room.h / 2 - 190, w: 640, h: 380 }
+    parchment(at)
+    seal(a.pledge ?? PACT, Area { x: middle - 44, y: at.y - 38, w: 88, h: 88 }, 0, WHITE)
+    carve_centred(if first { "Sign your name" } else { "Change your name" }, middle, at.y + 64, 38, SEPIA)
+    if first { centred("You can change it later.", middle, at.y + 112, 16, FADED) }
+    let line = Area { x: middle - 210, y: at.y + 150, w: 420, h: 56 }
+    signature(a.name, a.slip.shaken(line))
+    a.slip.typed(mut a.name, online.LONGEST_NAME, true)
+    let problem = online.name_problem(a.name)
+    centred(a.slip.words(), middle, line.y + line.h + 6, 20, BLOOD)
+    let y = at.y + at.h - 96
+    let back = std.mem.take(mut kit.back)
+    // Whoever has a collection and no name can only sign.
+    let bound = first && a.pledge is .None
+    if big_button(Area { x: if bound { middle - 110 } else { middle - 216 }, y, w: if bound { 220 } else { 208 }, h: 52 }, "Sign", "", !a.name.is_empty(), 0.0) || !a.name.is_empty() && pressed(raylib.KEY_ENTER) {
+        // What is only unfinished is said when it is signed, not while it is typed.
+        if problem is .Some(why) { return a.slip.say(why) }
+        a.signed()
+        if first && !a.mine.taught { a.popup = .Teach }
+        return
+    }
+    if first {
+        // Esc goes back too, and without a way back it opens the settings.
+        if a.pledge is .Some(_) && (button(Area { x: middle + 8, y, w: 208, h: 52 }, "Back", false, true) || back) { return a.unpledged() }
+        kit.back = back
+        a.way_out(mut kit)
+    } else if button(Area { x: middle + 8, y, w: 208, h: 52 }, "Cancel", false, true) || back {
+        a.name = a.mine.name.clone()
+        a.go(.Menu)
+    }
+}

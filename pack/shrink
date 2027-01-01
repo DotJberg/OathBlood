@@ -1,0 +1,108 @@
+#!/usr/bin/env python3
+"""Stores pictures as a pair, which takes a third of the room: pack/shrink STORE FILE.png...
+
+Each becomes FILE.jpg, its colours, and FILE.alpha.png, its opacity. STORE keeps every result. A picture that suffers
+too much gets a higher quality, or stays a PNG, and is named. The game puts the pair together, see game/art.blood.
+"""
+import hashlib, io, os, shutil, sys
+import numpy as np
+from PIL import Image
+
+QUALITIES = 90, 95
+# How far a colour may be off, of 255, over an area of 4 by 4 pixels: single dots nobody sees. In December 2026 the
+# worst of 1471 pictures was off by 7.
+WORST = 8
+Image.MAX_IMAGE_PIXELS = None
+
+
+def smooth(strip, beside):
+    """The colours of some rows of blocks, with something calm where nothing is seen.
+
+    A JPEG stores blocks of 8 by 8 pixels. What is clear gets the colours around it in its block, and a block without
+    anything the colour of the one before, which takes almost no room. `beside`: blocks next to something get its colour.
+    """
+    h, w = strip.shape[0] // 8, strip.shape[1] // 8
+    b = strip.reshape(h, 8, w, 8, 4).transpose(0, 2, 1, 3, 4).reshape(-1, 64, 4)
+    alpha, out = b[..., 3], b[..., :3].copy()
+    known = alpha.any(1)
+    some = np.where(known & (alpha < 4).any(1))[0]
+    a = alpha.astype(np.float32)[..., None]
+    mean = (b[..., :3] * a).sum(1) / np.maximum(a.sum(1), 1)
+    if beside:
+        near, n = np.zeros((h + 2, w + 2, 3), np.float32), np.zeros((h + 2, w + 2, 1), np.float32)
+        k = known.reshape(h, w, 1)
+        for y in 0, 1, 2:
+            for x in 0, 1, 2:
+                near[y:y + h, x:x + w] += mean.reshape(h, w, 3) * k
+                n[y:y + h, x:x + w] += k
+        near, n = near[1:-1, 1:-1].reshape(-1, 3), n[1:-1, 1:-1].reshape(-1)
+        side = ~known & (n > 0)
+        mean[side] = near[side] / n[side][:, None]
+        known = known | side
+    mean = mean[np.maximum.accumulate(np.where(known, np.arange(len(known)), 0))]
+    empty = ~alpha.any(1)
+    out[empty] = (mean[empty] + .5).astype(np.uint8)[:, None]
+    hole = (alpha[some] < 4).reshape(-1, 8, 8, 1)
+    c = np.where(hole, mean[some].reshape(-1, 1, 1, 3), out[some].reshape(-1, 8, 8, 3).astype(np.float32))
+    for _ in range(12):
+        e = np.pad(c, ((0, 0), (1, 1), (1, 1), (0, 0)), mode='edge')
+        c = np.where(hole, (e[:, :-2, 1:-1] + e[:, 2:, 1:-1] + e[:, 1:-1, :-2] + e[:, 1:-1, 2:]) / 4, c)
+    out[some] = (c + .5).astype(np.uint8).reshape(-1, 64, 3)
+    return out.reshape(h, w, 8, 8, 3).transpose(0, 2, 1, 3, 4).reshape(h * 8, w * 8, 3)
+
+
+def off(a, colors, opacity):
+    """How far a colour is off at the worst place."""
+    worst = 0
+    for y in range(0, a.shape[0], 512):
+        p, k = a[y:y + 512], opacity[y:y + 512, :, None].astype(np.float32)
+        d = (p[..., :3] * p[..., 3:].astype(np.float32) - colors[y:y + 512] * k) / 255
+        h, w = d.shape[0] // 4, d.shape[1] // 4
+        if h and w: worst = max(worst, np.abs(d[:h * 4, :w * 4].reshape(h, 4, w, 4, 3).mean((1, 3))).max())
+    return worst
+
+
+def pair(file, name):
+    a = np.array(Image.open(file).convert('RGBA'))
+    h, w = a.shape[:2]
+    big = np.pad(a, ((0, -h % 8), (0, -w % 8), (0, 0)), mode='edge')
+    calm = np.concatenate([smooth(big[y:y + 512], '/cards/' in name) for y in range(0, big.shape[0], 512)])[:h, :w]
+    # In steps of 4, which nobody sees.
+    opacity = np.round(np.round(np.arange(256) / 255 * 63) * 255 / 63).astype(np.uint8)[a[..., 3]]
+    alpha = io.BytesIO()
+    Image.fromarray(opacity).save(alpha, 'PNG', optimize=True)
+    for q in QUALITIES:
+        jpg = io.BytesIO()
+        Image.fromarray(calm).save(jpg, 'JPEG', quality=q, subsampling=0, optimize=True)
+        worst = off(a, np.array(Image.open(jpg)), opacity)
+        if worst <= WORST: return q, worst, jpg.getvalue(), alpha.getvalue()
+    return 0, worst, b'', b''
+
+
+def main():
+    store, files = sys.argv[1], sys.argv[2:]
+    with open(__file__, 'rb') as f: way = f.read()
+    for f in files:
+        with open(f, 'rb') as p: kept = os.path.join(store, hashlib.sha256(way + p.read()).hexdigest())
+        if not os.path.isdir(kept):
+            q, worst, jpg, alpha = pair(f, f)
+            new = f'{kept}.{os.getpid()}'
+            os.mkdir(new)
+            with open(new + '/quality', 'w') as out: out.write(f'{q} {worst:.0f}')
+            if q:
+                with open(new + '/jpg', 'wb') as out: out.write(jpg)
+                with open(new + '/alpha.png', 'wb') as out: out.write(alpha)
+            try: os.rename(new, kept)
+            except OSError:
+                # Another process had the same picture and was quicker.
+                if not os.path.isdir(kept): raise
+                shutil.rmtree(new)
+        with open(kept + '/quality') as p: q, worst = p.read().split()
+        if q != str(QUALITIES[0]): print(f'{f}: ' + (f'quality {q}' if q != '0' else f'stays a PNG, a colour would be off by {worst}'), flush=True)
+        if q == '0': continue
+        # New files, because the packages share the old one.
+        for end in 'jpg', 'alpha.png': shutil.copyfile(f'{kept}/{end}', f'{f[:-4]}.{end}')
+        os.remove(f)
+
+
+main()

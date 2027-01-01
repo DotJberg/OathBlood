@@ -1,0 +1,352 @@
+X:1
+T:Crooked Step
+C:Blood Game
+%use battle, quick, odd and earthy, for giants, sporelings, clockmakers and avians
+% Quick, odd and earthy in 5/8 (3+2, Q=144, 152 bars = 158.3 s = 2:38 before looping seamlessly).
+% Hand drums, reeds, wooden recorder, plucked strings (lute & harp), nimble fiddle, giant low brass, and crisp clockwork ticking.
+% Form: Intro 8, A1 16 (plucked & recorder hook), A2 16 (reeds & fiddle join), B 24 (mushroom ring & clockwork),
+% C 24 (giants walk), D 16 (ticking breakdown & build), A3 24 (full wild climax), B2 16 (wild reprise), Turn 8.
+%map 3 19 6 25 13 20
+%mix 1 1.18 4 0.52 5 1.15 7 0.50 14 0.98 16 0.94 19 0.66 20 1.14 25 1.58
+%drive 0.52
+%level 0.25
+%tone -1.0 1.2
+%%MIDI beat 92 78 72 2
+M:5/8
+L:1/8
+Q:1/4=144
+K:Ador
+% Hand drums & clockwork ticking (instr 25, [K:C]): C hand-drum bass, D rim slap, E clock tick, F clock tock, G wood block, A shaker, c giant stomp
+%def dt E F E F E
+%def dt2 E F G F E
+%def dh [CE] F [DE] F [GE]
+%def dh2 [CE] F [DA] [CF] [DE]
+%def dh3 [CE] A [DF] [CE] [DF]
+%def dgi [cE] F [DE] [CF] [DG]
+%def dgi2 [cE] [AF] [DE] [CF] D
+%def dfill [CE] D/D/ G/G/ D F
+%def dbrk E F G F A
+% Plucked lute 5/8 (3+2) ostinato bars
+%def la A,E A, E,A,
+%def lg G,D G, D,G,
+%def lf F,C F, C,F,
+%def le E,B, E, B,,E,
+%def lc C,G, C, G,,C,
+%def ld D,A, D, A,,D,
+% Harp 5/8 pluck patterns
+%def ha A,E A E A,
+%def hg G,D G D G,
+%def hf F,C F C F,
+%def he E,B, E B, E,
+%def hc C,G, C G, C,
+%def hd D,A, D A, D,
+% Driving string chops (3+2)
+%def sa [A,E]3 [A,E]2
+%def sg [G,D]3 [G,D]2
+%def sf [F,C]3 [F,C]2
+%def se [E,B,]3 [E,B,]2
+%def sc [C,G,]3 [C,G,]2
+%def sd [D,A,]3 [D,A,]2
+V:1 name="Recorder"
+%%MIDI channel 1
+% Intro (8 bars): silent for ticking & lute, bird trill pickup at bar 8
+Z7 | !mf! z3 E G |
+% A1 (16 bars): the catchy crooked 5/8 hook on wooden recorder
+!mf! A2 B c2 | d2 c B2 | A2 G E2 | G2 A B2 |
+A2 B c2 | e2 d c2 | B2 A G2 | A3 E G |
+A B c d2 | e2 d c2 | B c B A2 | G2 E G2 |
+A2 B c2 | d c B A2 | G2 E G2 | A3 z2 |
+% A2 (16 bars): bird-like upper counter-flutters while reeds carry the main hook
+!mf! z2 e g a | g2 e d2 | z2 c d e | d2 B G2 |
+z2 e g a | g a g e2 | d2 c B2 | A3 z2 |
+z2 e g a | g2 e d2 | z2 d e g | e2 d B2 |
+e2 g a2 | g e d c2 | B2 G B2 | A3 z2 |
+% B (24 bars): Mushroom Ring & Clockwork — quirky bright C-Lydian / G / D woodland hop!
+!mf! c2 d e2 | g2 f e2 | d2 c B2 | d2 e g2 |
+c2 d e2 | a2 g e2 | d2 c A2 | G3 z2 |
+c d e g2 | a g e c2 | d e d B2 | G2 B d2 |
+c2 d e2 | g e d c2 | B2 G B2 | A3 z2 |
+!mp! e g e c2 | d g d B2 | c e c A2 | B d B G2 |
+!mf! c2 d e2 | d2 e g2 | f2 e d2 | e3 z2 |
+% C (24 bars): The Giants Walk — recorder answers the heavy stomping brass with darting bird trills
+Z4 | !f! e g a g e | d e d B G | e g a g e | d3 z2 |
+Z4 | !f! g a b a g | e g e d B | c d e d c | B3 z2 |
+Z4 | !f! e g a g e | d e g e d | c B A G E | G2 A B2 |
+% D (16 bars): Clockwork breakdown (8 bars silent) then crisp staccato bird chirps building back in
+Z8 | !mp! a2 z e2 | g2 z d2 | e2 z c2 | d2 z B2 |
+!mf! e2 g a2 | g2 e d2 | c2 d e2 | d2 B G2 |
+% A3 (24 bars): Full wild climax — soaring octave hook with joyful ornaments!
+!f! a2 b c'2 | d'2 c' b2 | a2 g e2 | g2 a b2 |
+a2 b c'2 | e'2 d' c'2 | b2 a g2 | a3 e g |
+a b c' d'2 | e'2 d' c'2 | b c' b a2 | g2 e g2 |
+a2 b c'2 | d' c' b a2 | g2 e g2 | a3 z2 |
+e'2 d' c'2 | d'2 c' b2 | c'2 b a2 | b2 a g2 |
+a b c' d'2 | e' d' c' b2 | a2 g e2 | a3 z2 |
+% B2 (16 bars): Wild joyful call-and-response reprise
+!mf! c'2 d' e'2 | g'2 f' e'2 | d'2 c' b2 | d'2 e' g'2 |
+c'2 d' e'2 | a'2 g' e'2 | d'2 c' a2 | g3 z2 |
+c' d' e' g'2 | a' g' e' c'2 | d' e' d' b2 | g2 b d'2 |
+c'2 d' e'2 | g' e' d' c'2 | b2 g b2 | a3 z2 |
+% Turn (8 bars): bird fades out, leaving ticking and lute for seamless loop
+!mp! e2 d c2 | B2 G E2 | A3 z2 | Z5 |
+V:2 name="Reeds"
+%%MIDI channel 16
+% Intro (8) & A1 (16): reeds hold back so their entry in A2 hits hard!
+Z8 | Z16 |
+% A2 (16): earthy rustic reeds take the main crooked hook boldly
+!mf! A2 B c2 | d2 c B2 | A2 G E2 | G2 A B2 |
+A2 B c2 | e2 d c2 | B2 A G2 | A3 E G |
+A B c d2 | e2 d c2 | B c B A2 | G2 E G2 |
+A2 B c2 | d c B A2 | G2 E G2 | A3 z2 |
+% B (24): rests first 8 bars for light plucked mushroom dance, then enters with bouncy rustic drone-counter
+Z8 | !mp! C3 G2 | C3 G2 | D3 G2 | G3 D2 |
+C3 E2 | C3 E2 | G3 B2 | A3 z2 |
+!mf! C2 D E2 | G2 F E2 | D2 C B,2 | G,2 B, D2 |
+C2 D E2 | D2 E G2 | F2 E D2 | E3 z2 |
+% C (24): gritty earthy reed riffs grinding alongside the walking giants!
+!f! A3 E2 | A B c A2 | G3 D2 | G A B G2 |
+F3 C2 | F G A F2 | E3 B,2 | E3 z2 |
+A3 E2 | c B A G2 | G3 D2 | B A G F2 |
+F3 C2 | A G F E2 | E3 B,2 | E2 G B2 |
+A3 c2 | d c B A2 | G3 B2 | c B A G2 |
+F3 A2 | G F E D2 | E3 G2 | E3 z2 |
+% D (16): silent for 12 bars of ticking build, swells in for last 4 bars!
+Z12 | !mp! A3 E2 | G3 D2 | !mf! F3 C2 | E2 G B2 |
+% A3 (24): full blazing earthy reed lead
+!f! A2 B c2 | d2 c B2 | A2 G E2 | G2 A B2 |
+A2 B c2 | e2 d c2 | B2 A G2 | A3 E G |
+A B c d2 | e2 d c2 | B c B A2 | G2 E G2 |
+A2 B c2 | d c B A2 | G2 E G2 | A3 z2 |
+e2 d c2 | d2 c B2 | c2 B A2 | B2 A G2 |
+A B c d2 | e d c B2 | A2 G E2 | A3 z2 |
+% B2 (16): call-and-response reed answers to the high recorder
+!mp! C3 E2 | G3 E2 | D3 G2 | B3 G2 |
+C3 E2 | A3 E2 | D3 F2 | G3 z2 |
+!mf! C2 D E2 | G2 E C2 | D2 E G2 | B2 G D2 |
+C2 D E2 | G E D C2 | B,2 G, B,2 | A,3 z2 |
+% Turn (8)
+Z8 |
+V:3 name="Fiddle"
+%%MIDI channel 13
+% Intro (8) & A1 first half (8)
+Z8 | Z8 |
+% A1 second half (8): nimble earthy fiddle joins on harmony/doubling
+!mp! A B c d2 | e2 d c2 | B c B A2 | G2 E G2 |
+A2 B c2 | d c B A2 | G2 E G2 | A3 z2 |
+% A2 (16): bold double-stopped folk fiddle rhythm & counter-lead
+!mf! [AE]2 B c2 | [dA]2 c B2 | [AE]2 G E2 | [GD]2 A B2 |
+[AE]2 B c2 | [eB]2 d c2 | [BG]2 A G2 | [AE]3 z2 |
+A B c d2 | e2 d c2 | B c B A2 | G2 E G2 |
+A2 B c2 | d c B A2 | G2 E G2 | A3 z2 |
+% B (24): playful skipping folk-fiddle arpeggios and second hook
+!mf! e2 g e2 | c2 e c2 | d2 g d2 | B2 d B2 |
+e2 g e2 | a2 g e2 | d2 f d2 | g3 z2 |
+!mp! c2 d e2 | g2 e c2 | d2 e g2 | b2 g d2 |
+c2 d e2 | g e d c2 | B2 G B2 | A3 z2 |
+!mf! c2 d e2 | g2 f e2 | d2 c B2 | d2 e g2 |
+c2 d e2 | d2 e g2 | f2 e d2 | e3 z2 |
+% C (24): fierce choppy folk fiddle driving the giant stomp
+!f! A,E A E A | A,E A B c | G,D G D G | G,D G A B |
+F,C F C F | F,C F G A | E,B, E B, E | E,B, E G B |
+A,E A E A | c B A G E | G,D G D G | B A G F D |
+F,C F C F | A G F E C | E,B, E B, E | E2 G B2 |
+A2 B c2 | d c B A2 | G2 A B2 | c B A G2 |
+F2 G A2 | G F E D2 | E2 G B2 | e3 z2 |
+% D (16): enters at bar 5 of breakdown with quiet spiccato ticks, building up!
+Z4 | !mp! A,E z E,2 | A,E z E,2 | G,D z D,2 | G,D z D,2 |
+!mf! A,E A E A, | G,D G D G, | F,C F C F, | E,B, E B, E, |
+A,E A B c | G,D G A B | F,C F G A | E,B, E G B |
+% A3 (24): blazing full folk fiddle
+!f! [AE]2 B c2 | [dA]2 c B2 | [AE]2 G E2 | [GD]2 A B2 |
+[AE]2 B c2 | [eB]2 d c2 | [BG]2 A G2 | [AE]3 E G |
+A B c d2 | e2 d c2 | B c B A2 | G2 E G2 |
+A2 B c2 | d c B A2 | G2 E G2 | A3 z2 |
+e2 d c2 | d2 c B2 | c2 B A2 | B2 A G2 |
+A B c d2 | e d c B2 | A2 G E2 | A3 z2 |
+% B2 (16)
+!f! e2 g e2 | c2 e c2 | d2 g d2 | B2 d B2 |
+e2 g e2 | a2 g e2 | d2 f d2 | g3 z2 |
+c2 d e2 | g2 e c2 | d2 e g2 | b2 g d2 |
+c2 d e2 | g e d c2 | B2 G B2 | A3 z2 |
+% Turn (8)
+!mp! A,E A E A, | G,D G D G, | A,E A E A, | G,D G D G, | Z4 |
+V:4 name="Lute"
+%%MIDI channel 4
+% Intro (8): enters bar 3 right after clockwork ticking establishes the 5/8 grid
+Z2 | !mf! $la | $lg | $la | $lg | $la | $lg |
+% A1 (16)
+!mf! $la | $ld | $la | $lg | $la | $lc | $lg | $la |
+$la | $lc | $lg | $le | $la | $ld | $lg | $la |
+% A2 (16)
+!mf! $la | $ld | $la | $lg | $la | $lc | $lg | $la |
+$la | $lc | $lg | $le | $la | $ld | $lg | $la |
+% B (24): lively plucked mushroom-ring dance
+!mf! $lc | $lc | $lg | $lg | $lc | $la | $ld | $lg |
+$lc | $lc | $lg | $lg | $lc | $ld | $lg | $la |
+$lc | $lg | $la | $lg | $lc | $lg | $lf | $le |
+% C (24): sturdy plucked pulse under giant stomps
+!f! $la*2 | $lg*2 | $lf*2 | $le*2 |
+$la*2 | $lg*2 | $lf*2 | $le*2 |
+$la*2 | $lg*2 | $lf*2 | $le*2 |
+% D (16): bare hypnotic plucked lute ostinato right over the clockwork ticking!
+!mp! $la | $la | $lg | $lg | $la | $la | $lg | $lg |
+!mf! $la | $lg | $lf | $le | $la | $lg | $lf | $le |
+% A3 (24)
+!f! $la | $ld | $la | $lg | $la | $lc | $lg | $la |
+$la | $lc | $lg | $le | $la | $ld | $lg | $la |
+$lc | $lg | $la | $lg | $la | $ld | $lg | $la |
+% B2 (16)
+!mf! $lc | $lc | $lg | $lg | $lc | $la | $ld | $lg |
+$lc | $lc | $lg | $lg | $lc | $ld | $lg | $la |
+% Turn (8): seamlessly unwinds into bare clockwork ticking across the loop seam!
+!mf! $la | $lg | $la | $lg | !mp! $la | $lg | Z2 |
+V:5 name="Harp"
+%%MIDI channel 7
+% Intro (8)
+Z4 | !mp! $ha | $hg | $ha | $hg |
+% A1 (16)
+!mp! $ha | $hd | $ha | $hg | $ha | $hc | $hg | $ha |
+$ha | $hc | $hg | $he | $ha | $hd | $hg | $ha |
+% A2 (16)
+!mp! $ha | $hd | $ha | $hg | $ha | $hc | $hg | $ha |
+$ha | $hc | $hg | $he | $ha | $hd | $hg | $ha |
+% B (24): bright sparkling plucked harp interlocking with lute
+!mf! $hc | $hc | $hg | $hg | $hc | $ha | $hd | $hg |
+$hc | $hc | $hg | $hg | $hc | $hd | $hg | $ha |
+$hc | $hg | $ha | $hg | $hc | $hg | $hf | $he |
+% C (24): rests while giants stomp so C feels heavy and contrasting, returns on last 8 bars
+Z16 | !mp! $ha*2 | $hg*2 | $hf*2 | $he*2 |
+% D (16): enters bar 5 of breakdown
+Z4 | !mp! $ha*2 | $hg*2 | $ha | $hg | $hf | $he | $ha | $hg | $hf | $he |
+% A3 (24)
+!mf! $ha | $hd | $ha | $hg | $ha | $hc | $hg | $ha |
+$ha | $hc | $hg | $he | $ha | $hd | $hg | $ha |
+$hc | $hg | $ha | $hg | $ha | $hd | $hg | $ha |
+% B2 (16)
+!mf! $hc | $hc | $hg | $hg | $hc | $ha | $hd | $hg |
+$hc | $hc | $hg | $hg | $hc | $hd | $hg | $ha |
+% Turn (8)
+!mp! $ha | $hg | $ha | $hg | Z4 |
+V:6 name="Battle Strings"
+%%MIDI channel 3
+% Intro (8), A1 (16), A2 first half (8)
+Z8 | Z16 | Z8 |
+% A2 second half (8): earthy choppy 3+2 strings enter
+!mp! $sa | $sc | $sg | $se | $sa | $sd | $sg | $sa |
+% B (24): quiet sustained woodland chords in second half of B
+Z8 | !p! [CEG]5 | [CEG]5 | [B,DG]5 | [B,DG]5 | [CEG]5 | [DFA]5 | [B,DG]5 | [A,CE]5 |
+!mp! $sc | $sg | $sa | $sg | $sc | $sg | $sf | $se |
+% C (24): heavy earthy 3+2 battle string ostinato for the giants!
+!f! $sa*2 | $sg*2 | $sf*2 | $se*2 |
+$sa*2 | $sg*2 | $sf*2 | $se*2 |
+$sa*2 | $sg*2 | $sf*2 | $se*2 |
+% D (16): silent 8 bars, creeps back in on bars 9-16
+Z8 | !mp! $sa | $sg | $sf | $se | !mf! $sa | $sg | $sf | $se |
+% A3 (24): full wild driving strings
+!f! $sa | $sd | $sa | $sg | $sa | $sc | $sg | $sa |
+$sa | $sc | $sg | $se | $sa | $sd | $sg | $sa |
+$sc | $sg | $sa | $sg | $sa | $sd | $sg | $sa |
+% B2 (16)
+!mf! $sc*2 | $sg*2 | $sc | $sa | $sd | $sg |
+$sc*2 | $sg*2 | $sc | $sd | $sg | $sa |
+% Turn (8)
+Z8 |
+V:7 name="Bowed Bass"
+%%MIDI channel 5
+% Intro (8)
+Z4 | !mp! A,,3 E,,2 | G,,3 D,,2 | A,,3 E,,2 | G,,3 D,,2 |
+% A1 (16): bouncy earthy 3+2 bass line
+!mf! A,,3 E,,2 | D,,3 A,,2 | A,,3 E,,2 | G,,3 D,,2 |
+A,,3 E,,2 | C,,3 G,,2 | G,,3 D,,2 | A,,3 E,,2 |
+A,,3 E,,2 | C,,3 G,,2 | G,,3 D,,2 | E,,3 B,,,2 |
+A,,3 E,,2 | D,,3 A,,2 | G,,3 D,,2 | A,,3 E,,2 |
+% A2 (16)
+!mf! A,,3 E,,2 | D,,3 A,,2 | A,,3 E,,2 | G,,3 D,,2 |
+A,,3 E,,2 | C,,3 G,,2 | G,,3 D,,2 | A,,3 E,,2 |
+A,,3 E,,2 | C,,3 G,,2 | G,,3 D,,2 | E,,3 B,,,2 |
+A,,3 E,,2 | D,,3 A,,2 | G,,3 D,,2 | A,,3 E,,2 |
+% B (24)
+!mf! C,,3 G,,2 | C,,3 G,,2 | G,,3 D,,2 | G,,3 D,,2 |
+C,,3 G,,2 | A,,3 E,,2 | D,,3 A,,2 | G,,3 D,,2 |
+C,,3 G,,2 | C,,3 G,,2 | G,,3 D,,2 | G,,3 D,,2 |
+C,,3 G,,2 | D,,3 A,,2 | G,,3 D,,2 | A,,3 E,,2 |
+C,,3 G,,2 | G,,3 D,,2 | A,,3 E,,2 | G,,3 D,,2 |
+C,,3 G,,2 | G,,3 D,,2 | F,,3 C,,2 | E,,3 B,,,2 |
+% C (24): heavy lumbering giant bass steps!
+!f! A,,2 A,, E,,2 | A,,3 G,,2 | G,,2 G,, D,,2 | G,,3 F,,2 |
+F,,2 F,, C,,2 | F,,3 E,,2 | E,,2 E,, B,,,2 | E,,3 G,,2 |
+A,,2 A,, E,,2 | A,,3 G,,2 | G,,2 G,, D,,2 | G,,3 F,,2 |
+F,,2 F,, C,,2 | F,,3 E,,2 | E,,2 E,, B,,,2 | E,,3 G,,2 |
+A,,3 E,,2 | A,,2 G,, E,,2 | G,,3 D,,2 | G,,2 F,, D,,2 |
+F,,3 C,,2 | F,,2 E,, C,,2 | E,,3 B,,,2 | E,,2 G,, B,,2 |
+% D (16): silent for 4 bars, then deep plucked-like quiet bass re-enters
+Z4 | !mp! A,,3 z2 | A,,3 z2 | G,,3 z2 | G,,3 z2 |
+!mf! A,,3 E,,2 | G,,3 D,,2 | F,,3 C,,2 | E,,3 B,,,2 |
+A,,3 E,,2 | G,,3 D,,2 | F,,3 C,,2 | E,,3 G,,2 |
+% A3 (24)
+!f! A,,3 E,,2 | D,,3 A,,2 | A,,3 E,,2 | G,,3 D,,2 |
+A,,3 E,,2 | C,,3 G,,2 | G,,3 D,,2 | A,,3 E,,2 |
+A,,3 E,,2 | C,,3 G,,2 | G,,3 D,,2 | E,,3 B,,,2 |
+A,,3 E,,2 | D,,3 A,,2 | G,,3 D,,2 | A,,3 E,,2 |
+C,,3 G,,2 | G,,3 D,,2 | A,,3 E,,2 | G,,3 D,,2 |
+A,,3 E,,2 | D,,3 A,,2 | G,,3 D,,2 | A,,3 E,,2 |
+% B2 (16)
+!mf! C,,3 G,,2 | C,,3 G,,2 | G,,3 D,,2 | G,,3 D,,2 |
+C,,3 G,,2 | A,,3 E,,2 | D,,3 A,,2 | G,,3 D,,2 |
+C,,3 G,,2 | C,,3 G,,2 | G,,3 D,,2 | G,,3 D,,2 |
+C,,3 G,,2 | D,,3 A,,2 | G,,3 D,,2 | A,,3 E,,2 |
+% Turn (8)
+!mp! A,,3 E,,2 | G,,3 D,,2 | A,,3 E,,2 | G,,3 D,,2 | Z4 |
+V:8 name="Giant Low Brass"
+%%MIDI channel 14
+% Intro (8), A1 (16), A2 (16), B (24) — saved mostly for the Giants (C) and full climax (A3)!
+Z8 | Z16 | Z16 | Z24 |
+% C (24): THE GIANTS WALK — massive earthy low-brass stomping calls!
+!f! [A,,E,]3 z2 | [A,,E,]2 [G,,D,] [A,,E,]2 | [G,,D,]3 z2 | [G,,D,]2 [F,,C,] [G,,D,]2 |
+[F,,C,]3 z2 | [F,,C,]2 [E,,B,,] [F,,C,]2 | [E,,B,,]3 z2 | [E,,B,,]2 [G,,D,]2 z |
+[A,,E,]3 [A,,E,]2 | [A,,E,]2 [G,,D,] [E,,B,,]2 | [G,,D,]3 [G,,D,]2 | [G,,D,]2 [F,,C,] [D,,A,,]2 |
+[F,,C,]3 [F,,C,]2 | [F,,C,]2 [E,,B,,] [C,,G,,]2 | [E,,B,,]5 | [E,,B,,]2 [G,,D,] [B,,F,]2 |
+[A,,E,]5 | [A,,E,]3 [G,,D,]2 | [G,,D,]5 | [G,,D,]3 [F,,C,]2 |
+[F,,C,]5 | [F,,C,]3 [E,,B,,]2 | [E,,B,,]5 | [E,,B,,]3 z2 |
+% D (16): silent until last 2 bars pickup
+Z14 | !mp! [F,,C,]5 | !mf! [E,,B,,]3 [G,,D,]2 |
+% A3 (24): bold giant horn blasts punctuating the wild climax
+!f! [A,,E,]3 z2 | [D,A,]3 z2 | [A,,E,]3 z2 | [G,,D,]3 z2 |
+[A,,E,]3 z2 | [C,G,]3 z2 | [G,,D,]3 z2 | [A,,E,]3 z2 |
+[A,,E,]3 z2 | [C,G,]3 z2 | [G,,D,]3 z2 | [E,,B,,]3 z2 |
+[A,,E,]3 z2 | [D,A,]3 z2 | [G,,D,]3 z2 | [A,,E,]3 z2 |
+[C,G,]5 | [G,,D,]5 | [A,,E,]5 | [G,,D,]5 |
+[A,,E,]3 [D,A,]2 | [G,,D,]3 [E,,B,,]2 | [G,,D,]3 [E,,B,,]2 | [A,,E,]5 |
+% B2 (16) & Turn (8)
+Z16 | Z8 |
+V:12 name="Hand Drums and Ticking"
+%%MIDI channel 6
+[K:C]
+% Intro (8): bare crisp clockwork ticking in 5/8, then hand drums join at bar 5
+!mf! $dt | $dt | $dt2 | $dt2 | $dh | $dh | $dh | $dfill |
+% A1 (16): lively earthy hand drums + crisp ticking
+!mf! $dh | $dh2 | $dh | $dh2 | $dh | $dh2 | $dh | $dfill |
+$dh | $dh2 | $dh | $dh2 | $dh | $dh2 | $dh | $dfill |
+% A2 (16): brisker slap & shaker drive
+!f! $dh3 | $dh2 | $dh3 | $dh2 | $dh3 | $dh2 | $dh3 | $dfill |
+$dh3 | $dh2 | $dh3 | $dh2 | $dh3 | $dh2 | $dh3 | $dfill |
+% B (24): light hopping mushroom/clockwork hand-drum & woodblock groove
+!mf! $dt2 | $dh | $dt2 | $dh | $dt2 | $dh | $dt2 | $dfill |
+$dh | $dh2 | $dh | $dh2 | $dh | $dh2 | $dh | $dfill |
+$dh3 | $dh2 | $dh3 | $dh2 | $dh3 | $dh2 | $dh3 | $dfill |
+% C (24): heavy giant stomp + wild hand drums!
+!f! $dgi | $dgi2 | $dgi | $dgi2 | $dgi | $dgi2 | $dgi | $dfill |
+$dgi | $dgi2 | $dgi | $dgi2 | $dgi | $dgi2 | $dgi | $dfill |
+$dgi | $dgi2 | $dgi | $dgi2 | $dgi | $dgi2 | $dgi | $dfill |
+% D (16): bare clockwork ticking & woodblock breakdown, building back up!
+!mp! $dt | $dt | $dbrk | $dbrk | $dt2 | $dt2 | $dbrk | $dt2 |
+!mf! $dh | $dh | $dh2 | $dh2 | $dh3 | $dh2 | $dh3 | $dfill |
+% A3 (24): full wild percussion — giant stomps, hand drums, woodblock, ticking!
+!f! $dgi | $dh2 | $dh3 | $dh2 | $dgi | $dh2 | $dh3 | $dfill |
+$dgi | $dh2 | $dh3 | $dh2 | $dgi | $dh2 | $dh3 | $dfill |
+$dgi | $dgi2 | $dgi | $dgi2 | $dgi | $dh2 | $dh3 | $dfill |
+% B2 (16)
+!mf! $dh | $dh2 | $dh | $dh2 | $dh | $dh2 | $dh | $dfill |
+$dh3 | $dh2 | $dh3 | $dh2 | $dh3 | $dh2 | $dh3 | $dfill |
+% Turn (8): peels cleanly back down to bare clockwork ticking & hand drum tap into Bar 1!
+!mf! $dh | $dh | $dt2 | $dt2 | !mp! $dt2 | $dt | $dt | $dt |

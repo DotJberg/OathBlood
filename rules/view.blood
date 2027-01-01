@@ -1,0 +1,209 @@
+namespace rules
+
+@derive(Copy, std.Json)
+pub struct Change { pub at: u64, pub tile: Tile }
+
+/// What one team may know after an order. The host sends this to its players and nothing else, so a
+/// player's own copy of the game never holds a hidden squad.
+@derive(std.Json)
+pub struct View {
+    pub team: u64
+    pub players: Vec<Player>
+    pub squads: Vec<Squad>
+    pub shrines: Vec<Shrine>
+    pub score: Vec<i32>
+    pub round: i32
+    pub turn: u64
+    pub over: bool
+    pub winner: Option<u64>
+    pub events: Vec<Event>
+    /// Tiles that differ from the map as it started. Everyone hears of those, but not of spores nobody has seen.
+    pub changes: Vec<Change>
+    /// One letter for each tile: 1 if the team sees it.
+    pub seen: str
+    /// The squads of this team whose last move their player may still take back.
+    pub back: Vec<u64>
+    /// The players who are people, one bit for each.
+    pub people: u32 = 0
+    /// The order of the goes, the squad of this go if it is one of this team's, and how many squads each player has
+    /// left to play in this round.
+    pub order: Vec<u64> = []
+    pub chosen: Option<u64> = .None
+    pub left: Vec<i32> = []
+    /// How many goes have ended.
+    pub goes: u64 = 0
+}
+
+/// Whom a team knows of while these events are told: those it knows of now, and those it saw fall.
+pub fn Match.told(m: Match, team: u64, events: Vec<Event>) -> Vec<bool> {
+    let told = m.known_to(team)
+    for e in events {
+        if e is .Fell { squad, teams } && (team == EVERYONE || (teams >> team.to_u32()) & 1 == 1) { told[squad] = true }
+    }
+    told
+}
+
+/// What `team` hears of these events: the one rule for the host's screen and for the views of guests. Told twice, it
+/// changes nothing more.
+pub fn Match.heard(m: Match, team: u64, events: Vec<Event>) -> Vec<Event> {
+    let bit: u32 = 1
+    let mine = if team == EVERYONE { std.u32.MAX } else { bit << team.to_u32() }
+    let out: Vec<Event> = []
+    let told: Vec<bool> = m.told(team, events)
+    for e in events {
+        match e {
+            .Moved { squad, from, to, teams } => {
+                if teams & mine == 0 { continue }
+                // Where an enemy came from, or went, may be out of sight.
+                let start = m.team_of(squad) == team || m.sees_tile(team, from.x, from.y)
+                if start || told[squad] { out.push(.Moved { squad, from: if start { from } else { to }, to: if told[squad] { to } else { from }, teams: mine }) }
+            }
+            .Hit { by, squad, at, damage, soaked, teams } => if teams & mine != 0 { out.push(.Hit { by: if told[by] || m.team_of(by) == team { by } else { squad }, squad, at, damage, soaked, teams: mine }) }
+            .Used { squad, skill, at, teams } => {
+                if teams & mine == 0 { continue }
+                // Whoever sees a dragon sees which way it breathes.
+                let there = m.team_of(squad) == team || m.sees_tile(team, at.x, at.y) || skill == BREATH && told[squad]
+                if there || told[squad] { out.push(.Used { squad, skill, at: if there { at } else { m.squads[squad].at }, teams: mine }) }
+            }
+            .Healed { squad, amount, teams } => if teams & mine != 0 { out.push(.Healed { squad, amount, teams: mine }) }
+            .Fell { squad, teams } => {
+                if teams & mine != 0 { out.push(.Fell { squad, teams: mine }) }
+            }
+            // Whoever sees everything needs no ears.
+            .Heard { at, teams } => if teams & mine != 0 && team != EVERYONE { out.push(.Heard { at, teams: mine }) }
+            // The tile may have come into sight only by the blow, and whoever struck it is still unknown.
+            .Struck { by, at, .. } => if m.sees_tile(team, at.x, at.y) && (told[by] || m.team_of(by) == team) { out.push(e) }
+            .Burned { at } | .Exploded { at } | .Trampled { at } => if m.sees_tile(team, at.x, at.y) { out.push(e) }
+            .Ambushed { squad, .. } => if m.team_of(squad) == team { out.push(e) }
+            .Vanished { squad, at, teams } => if teams & mine != 0 && !told[squad] { out.push(.Vanished { squad, at, teams: mine }) }
+            .Rose { squad, at, teams } => if teams & mine != 0 { out.push(.Rose { squad, at, teams: mine }) }
+            .Swore { player, at } => out.push(.Swore { player, at: if at is .Some(s) && (m.players[player].team == team || m.sees_tile(team, s.x, s.y)) { at } else { .None } })
+            .Captured { .. } | .Fled { .. } | .Left { .. } | .OutOfTime { .. } | .Happened { .. } | .Brimmed { .. } | .Came { .. } => out.push(e)
+        }
+    }
+    out
+}
+
+/// Hides everything `team` can't know. `board` is the map as it started.
+pub fn Match.view_for(m: Match, team: u64, board: Board) -> View {
+    let bit: u32 = 1
+    let mine = bit << team.to_u32()
+    let events = m.heard(team, m.events)
+    let told: Vec<bool> = m.told(team, m.events)
+    let squads: Vec<Squad> = []
+    let other = m.players.find_index({ p => p.team != team }) ?? 0
+    for i in 0..m.squads.len() {
+        // A dead squad and a hidden one look the same. Neither may pass for one of this team's own.
+        let show = told[i] || m.team_of(i) == team
+        // How far an enemy has come would give away where it was. Which other teams know of a squad is for nobody to know.
+        squads.push(if show && m.team_of(i) != team { Squad { spent: 0, origin: m.squads[i].at, hunted: m.squads[i].hunted & mine, placed: m.squads[i].placed & mine, fresh: 0, ..m.squads[i] } } else if show { Squad { hunted: m.squads[i].hunted & mine, placed: m.squads[i].placed & mine, fresh: 0, ..m.squads[i] } } else { Squad { kind: 0, owner: other, at: Spot { x: 0, y: 0 }, hp: 0 } })
+    }
+    // Whether an enemy's bowl is full is no secret. How much is missing is, and which people most of them are.
+    let players = m.players.clone()
+    for p in 0..players.len() {
+        if players[p].team == team { continue }
+        // Nor what else it could be.
+        players[p].vows = 0
+        players[p].bowl = if m.brims(p) { m.bowl_size(p) } else { 0 }
+        if !m.brims(p) && !players[p].sworn { players[p].people = NO_OATH }
+    }
+    let changes: Vec<Change> = []
+    let seen = ""
+    for t in 0..board.tiles.len() {
+        let tile = Tile { spores: m.knows_spores(team, t), ..m.board.tiles[t] }
+        if tile != board.tiles[t] { changes.push(Change { at: t, tile }) }
+        seen.push(if m.seen[team * board.tiles.len() + t] { "1" } else { "0" })
+    }
+    let back: Vec<u64> = []
+    for p in 0..m.players.len() {
+        if m.players[p].team == team && m.takes_back(p) is .Some(i) { back.push(i) }
+    }
+    // Which squad of another team has its go would give a hidden one away. How many each player has left to play
+    // shows in the goes anyway.
+    let chosen: Option<u64> = if m.chosen is .Some(i) && m.team_of(i) == team { m.chosen } else { .None }
+    View {
+        team, players, squads, shrines: m.shrines.clone(), score: m.score.clone(), round: m.round
+        turn: m.turn, over: m.over, winner: m.winner, events, changes, seen
+        back
+        people: m.people, order: m.order.clone(), chosen, left: [m.goes_left(p) for p in 0..m.players.len()], goes: m.goes
+    }
+}
+
+/// No number of a match comes near this. A host's larger one would overflow where a guest adds it up.
+const MOST_TOLD: i32 = 1_000_000
+
+fn sane(n: i32) -> bool { n >= -MOST_TOLD && n <= MOST_TOLD }
+
+/// Makes a match show what a view says. `Illegal` means the view doesn't fit the match.
+pub fn Match.show(mut m: Match, move v: View) fails { Illegal } {
+    let tiles = m.board.tiles.len()
+    let players = m.players.len()
+    let fits = v.seen.len() == tiles && v.team < m.score.len() && v.score.len() == m.score.len() && v.players.len() == players && v.turn < players
+    if !fits || !sane(v.round) || v.score.any({ n => !sane(n) }) { fail illegal("the host sent something that doesn't fit this match") }
+    for p in v.players {
+        if p.team >= m.score.len() || p.start >= m.board.starts.len() || p.people > NO_OATH || p.vows >> OATHS.len().to_u32() != 0 || !sane(p.brought) || !sane(p.bowl) || !sane(p.charms) { fail illegal("the host sent a player that can't exist") }
+    }
+    if v.shrines.len() != m.shrines.len() { fail illegal("the host sent shrines that aren't on this map") }
+    for i in 0..v.shrines.len() {
+        let held = match v.shrines[i].team { .Some(t) => t < m.score.len(), .None => true }
+        if v.shrines[i].at != m.shrines[i].at || !held { fail illegal("the host sent shrines that aren't on this map") }
+    }
+    let stood: Set<u64> = Set.new()
+    for s in v.squads {
+        if s.kind >= m.stats.len() || s.owner >= players || !m.board.holds(s.at) || !m.board.holds(s.origin) || s.hp < 0 || s.hp > m.stats[s.kind].hp || [s.shield, s.barrier, s.spent, s.lost, s.wait, s.held].any({ n => !sane(n) }) { fail illegal("the host sent a squad that can't exist") }
+        if s.hp > 0 && !stood.insert(m.board.cell(s.at)) { fail illegal("the host sent two squads in one place") }
+    }
+    for e in v.events {
+        let known = match e {
+            .Moved { squad, from, to, .. } => squad < v.squads.len() && m.board.holds(from) && m.board.holds(to)
+            .Healed { squad, amount, .. } => squad < v.squads.len() && sane(amount)
+            .Fell { squad, .. } | .Ambushed { squad, .. } => squad < v.squads.len()
+            .Used { squad, skill, at, .. } => squad < v.squads.len() && skill < SKILLS.len() && m.board.holds(at)
+            .Burned { at } | .Exploded { at } | .Trampled { at } => m.board.holds(at)
+            .Happened { what } => what < m.board.happenings.len()
+            .Came { wave, side } => m.goal is .Waves && wave >= 1 && wave <= m.board.waves() && (side is .None || side is .Some(s) && s < 4)
+            .Hit { by, squad, at, damage, soaked, .. } => by < v.squads.len() && squad < v.squads.len() && m.board.holds(at) && sane(damage) && sane(soaked)
+            .Struck { by, at, damage } => by < v.squads.len() && m.board.holds(at) && sane(damage)
+            .Heard { at, .. } => m.board.holds(at)
+            .Rose { squad, at, .. } | .Vanished { squad, at, .. } => squad < v.squads.len() && m.board.holds(at)
+            .Swore { player, at } => player < players && (at is .None || at is .Some(s) && m.board.holds(s))
+            .Captured { player } | .Fled { player } | .Left { player } | .OutOfTime { player } | .Brimmed { player } => player < players
+        }
+        if !known { fail illegal("the host sent news about nobody") }
+    }
+    for c in v.changes {
+        if c.at >= tiles || !sane(c.tile.hp) || c.tile.floors < 0 || c.tile.floors > FLOORS || c.tile.house >= 0 && c.tile.house != m.board.tiles[c.at].house { fail illegal("the host changed a tile that isn't there") }
+    }
+    if v.winner is .Some(t) && t >= m.score.len() { fail illegal("the host sent a winner who isn't playing") }
+    if v.back.find_index({ i => i >= v.squads.len() }) is .Some(_) || v.people >> players.to_u32() != 0 || v.left.len() != players || v.order.len() != players || v.order.any({ p => p >= players }) || v.chosen is .Some(c) && c >= v.squads.len() { fail illegal("the host sent news about nobody") }
+    for c in v.changes { m.board.tiles[c.at] = c.tile }
+    m.terrain += 1
+    m.at = Vec.filled(m.board.cells(), -1)
+    m.leaders = []
+    for i in 0..v.squads.len() {
+        let s = v.squads[i]
+        if s.hp <= 0 { continue }
+        m.set_at(s.at, i.to_i32())
+        if m.leads(v.players, i, s) { m.leaders.push(i) }
+    }
+    for t in 0..tiles {
+        m.seen[v.team * tiles + t] = v.seen.byte(t) == '1'
+        m.spored[v.team * tiles + t] = m.board.tiles[t].spores
+    }
+    m.players = v.players
+    // How it was before, only the host knows.
+    m.back = [Undo { squad: i, was: v.squads[i], now: v.squads[i] } for i in v.back]
+    m.people = v.people
+    m.order = v.order
+    m.chosen = v.chosen
+    m.left = v.left
+    m.goes = v.goes
+    m.squads = v.squads
+    m.shrines = v.shrines
+    m.score = v.score
+    m.round = v.round
+    m.turn = v.turn
+    m.over = v.over
+    m.winner = v.winner
+    m.events = v.events
+}

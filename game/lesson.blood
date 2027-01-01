@@ -1,0 +1,562 @@
+namespace game
+
+// The lessons: eight small situations on a map of their own. Each builds its own match, so nothing a player does in
+// one can spoil the next, and one that went wrong is set up again.
+
+/// Coins for the first time the last lesson is won.
+const LESSON_PAY: i32 = 200
+/// Units along the top of the battle that hold the lesson's words.
+const BAND: i32 = 132
+/// After this many rounds the lesson is set up again, well before the rules would end the match.
+const PATIENCE: i32 = 12
+
+/// The first lessons with the skill's button, with **Target structures**, with somebody to find in the fog, and with rounds and scores.
+const SKILL_LESSON: u64 = 4
+const WALLS_LESSON: u64 = 5
+const FOG_LESSON: u64 = 6
+const MATCH_LESSON: u64 = 7
+
+/// What to do, what to do after that in a lesson with two parts, what to say when it went wrong, and what to remember.
+struct Lesson { name: str, words: str, then: str = "", wrong: str, learned: str }
+
+const LESSONS: [Lesson; 8] = [
+    Lesson { name: "Walk", words: "Click your footmen. Then click the marked tile twice to send them there.", wrong: "Your footmen are gone. Let's start again.", learned: "A squad can reach the pale tiles. A step across a corner counts as one, like a straight one. You can also drag from a squad across the tiles to draw its path yourself." }
+    Lesson { name: "Take a shrine", words: "Stand on a shrine when the round ends and it is yours. Move your footmen there, then press End turn.", wrong: "Time is up. Let's start again.", learned: "You hold this shrine now, and you still hold it when your squad walks on. You only lose it when an enemy stands on it at the end of a round." }
+    Lesson { name: "Shoot from cover", words: "Move your archers behind the low wall. Point at the goblins to see what a shot would do, then click them to shoot.", wrong: "Your archers stood in the open, where anyone can shoot back. Shoot from behind the low wall.", learned: "The wall stopped a quarter of the damage they shot back. The green skull is their poison: it costs health next turn. After an attack a squad can still use the moves it has left." }
+    Lesson { name: "Hold the line", words: "Riders are coming for your archers. Move your spearmen into the gap and press End turn.", then: "The players take turns, one squad each. Now shoot the riders with your archers. Every other friend beside the target adds 10% damage. Here that is your spearmen.", wrong: "The riders got through to your archers. Your spearmen must stand in the gap.", learned: "Spearmen strike first when riders attack them. And no squad can walk past an enemy that fights hand to hand." }
+    Lesson { name: "Use a skill", words: "Your archers have a skill: Volley. Click its button or press Q, then click the raiders in the middle.", wrong: "The raiders are gone, but you didn't use the skill. Try again and use it.", learned: "Volley also hit the squads beside them. A skill replaces the attack for that turn. Then it rests for a few turns." }
+    Lesson { name: "Bring down a tower", words: "Goblins sit in the tower on the right. You see into it while somebody is inside. Click your catapult, then Target structures or press F, then the tower.", wrong: "The tower still stands. Use Target structures with your catapult.", learned: "The tower is a ruin, and the squad in it was hurt. Siege engines can't move and shoot in the same turn." }
+    Lesson { name: "Look into the fog", words: "Your squads don't see what lies under the grey mist. And a forest hides squads until you are two tiles away. Ride there and find the raiders.", wrong: "Your riders are gone. Let's start again.", learned: "Now your whole army can see them. Fast riders and flyers are the eyes of an army. Squads with Stealth hide anywhere. When they attack, you only learn from which tile." }
+    Lesson { name: "Win a match", words: "Your fallen squads have filled your bowl with blood, so you can keep your oath. Click the bowl, then the raiders. Then take their shrine with your footmen and press End turn.", then: "The round ends when every squad has had its turn. Your archers are left. Click them, then press Stay here.", wrong: "The shrine must be yours when the round ends. Try again.", learned: "Four rounds with the most shrines win a duel. Every faction has a blood oath of its own: one great deed, once in a match, when your bowl is full. And the last points of an army buy extras, small helps for the whole match." }
+]
+
+const GROUND: str = "name: The Practice Field\npoints: 500\nmode: shrines\nstart: 0 2 3 4 0 0\nstart: 13 2 3 4 15 0\nmap:\nffff.f...#.f...f\nf..S.....#.....f\nf........#...2..\n.........#......\n===============.\n....w....#.S....\n....w....#...fff\nf...w.f..#...fff\nff..fff..#f.ffff\n"
+
+const SHRINE: rules.Spot = rules.Spot { x: 3, y: 1 }
+const FAR_SHRINE: rules.Spot = rules.Spot { x: 11, y: 5 }
+const BREACH: rules.Spot = rules.Spot { x: 9, y: 4 }
+const TOWER: rules.Spot = rules.Spot { x: 13, y: 2, floor: 1 }
+
+/// Whether the first part of a lesson with two parts is done.
+fn half_done(m: rules.Match, n: u64) -> bool {
+    match n {
+        3 => charged(m) is .Some(_)
+        MATCH_LESSON => m.squads[1].done && m.squads[1].at == FAR_SHRINE && !m.squads[0].done && !m.over
+        _ => false
+    }
+}
+
+/// Who stands where, the player's squads first. Zero is a full squad, and more is what is left of its health.
+fn cast_of(n: u64) -> Vec<(str, u64, rules.Spot, i32)> {
+    let at: fn(i32, i32) -> rules.Spot = { x, y => rules.Spot { x, y } }
+    match n {
+        0 => [("footmen", 0, at(1, 3), 0), ("goblins", 1, at(15, 1), 0)]
+        1 => [("footmen", 0, at(5, 3), 0), ("goblins", 1, at(15, 1), 0)]
+        2 => [("archers", 0, at(1, 6), 0), ("goblin-bows", 1, at(6, 6), 0)]
+        3 => [("spearmen", 0, at(7, 6), 0), ("archers", 0, at(8, 3), 0), ("boar-riders", 1, at(14, 4), 0)]
+        4 => [("archers", 0, at(3, 4), 0), ("raiders", 1, at(6, 4), 0), ("raiders", 1, at(6, 3), 0), ("raiders", 1, at(7, 4), 0)]
+        5 => [("catapult", 0, at(10, 5), 0), ("footmen", 0, at(12, 3), 0), ("goblin-bows", 1, TOWER, 0)]
+        // The view follows the riders, and from here the raiders don't come up under the orders.
+        6 => [("outriders", 0, at(10, 4), 0), ("raiders", 1, at(14, 6), 0)]
+        _ => [("archers", 0, at(10, 2), 0), ("footmen", 0, at(10, 7), 0), ("raiders", 1, FAR_SHRINE, 15), ("goblins", 1, at(15, 1), 0)]
+    }
+}
+
+/// All of them, from every lesson.
+fn everybody() -> Vec<(str, u64, rules.Spot, i32)> {
+    let all: Vec<(str, u64, rules.Spot, i32)> = []
+    for n in 0..LESSONS.len() { for c in cast_of(n) { all.push(c.clone()) } }
+    all
+}
+
+/// The match of a lesson, as it begins.
+fn lesson_match(book: rules.Book, n: u64) -> rules.Match fails { rules.BadData } {
+    let m = rules.Match.new(rules.parse_board("lessons", GROUND)?, book, rules.Setup { goal: .Shrines, armies: [[], []], teams: [0, 1], seed: n })
+    // The player always begins.
+    m.order = [0, 1]
+    m.turn = 0
+    for c in cast_of(n) {
+        let .Some(kind) = book.find(c.0) else { fail rules.BadData { file: "units.txt", line: 0, why: "the lessons need ${c.0}" } }
+        let u = m.stats[kind]
+        m.set_at(c.2, m.squads.len().to_i32())
+        m.squads.push(rules.Squad { kind, owner: c.1, at: c.2, hp: if c.3 > 0 { c.3 } else { u.hp }, shield: u.soak() })
+        m.players[c.1].brought += u.cost
+    }
+    if n == MATCH_LESSON {
+        m.score[0] = rules.shrine_goal(2) - 1
+        for i in 0..m.shrines.len() { m.shrines[i].team = .Some(if m.shrines[i].at == SHRINE { 0u64 } else { 1 }) }
+    }
+    for p in 0..2u64 {
+        m.players[p].playing = true
+        m.players[p].start = p
+        m.relook(p)
+    }
+    if n == MATCH_LESSON {
+        // A star that falls is the oath that shows best what one can do.
+        m.players[0].people = rules.OATHS.find_index({ o => o.people == "ryole" }) ?? rules.NO_OATH
+        m.players[0].bowl = m.bowl_size(0)
+    }
+    m
+}
+
+/// Whether squad `by` attacked squad `foe` in the course of this match.
+fn attacked(m: rules.Match, by: u64, foe: u64) -> bool { m.orders.find_index({ o => o is .Act { squad, target: .Some(.Squad(d)), .. } && squad == by && d == foe }) is .Some(_) }
+
+fn covered(m: rules.Match) -> bool {
+    let (mine, foe) = (m.squads[0], m.squads[1])
+    m.cover(m.stats[foe.kind], foe.at, mine.at, m.stats[mine.kind].class) > 0
+}
+
+/// The order with which the riders of the fourth lesson hit the spears.
+fn charged(m: rules.Match) -> Option<u64> { m.orders.find_index({ o => o is .Act { squad: 2, target: .Some(.Squad(0)), .. } }) }
+
+/// Whether the player has done what the lesson asks.
+fn passed(m: rules.Match, n: u64) -> bool {
+    match n {
+        0 => m.squads[0].at == rules.Spot { x: 5, y: 3 }
+        1 => m.shrines.find_index({ s => s.at == SHRINE && s.team == .Some(0) }) is .Some(_)
+        2 => attacked(m, 0, 1) && covered(m)
+        3 => charged(m) is .Some(k) && (m.squads[2].hp == 0 || m.orders.slice(k, m.orders.len()).any({ o => o is .Act { squad: 1, target: .Some(.Squad(2)), .. } }))
+        4 => m.squads[0].wait > 0
+        5 => !(m.board.tile(TOWER.x, TOWER.y).ground is .Building)
+        6 => m.sees(0, 1)
+        _ => m.over && m.winner == .Some(0)
+    }
+}
+
+/// Whether it can't be done any more, or went the wrong way.
+fn missed(m: rules.Match, n: u64) -> bool {
+    if passed(m, n) { return false }
+    let fallen = m.squads.find_index({ s => s.owner == 0 && s.hp == 0 }) is .Some(_)
+    let astray = n == 2 && attacked(m, 0, 1) || n == 3 && attacked(m, 2, 1)
+    m.over || fallen || astray || m.round > PATIENCE
+}
+
+/// The enemy's turn. It has one squad that matters, and the rest stay. Only the riders of the fourth lesson do anything: they go for the archers, or whoever is in the way.
+fn drill(mut m: rules.Match, n: u64) fails { rules.Illegal } {
+    if m.over || m.turn != 1 { return }
+    if n == 3 && m.squads[2].hp > 0 {
+        // The riders know who they are after.
+        for i in 0..2u64 { m.squads[i].hunted = 2 }
+        let known = m.known_to(1)
+        let r = m.reach(2, known)
+        let best = m.squads[2].at
+        for foe in [1u64, 0] {
+            for cell in r.cells {
+                let s = m.board.spot(cell)
+                if m.squads[foe].hp > 0 && m.can_stop(2, known, s) && m.can_attack(2, s, .Squad(foe), known) {
+                    m.act(2, s, .Some(.Squad(foe)))?
+                    if !m.over && m.turn == 1 { m.end_turn() }
+                    return
+                }
+                if m.can_stop(2, known, s) && s.steps_to(m.squads[1].at) < best.steps_to(m.squads[1].at) { best = s }
+            }
+        }
+        m.act(2, best, .None)?
+    }
+    if !m.over && m.turn == 1 { m.end_turn() }
+}
+
+// ---- Pointing ----
+
+/// What the arrow points at.
+@derive(Copy, Eq, Show)
+enum Hint { Nothing, Place(rules.Spot), Skill, Walls, EndTurn, StartOver, Bowl }
+
+/// Leads squad `i` to a place or a target there. If it strayed too far for that, the next turn may do, or else starting over is quicker.
+fn Battle.lead(b: Battle, i: u64, to: rules.Spot, aim: Aiming) -> Hint {
+    if b.m.squads[i].done || b.m.chosen is .Some(j) && j != i { return .EndTurn }
+    if b.picked != .Some(i) { return .Place(b.m.squads[i].at) }
+    // The same button takes an aim back.
+    if b.aim != aim { return if aim is .Skill || b.aim is .Skill { .Skill } else { .Walls } }
+    if b.target_at(i, to) is .Some(_) || b.can_go(i, to) { .Place(to) } else if b.m.squads[i].acted() { .EndTurn } else { .StartOver }
+}
+
+/// Leads squad `i` to a shot at squad `foe`, from the nearest place that has one.
+fn Battle.shoot(b: Battle, i: u64, foe: u64) -> Hint {
+    let to = b.m.squads[foe].at
+    if b.picked == .Some(i) && b.reach is .Some(r) && b.target_at(i, to) is .None {
+        for c in r.cells {
+            let s = b.m.board.spot(c)
+            if b.can_go(i, s) && b.m.can_attack(i, s, .Squad(foe), b.known) { return b.lead(i, s, .Squads) }
+        }
+        return .EndTurn
+    }
+    b.lead(i, to, .Squads)
+}
+
+/// The next thing to click, whatever the player has done so far. The red button needs a squad: whoever is left to play
+/// is picked first, and then stays.
+fn Battle.guide(b: Battle, n: u64) -> Hint {
+    let hint = b.next_step(n)
+    if hint == Hint.EndTurn && b.close() is .Nobody && !b.left.is_empty() { .Place(b.m.squads[b.left[0]].at) } else { hint }
+}
+
+fn Battle.next_step(b: Battle, n: u64) -> Hint {
+    if !b.my_turn() || !b.stage.still() || passed(b.m, n) || missed(b.m, n) { return .Nothing }
+    let first = b.m.squads[0]
+    match n {
+        0 => b.lead(0, rules.Spot { x: 5, y: 3 }, .Squads)
+        1 => if first.at == SHRINE { .EndTurn } else { b.lead(0, SHRINE, .Squads) }
+        2 => {
+            let wall = rules.Spot { x: 3, y: 6 }
+            b.lead(0, if first.at == wall || b.to == .Some(wall) { b.m.squads[1].at } else { wall }, .Squads)
+        }
+        3 => if charged(b.m) is .Some(_) { b.shoot(1, 2) } else if first.at == BREACH { .EndTurn } else { b.lead(0, BREACH, .Squads) }
+        4 => b.lead(0, b.m.squads[1].at, .Skill)
+        5 => b.lead(0, TOWER, .Walls)
+        6 => b.lead(0, rules.Spot { x: 14, y: 4 }, .Squads)
+        _ => {
+            if b.m.brims(0) && b.m.squads[2].hp > 0 { return if b.swearing { .Place(FAR_SHRINE) } else { .Bowl } }
+            if b.m.squads[1].at == FAR_SHRINE { return .EndTurn }
+            if b.m.squads[2].hp > 0 && !first.done { return b.lead(0, FAR_SHRINE, .Squads) }
+            b.lead(1, FAR_SHRINE, .Squads)
+        }
+    }
+}
+
+/// An arrow that nods at what the lesson means.
+fn Battle.point_out(b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let room = Lettering.sheet()
+    let (left, low) = (room.w - ORDERS_W - 16, room.h - 170)
+    let nod = 5.0 + 5.0 * std.f32.sin(b.stage.now * 5.0)
+    let button = match b.hint {
+        .Nothing => return
+        .Place(s) => {
+            let r = c.spot(s)
+            let thick = std.f32.max(3.0 * room.scale, 2.0)
+            raylib.RL.DrawRectangleLinesEx(r, thick, glass(GOLD, 0.6 + 0.4 * std.f32.sin(b.stage.now * 5.0)))
+            // With the mouse there it has done its work, and would lie on the forecast.
+            if b.under == .Some((s.x, s.y)) { return }
+            if b.m.squad_at(s) is .Some(_) {
+                let y = r.y + r.height / 2.0
+                // Nor over the shield on that side.
+                let covered = shields(b.m, s, b.m.stats[b.m.squads[b.m.squad_at(s) ?? 0].kind].class).side[2] > 0
+                if covered || r.x < 54.0 * room.scale { arrow_left(point(r.x + r.width + nod * room.scale, y), room.scale) }
+                else { arrow(point(r.x - nod * room.scale, y), true, room.scale) }
+                return
+            }
+            // Above the fighters, which stand higher than their tile.
+            arrow(point(r.x + r.width / 2.0, std.f32.max(r.y - r.height * 0.25, 40.0 * room.scale) - nod * room.scale), false, room.scale)
+            return
+        }
+        .Skill => Area { x: left, y: low + b.orders_drop(), w: 1, h: 40 }
+        .Walls => Area { x: left, y: low + 46, w: 1, h: 38 }
+        .EndTurn => Area { x: left, y: low + 92, w: 1, h: 62 }
+        .Bowl => {
+            let r = place(Area { x: 12 + OATH_W, y: b.band + TOP + 8 + 41, w: 1, h: 1 })
+            return arrow_left(point(r.x + (4.0 + nod) * room.scale, r.y), room.scale)
+        }
+        .StartOver => Area { x: room.w - 296, y: 34, w: 1, h: 62 }
+    }
+    let r = place(button)
+    arrow(point(r.x - nod * room.scale, r.y + r.height / 2.0), true, room.scale)
+}
+
+/// A gold arrow with its tip at `p`, pointing down, or right if `sideways`.
+fn arrow(p: raylib.Vector2, sideways: bool, scale: f32) needs { raylib.RL } {
+    for (ink, edge) in [(0x1a0d06u32, 4.0f32 * scale), (GOLD, 0.0)] {
+        let (tip, tail, wide) = (edge * 1.6, -34.0 * scale - edge, 17.0 * scale + edge * 1.6)
+        // Counter-clockwise, or raylib doesn't draw them.
+        if sideways {
+            raylib.RL.DrawTriangle(point(p.x + tip, p.y), point(p.x + tail, p.y - wide), point(p.x + tail, p.y + wide), rgb(ink))
+        } else {
+            raylib.RL.DrawTriangle(point(p.x, p.y + tip), point(p.x + wide, p.y + tail), point(p.x - wide, p.y + tail), rgb(ink))
+        }
+    }
+}
+
+/// A gold arrow pointing left, used when the lesson's marked tile is occupied.
+fn arrow_left(p: raylib.Vector2, scale: f32) needs { raylib.RL } {
+    for (ink, edge) in [(0x1a0d06u32, 4.0f32 * scale), (GOLD, 0.0)] {
+        let (tip, tail, wide) = (edge * 1.6, -34.0 * scale - edge, 17.0 * scale + edge * 1.6)
+        raylib.RL.DrawTriangle(point(p.x - tip, p.y), point(p.x - tail, p.y + wide), point(p.x - tail, p.y - wide), rgb(ink))
+    }
+}
+
+// ---- The screen ----
+
+/// Starts the lessons from the first.
+fn App.teach(mut a: App) {
+    a.lesson = 0
+    a.class.clear()
+    a.go(.Lesson)
+}
+
+fn App.lesson_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+    let n = a.lesson
+    if std.mem.take(mut a.anew) || a.class.is_empty() {
+        let m = lesson_match(a.book, n) catch { rules.BadData { why, .. } => {
+            a.notice = "The lessons can't start: $why."
+            return a.go(.Menu)
+        } }
+        let b = Battle.new(move m, 0, ["You", "The Horde"], mut a.rng)
+        b.placing = false
+        b.band = BAND
+        b.lesson = n
+        b.announced = .Some(0)
+        for old in a.class { b.go_on_from(old) }
+        a.class = [move b]
+    }
+    let state = (false, false)
+    let back = std.mem.take(mut kit.back)
+    for b in mut a.class {
+        state = b.taught(a.book, n, mut kit, mut back)?
+        // Everybody's pictures, so that nobody is missing when their lesson begins.
+        kit.art.want(a.book, [(a.book.find(c.0) ?? 0, b.side(c.1)) for c in everybody()], false)
+    }
+    let (won, lost) = state
+    let last = n + 1 == LESSONS.len()
+    // Whoever has won the last lesson is paid, whichever way they leave.
+    if back { return if won && last { a.graduate(mut kit) } else { a.dismiss() } }
+    let l = LESSONS[n]
+    let room = Lettering.sheet()
+    let at = Area { x: 0, y: 0, w: room.w, h: BAND }
+    // The parchment has a ragged edge, and the map must not show through it.
+    fill(at, rgb(INK))
+    parchment(at)
+    slab(WAX, Area { x: 26, y: 24, w: 84, h: 84 })
+    carve_centred("${n + 1}", 68, 32, 44, PAPER)
+    centred("of ${LESSONS.len()}", 68, 80, 16, PAPER)
+    let right = at.w - 26
+    let wide = right - 312 - 128
+    carve(if won { "Well done" } else if lost { "Not quite" } else { l.name }, 128, 16, 32, if lost { BLOOD } else { SEPIA })
+    let half = !a.class.is_empty() && half_done(a.class[0].m, n)
+    let words = if won { l.learned } else if lost { l.wrong } else if half { l.then } else { l.words }
+    let _ = paragraph(words, 128, 56, wide, if wrap(words, wide, 24).len() > 2 { 20 } else { 24 }, SEPIA)
+    // "Next" and "Start over" share a place, so a double click does no harm. The ways out of the lesson are beside it.
+    let x = right - 270
+    let way: [(str, bool); 3] = [("Back", n > 0), ("Skip", !last), ("Leave", true)]
+    for k in 0..3u64 {
+        if !button(Area { x: right - 104, y: 20 + k.to_i32() * 32, w: 104, h: 30 }, way[k].0, false, way[k].1) { continue }
+        if k == 2 { return if won && last { a.graduate(mut kit) } else { a.dismiss() } }
+        a.lesson = if k == 0 { n - 1 } else { n + 1 }
+        return a.anew = true
+    }
+    let onward = pressed(raylib.KEY_ENTER) && (won || lost)
+    if won {
+        let pay = last && !a.mine.taught
+        if big_button(Area { x, y: 34, w: 150, h: 62 }, if last { "Finish" } else { "Next" }, if pay { "$LESSON_PAY coins" } else { "" }, true, 0.8) || onward {
+            if last { return a.graduate(mut kit) }
+            a.lesson += 1
+            a.anew = true
+        }
+        return
+    }
+    if lost {
+        if big_button(Area { x, y: 34, w: 150, h: 62 }, "Try again", "", true, 0.8) || onward { a.anew = true }
+        return
+    }
+    if button(Area { x, y: 34, w: 150, h: 62 }, "Start over", false, true) { a.anew = true }
+}
+
+/// The next lesson begins on the same field: the view stays where it was, and glides to the squads.
+fn Battle.go_on_from(mut b: Battle, old: Battle) {
+    b.x = old.x
+    b.y = old.y
+    b.zoom = old.zoom
+    b.fog = old.fog.clone()
+    b.shroud = old.shroud
+    b.age = old.age
+    b.folded = old.folded
+    b.go_home()
+}
+
+/// One frame of a lesson: whether it is won and whether it is lost. `back` stays true if there was no choice to take back.
+fn Battle.taught(mut b: Battle, book: rules.Book, n: u64, mut kit: Kit, mut back: bool) -> (bool, bool) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+    if back && b.step_back() { back = false }
+    if !b.m.over && b.m.turn == 1 && b.stage.ready() {
+        drill(mut b.m, n)?
+        let _ = b.show(book)
+    }
+    b.hint = b.guide(n)
+    b.stay_on()
+    let found: fn(Battle, u64) -> bool = { b, n => n == FOG_LESSON && b.glide is .None && b.stage.still() && passed(b.m, n) }
+    let was = found(b, n)
+    let _ = b.frame(book, mut Line {}, mut kit)?
+    // Whom the player was to find doesn't stay under the orders.
+    if !was && found(b, n) { b.turned = .Some(1) }
+    for s in std.mem.take(mut b.stage.noises) { kit.audio.play(s.name, (s.x - b.x) / b.m.board.w.to_f32() * 2.0 * b.zoom) }
+    (b.stage.still() && passed(b.m, n), b.stage.still() && missed(b.m, n))
+}
+
+/// The lessons say themselves whom to click next, but a squad that can still do something stays picked.
+fn Battle.stay_on(mut b: Battle) { if b.onward is .Some(i) && !b.ready(i) { b.onward = .None } }
+
+fn App.dismiss(mut a: App) {
+    a.class.clear()
+    a.go(.Menu)
+}
+
+/// The last lesson is won. The first time, it pays.
+fn App.graduate(mut a: App, mut kit: Kit) needs { raylib.RL, std.sys.Env, std.sys.Fs } {
+    a.fresh()
+    if !a.mine.taught {
+        a.mine.taught = true
+        a.mine.coins += LESSON_PAY
+        kit.audio.play("coins", 0.0)
+        a.notice = "$LESSON_PAY coins for your first lessons. Recruit with them, or play."
+        let problem = store(a.mine)
+        if !problem.is_empty() { a.notice = problem }
+    }
+    a.dismiss()
+}
+
+/// Offers the lessons to someone new. True when it is answered.
+fn App.ask_teach(mut a: App) -> bool needs { raylib.RL, Lettering } {
+    curtain()
+    let room = Lettering.sheet()
+    let middle = room.w / 2
+    let at = Area { x: middle - 320, y: room.h / 2 - 170, w: 640, h: 340 }
+    parchment(at)
+    seal(PACT, Area { x: middle - 44, y: at.y - 38, w: 88, h: 88 }, 0, WHITE)
+    carve_centred("New to this war?", middle, at.y + 62, 38, SEPIA)
+    let _ = wrapped_centred("Eight short lessons show you how to fight. They take about five minutes. You can leave at any time, and the last one pays $LESSON_PAY coins.", middle, at.y + 120, 520, 20, FADED)
+    let y = at.y + at.h - 100
+    if big_button(Area { x: middle - 250, y, w: 280, h: 56 }, "Show me", "", true, 0.7) || pressed(raylib.KEY_ENTER) {
+        a.teach()
+        return true
+    }
+    button(Area { x: middle + 46, y, w: 204, h: 56 }, "I know my way", false, true)
+}
+
+/// Clicks whatever the arrow points at, as a new player would.
+fn obey_hint(mut b: Battle, book: rules.Book, n: u64) fails { rules.Illegal } {
+    let line = Line {}
+    b.stage.skip(b.m, book, 0)
+    if b.m.turn == 1 {
+        drill(mut b.m, n)?
+        let _ = b.show(book)
+        return
+    }
+    match b.guide(n) {
+        .Nothing | .StartOver => {}
+        .Skill => b.aim_at(0, .Skill)
+        .Walls => b.aim_at(0, .Walls)
+        .Bowl => b.reach_for_bowl()
+        .EndTurn => {
+            b.age += 1.0
+            b.stage.now += 2.0
+            b.end_turn(book, mut line)
+        }
+        .Place(s) => {
+            if b.swearing { return b.give(book, mut line, .Swear { at: s, oath: b.vow }) }
+            if b.picked is .Some(i) {
+                if b.target_at(i, s) is .Some(t) { return b.give(book, mut line, .Act { squad: i, to: b.stand(i), target: .Some(t), way: 0 }) }
+                if b.to == .Some(s) { return b.give(book, mut line, .Act { squad: i, to: s, target: .None, way: 0 }) }
+                if b.can_go(i, s) && s != b.m.squads[i].at {
+                    b.to = .Some(s)
+                    return b.find_targets(i)
+                }
+            }
+            if b.m.squad_at(s) is .Some(j) { b.pick(book, j) }
+        }
+    }
+}
+
+fn lesson_battle(book: rules.Book, n: u64) -> Battle fails { rules.BadData } {
+    let b = Battle.new(lesson_match(book, n)?, 0, ["A", "B"], mut std.rand.seeded(1))
+    b.placing = false
+    b
+}
+
+test "following the arrow gets a player through every lesson" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        for n in 0..LESSONS.len() {
+            let b = lesson_battle(book, n)?
+            assert !passed(b.m, n) && !missed(b.m, n)
+            assert !half_done(b.m, n)
+            let halves = false
+            for _ in 0..12 {
+                obey_hint(mut b, book, n)?
+                halves = halves || half_done(b.m, n)
+            }
+            assert passed(b.m, n) && halves == !LESSONS[n].then.is_empty()
+            // The last one is won with an oath.
+            assert b.m.players[0].sworn == (n == MATCH_LESSON)
+        }
+    }
+}
+
+test "the arrow finds the way back after detours" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let rng = std.rand.seeded(5)
+        for n in 0..LESSONS.len() {
+            for _ in 0..12 {
+                let b = lesson_battle(book, n)?
+                // A turn or two of wandering anywhere, without attacking.
+                for _ in 0..1 + rng.below(2) {
+                    for i in 0..b.m.squads.len() {
+                        if b.m.squads[i].owner != 0 || b.m.squads[i].hp == 0 || b.m.squads[i].done || b.m.turn != 0 || b.m.chosen is .Some(_) { continue }
+                        let known = b.m.known_to(0)
+                        let cells = [c for c in b.m.reach(i, known).cells if b.m.can_stop(i, known, b.m.board.spot(c))]
+                        b.m.act(i, b.m.board.spot(cells[rng.below(cells.len())]), .None)?
+                    }
+                    if !b.m.over && b.m.turn == 0 { b.m.end_turn() }
+                    if !b.m.over { drill(mut b.m, n)? }
+                }
+                let _ = b.show(book)
+                for _ in 0..80 { obey_hint(mut b, book, n)? }
+                b.stage.skip(b.m, book, 0)
+                assert passed(b.m, n) || missed(b.m, n) || b.guide(n) is .StartOver
+            }
+        }
+    }
+}
+
+test "a lesson that went wrong is noticed" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        // Shooting from the open.
+        let m = lesson_match(book, 2)?
+        m.act(0, rules.Spot { x: 2, y: 6 }, .Some(.Squad(1)))?
+        assert missed(m, 2)
+        // Letting the riders through.
+        let m = lesson_match(book, 3)?
+        m.end_turn()
+        drill(mut m, 3)?
+        assert missed(m, 3)
+        // Doing nothing at all.
+        for n in 0..LESSONS.len() {
+            let m = lesson_match(book, n)?
+            while !passed(m, n) && !missed(m, n) {
+                m.end_turn()
+                if !m.over { drill(mut m, n)? }
+            }
+            assert missed(m, n)
+        }
+    }
+}
+
+test "after a stray step the arrow says to end the turn, not to start over" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = lesson_battle(book, 0)?
+        b.m.act(0, rules.Spot { x: 1, y: 2 }, .None)?
+        let _ = b.show(book)
+        b.stage.skip(b.m, book, 0)
+        b.pick(book, 0)
+        assert !passed(b.m, 0) && !missed(b.m, 0) && b.guide(0) is .EndTurn
+    }
+}
+
+test "in a lesson a squad that can still shoot after its move stays picked" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        for (target, stays) in [(Option<rules.Target>.None, true), (.Some(.Squad(1)), false)] {
+            let b = lesson_battle(book, 2)?
+            b.pick(book, 0)
+            b.to = .Some(rules.Spot { x: 3, y: 6 })
+            b.act(book, mut Line {}, 0, target)
+            b.stay_on()
+            assert b.m.squads[0].at == rules.Spot { x: 3, y: 6 }
+            b.m.squads[0].done = !stays
+            b.stay_on()
+            b.stage.skip(b.m, book, 0)
+            b.move_on(book, false)
+            assert (b.picked == .Some(0)) == stays
+        }
+    }
+}

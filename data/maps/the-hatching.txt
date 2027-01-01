@@ -1,0 +1,33 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .58 .55 .52 sun .40 .35 .24 long .5 clouds .15 haze 1.0 .84 .62 thick .08 lamps .7
+name: The Hatching
+points: 500
+mode: shrines
+land: ryole-beasts
+start: 0 0 5 5 1 1
+start: 16 0 5 5 19 1
+start: 16 16 5 5 19 19
+start: 0 16 5 5 1 19
+story: The great beasts of the Ryole lay once in a hundred years. Everyone swore to keep well away, and then everyone came to make sure that the others did.
+map:
+......f...oo..TT.....
+.......ff....fTT.....
+...v...ff^.......v...
+..vv...^^^..v....vv..
+....o..^^^S.v.coo....
+TT..o.c..............
+TT..c..hh......c....f
+.f.....h..v..hh.^^ff.
+...vv....vvv..h.^^ff.
+o.......v.c.v...^^^..
+o...S..vvcScvv..S...o
+..^^^...v.c.v.......o
+.ff^^.h..vvv....vv...
+.ff^^.hh..v..h.....f.
+f....c......hh..c..TT
+..............c.o..TT
+....ooc.v.S^^^..o....
+..vv....v..^^^...vv..
+...v.......^ff...v...
+.....TTf....ff.......
+.....TT..oo...f......

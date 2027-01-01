@@ -1,0 +1,528 @@
+namespace sim.duel
+
+// Plays one army, or every unit as an army of its own, against another, both led by the computer, and counts wins.
+// To build: blood build sim.duel.main -o build/duel
+//
+// An army is one of:
+//   a*3,b,c*2      these units, by id, as many of a kind as you like, like mono and half
+//   any            a random draft from all units, new each match
+//   faction        a random draft from one random faction        faction:orcs   from that one
+//   roles          a random army with a sensible mix of roles    roles:orcs     from one faction
+//   mono           (first army only) every unit in turn, as many copies as fit
+//   half:footmen   half its points in one unit, the rest a random draft
+//   starter:orcs   a random draft from what a new player of that people owns
+//   most:siege     as much of one kind as an army may have, the rest a random draft. The kind is a role, a class, an
+//                  attack, or dear, for squads of a quarter of the points and more
+//
+// `--pa wait` leads the first army like a careful person: it stands still until something comes into reach, then
+// strikes as the computer would. `--pa wait:6` does so for six rounds. Others to try:
+//   raid   everyone waits but the two fastest squads
+//   one    everyone goes to the shrine nearest to home and fights from there
+//   rush   everyone runs for the nearest enemy base in the first two rounds
+//   hide   everyone keeps away from every enemy it sees, all match
+//   flee   the same, but only while ahead in what is left of the armies
+//   kite   attacks as the computer would, then steps back as far as it can, and never walks up to anyone
+// `--show 3` prints match 3 order by order.
+
+@derive(cli.Command)
+pub struct DuelOptions {
+    @cli.Command(positional: true, help: "Map name")
+    map: str
+    @cli.Command(short: "n", help: "Matches", default: "400")
+    games: u64
+    @cli.Command(short: "p", help: "Points per army", default: "1000")
+    points: i32
+    @cli.Command(short: "g", help: "rout, base, shrines, siege or waves, where the first army are friends and the second level leads the waves", default: "shrines")
+    goal: str
+    @cli.Command(help: "First army", default: "mono")
+    a: str
+    @cli.Command(help: "Second army", default: "any")
+    b: str
+    @cli.Command(help: "Level of the first army's computer player", default: "normal")
+    la: str
+    @cli.Command(help: "Level of the second army's computer player", default: "normal")
+    lb: str
+    @cli.Command(help: "How the first army is led: bot, wait, wait:N, raid, one, rush, hide, flee or kite", default: "bot")
+    pa: str
+    @cli.Command(help: "How the second army is led", default: "bot")
+    pb: str
+    @cli.Command(help: "Turns a hard player tries out before it plays one. 0 for as many as in the game", default: "0")
+    trials: i32
+    @cli.Command(help: "The same for the second army alone. 0 for as many as the first", default: "0")
+    tb: i32
+    /// Groups of weights and how much to change them, like 19:-1000+20:-500;7:300. Each player gets each group added or
+    /// taken away at random, and a line for each says who won with what. See `sim/tune.py`.
+    @cli.Command(help: "Weights to nudge, for sim/tune.py", default: "")
+    tilt: str
+    @cli.Command(help: "Weights the second army judges by more, like 19:-1000+20:-500, to compare two sets of them", default: "")
+    shift: str
+    @cli.Command(help: "Weights the first army judges by more, to lead it another way. See `sim/abuse.blood`", default: "")
+    lean: str
+    @cli.Command(help: "Also tell how long the first army's computer player thinks in a go, and in all its goes of a round")
+    clock: bool
+    @cli.Command(help: "Stop every match after this many rounds, to measure the clock. 0 plays to the end", default: "0")
+    until: i32
+    @cli.Command(help: "Two of the first army against two of the second, on a map for four")
+    teams: bool
+    @cli.Command(help: "All waves together, in percent of what the friends bring. 0 goes by their level", default: "0")
+    size: i32
+    @cli.Command(help: "Health each shrine gives back every turn", default: "30")
+    heals: i32
+    @cli.Command(help: "Print this match order by order. -1 for none", default: "-1")
+    show: i64
+    @cli.Command(help: "Same seed, same matches", default: "1")
+    seed: u64
+}
+
+/// The mix a person would bring: a front, some bows, something fast, and one or two special pieces.
+const MIX: [str; 8] = ["infantry", "spears", "ranged", "cavalry", "ranged", "infantry", "special", "siege"]
+
+struct DuelPlan { board: rules.Board, book: rules.Book, goal: rules.Goal, points: i32, la: str, lb: str, tilt: str, shift: str, lean: str = "", clock: bool, until: i32 = 0, trials: i32, tb: i32, teams: bool, pa: str, pb: str, heals: i32, size: i32, show: i64, seed: u64 }
+
+fn army_of(mut rng: std.rand.Rng, book: rules.Book, spec: str, points: i32) -> Vec<u64> fails { rules.Illegal } {
+    let parts = spec.split(":")
+    let names = rules.factions(book)
+    let faction: Option<str> = if parts.len() > 1 { .Some(parts[1].clone()) } else { .None }
+    if faction is .Some(f) && !(parts[0] is "half" | "most") && !names.contains(f) { fail rules.Illegal { why: "no faction $f" } }
+    match parts[0] {
+        "any" => rules.draft(mut rng, book, .None, points)
+        "faction" => rules.draft(mut rng, book, .Some(faction ?? names[rng.below(names.len())].clone()), points)
+        "starter" => {
+            let copies: Vec<u64> = Vec.filled(book.units.len(), 0)
+            for s in rules.starter(book, faction ?? names[0].clone()) { copies[s.0] = s.1 }
+            rules.draft_from(mut rng, book, copies, points)
+        }
+        "half" => {
+            let u = book.find(faction ?? "") ?? 0
+            let cost = book.units[u].stats.cost
+            let army: Vec<u64> = Vec.filled((points / 2 / cost).to_u64(), u)
+            for v in rules.draft(mut rng, book, .None, points - cost * army.len().to_i32()) { army.push(v) }
+            army
+        }
+        "most" => {
+            let kind = faction ?? ""
+            let copies = [if u.role == kind || rules.CLASSES[u.stats.class] == kind || rules.ATTACKS[u.stats.attack] == kind || kind == "dear" && u.stats.cost * 4 >= points { rules.MOST_ALIKE } else { 0u64 } for u in book.units]
+            let army = rules.draft_from(mut rng, book, copies, points)
+            let left = points
+            for u in army { left -= book.units[u].stats.cost }
+            // What is left is for squads that can take ground, so the whole army stays a legal one.
+            for v in rules.draft_from(mut rng, book, [if book.units[u].stats.holds() && !army.contains(u) && !book.units[u].stats.dragon() { rules.MOST_ALIKE } else { 0u64 } for u in 0..book.units.len()], left) { army.push(v) }
+            army
+        }
+        "roles" => {
+            let army: Vec<u64> = []
+            let left = points
+            let slot: u64 = 0
+            loop {
+                let fits = [u for u in 0..book.units.len() if rules.alike(book, army, u) < book.units[u].stats.most() && book.units[u].stats.cost <= left && (faction is .None || faction == .Some(book.units[u].faction.clone()))]
+                if fits.is_empty() { return army }
+                let wanted = [u for u in fits if book.units[u].role == MIX[slot % MIX.len()]]
+                let pool = if wanted.is_empty() { fits } else { wanted }
+                let pick = pool[rng.below(pool.len())]
+                army.push(pick)
+                left -= book.units[pick].stats.cost
+                slot += 1
+            }
+        }
+        _ => {
+            let army: Vec<u64> = []
+            for word in spec.split(",") {
+                let w = word.split("*")
+                let .Some(u) = book.find(w[0]) else { fail rules.Illegal { why: "no unit ${w[0]}" } }
+                let n = if w.len() > 1 { std.num.parse_i64(w[1]) catch { _ => fail rules.Illegal { why: "bad count in $word" } } } else { 1 }
+                for _ in 0..n { army.push(u) }
+            }
+            army
+        }
+    }
+}
+
+/// 1 if the first army won, 0 if it lost, 2 for a draw; then the rounds played.
+fn tile_text(t: rules.Tile) -> str {
+    match t.ground {
+        .Plain => "."
+        .Road => "="
+        .Forest => "f"
+        .Hill => "^"
+        .Water => "~"
+        .Ford => "-"
+        .LowWall => "w"
+        .Wall => "#"
+        .Building => "${t.floors}"
+        .Rubble => "r"
+        .Shrine => "S"
+        .Marsh => "m"
+        .Bridge => "B"
+        .Stumps => "t"
+        .Rocks => "o"
+        .Hedge => "h"
+        .Crops => "g"
+        .Crates => "c"
+        .Powder => "p"
+        .Trench => "v"
+        .Stubble => ","
+    }
+}
+
+fn picture(m: rules.Match, book: rules.Book) -> str {
+    let letters = "ABCD"
+    let out = "    "
+    for x in 0..m.board.w { out.push(pad("$x", 4)) }
+    out.push("\n")
+    for y in 0..m.board.h {
+        out.push(pad("$y", 4))
+        for x in 0..m.board.w {
+            let here = tile_text(m.board.tile(x, y))
+            for z in m.board.starts { if z.base.x == x && z.base.y == y { here = "@" } }
+            for floor in 0..rules.FLOORS {
+                if m.squad_at(rules.Spot { x, y, floor }) is .Some(i) {
+                    let p = m.squads[i].owner
+                    here = "${letters[p..p + 1]}$i"
+                }
+            }
+            out.push(pad(here, 4))
+        }
+        out.push("\n")
+    }
+    for p in 0..m.players.len() {
+        let q = m.players[p]
+        out.push("${letters[p..p + 1]} score ${m.score[q.team]}, ${m.army_left(p)} of ${q.brought} points, base ${m.board.starts[q.start].base.x},${m.board.starts[q.start].base.y}\n")
+        for i in 0..m.squads.len() {
+            let s = m.squads[i]
+            if s.owner != p || s.hp == 0 { continue }
+            out.push("  ${pad("$i", 4)}${pad(book.units[s.kind].id, 18)} at ${pad("${s.at.x},${s.at.y},${s.at.floor}", 10)} ${s.hp}/${m.stats[s.kind].hp} held ${s.held}\n")
+        }
+    }
+    for s in m.shrines {
+        if s.team is .Some(t) { out.push("shrine ${s.at.x},${s.at.y}: team $t\n") }
+    }
+    out
+}
+
+/// The last order and what it did, in a line.
+fn told(m: rules.Match, book: rules.Book, p: u64) -> str {
+    let letters = "ABCD"
+    let out = "${letters[p..p + 1]}"
+    match m.orders[m.orders.len() - 1] {
+        .Act { squad, to, target, .. } => {
+            out.push(" $squad ${book.units[m.squads[squad].kind].id} to ${to.x},${to.y},${to.floor}")
+            match target {
+                .Some(.Squad(d)) => out.push(" attacks $d ${book.units[m.squads[d].kind].id}")
+                .Some(.Tile(t)) => out.push(" wrecks ${t.x},${t.y}")
+                .Some(.Skill(t)) => out.push(" skill ${rules.SKILLS[m.stats[m.squads[squad].kind].skill].name} at ${t.x},${t.y}")
+                .None => {}
+            }
+        }
+        _ => out.push(" ends the turn")
+    }
+    for e in m.events {
+        match e {
+            .Hit { by, squad, damage, soaked, .. } => out.push("; $by hits $squad for $damage+$soaked")
+            .Fell { squad, .. } => out.push("; $squad falls")
+            .Ambushed { squad, .. } => out.push("; $squad is stopped")
+            .Captured { player } => out.push("; player $player's base is taken")
+            .Fled { player } => out.push("; player $player flees")
+            .Moved { squad, to, .. } => out.push("; $squad ends at ${to.x},${to.y}")
+            _ => {}
+        }
+    }
+    out.push("\n")
+    out
+}
+
+/// Percent of its army a player has to be ahead by to run away with it.
+const AHEAD: i32 = 10
+
+/// The place a squad can end its move that is nearest to any of these, or farthest from all of them.
+fn best_stop(m: rules.Match, i: u64, goals: Vec<rules.Spot>, away: bool) -> rules.Spot {
+    let known = m.known_to(m.team_of(i))
+    let best = m.squads[i].at
+    let low = 999
+    for c in m.reach(i, known).cells {
+        let at = m.board.spot(c)
+        if !m.can_stop(i, known, at) { continue }
+        let near: i32 = 999
+        for g in goals { near = std.num.min(near, at.steps_to(g)) }
+        if away { near = -near }
+        if near < low { best = at; low = near }
+    }
+    best
+}
+
+/// Straight for the nearest enemy base, or as far as it gets from everyone it sees.
+fn runs_to(m: rules.Match, i: u64, away: bool) -> rules.Spot {
+    let team = m.team_of(i)
+    let known = m.known_to(team)
+    let foes = [m.squads[e].at for e in 0..known.len() if known[e] && m.team_of(e) != team]
+    let bases = [m.board.starts[q.start].base for q in m.players if q.playing && q.team != team]
+    best_stop(m, i, if away && !foes.is_empty() { foes } else { bases }, away)
+}
+
+fn to_shrine(m: rules.Match, i: u64) -> rules.Spot {
+    let home = m.board.starts[m.players[m.squads[i].owner].start].base
+    let goals = [s.at for s in m.shrines]
+    goals.sort_by { a, b => a.steps_to(home).cmp(b.steps_to(home)) }
+    // On a map without shrines they gather at home.
+    best_stop(m, i, [if goals.is_empty() { home } else { goals[0] }], false)
+}
+
+/// Changes the weights a player judges by, all in one direction.
+fn lean(mut b: rules.Bot, group: str, by: i64) fails { rules.Illegal } {
+    if b.tilt.is_empty() { b.tilt = Vec.filled(rules.FEATURES, 0) }
+    for one in group.split("+") {
+        let pair = [std.num.parse_i64(part) catch { _ => fail rules.Illegal { why: "bad weight $one" } } for part in one.split(":")]
+        if pair.len() != 2 || pair[0] < 0 || pair[0] >= rules.FEATURES.to_i64() { fail rules.Illegal { why: "bad weight $one" } }
+        b.tilt[pair[0].to_u64()] += by * pair[1]
+    }
+}
+
+/// What the first army did in a match: what it and the others had left at the end, in percent, and for each unit its
+/// attacks and skills, how many of them it was hurt in return for, and the points of army it destroyed and lost, times 100.
+struct Deeds { left: i32 = 0, foes_left: i32 = 0, attacks: Vec<i64>, answered: Vec<i64>, dealt: Vec<i64>, taken: Vec<i64> }
+
+fn duel_one(plan: DuelPlan, a: str, b: str, game: u64) -> (u64, i32, u64, u64, i32, i32, Vec<u64>, Vec<u64>, Deeds) needs { std.sys.Stdio } fails { rules.Illegal } {
+    let rng = std.rand.seeded(std.rand.splitmix_word(plan.seed, game))
+    // On a map for four the first army meets three of the second, each for itself.
+    let seats = plan.board.starts.len()
+    let mine = game % seats
+    let armies: Vec<Vec<u64>> = []
+    let ours: Vec<bool> = [if plan.goal is .Waves { true } else if plan.teams { p % 2 == mine % 2 } else { p == mine } for p in 0..seats]
+    for p in 0..seats { armies.push(army_of(mut rng, plan.book, if ours[p] { a } else { b }, plan.points)?) }
+    // Whoever attacks a keep goes first.
+    let sizes: Vec<u64> = []
+    if plan.goal is .Waves {
+        let level: rules.Level = if plan.lb == "easy" { .Easy } else if plan.lb == "normal" { .Normal } else { .Hard }
+        let (all, each) = rules.horde(mut rng, plan.book, plan.board.waves(), plan.points * seats.to_i32() * (if plan.size > 0 { plan.size } else { rules.horde_size(level) }) / 100)
+        armies.push(all)
+        sizes = each
+        ours.push(false)
+        seats += 1
+    }
+    let teams = [if plan.goal is .Waves { if p + 1 == seats { rules.ATTACKERS } else { rules.DEFENDERS } } else if plan.goal is .Siege { 1 - p % 2 } else if plan.teams { p % 2 } else { p } for p in 0..seats]
+    let m = rules.Match.new(plan.board, plan.book, rules.Setup { goal: plan.goal, armies, teams, seed: rng.next(), heals: plan.heals, waves: sizes })
+    let bots: Vec<rules.Bot> = []
+    let nudge = std.rand.seeded(std.rand.splitmix_word(plan.seed + 77, game))
+    let tilts: Vec<str> = []
+    for p in 0..seats {
+        let b = bot_of(m, rng.next(), if ours[p] { plan.la } else { plan.lb }, if ours[p] || plan.tb == 0 { plan.trials } else { plan.tb })?
+        let signs = ""
+        if !ours[p] && !plan.shift.is_empty() { lean(mut b, plan.shift, 1)? }
+        if ours[p] && !plan.lean.is_empty() { lean(mut b, plan.lean, 1)? }
+        if !plan.tilt.is_empty() {
+            for group in plan.tilt.split(";") {
+                let up = nudge.below(2) == 0
+                signs.push(if up { " 1" } else { " -1" })
+                lean(mut b, group, if up { 1 } else { -1 })?
+            }
+        }
+        tilts.push(signs)
+        bots.push(b)
+    }
+    let kinds = plan.book.units.len()
+    let deeds = Deeds { attacks: Vec.filled(kinds, 0), answered: Vec.filled(kinds, 0), dealt: Vec.filled(kinds, 0), taken: Vec.filled(kinds, 0) }
+    let orders: u64 = 0
+    // How long all the goes of a round took the first army, in nanoseconds, and each go alone.
+    let turns: Vec<u64> = []
+    let goes: Vec<u64> = []
+    let since = (0i32, 0u64)
+    let policies: Vec<str> = [if ours[p] { plan.pa.clone() } else { plan.pb.clone() } for p in 0..seats]
+    let left: Vec<i32> = [0 for _ in 0..seats]
+    let taken = false
+    let first_out: i32 = 0
+    let showing = plan.show == game.to_i64()
+    let round = 0
+    while !m.over && (plan.until == 0 || m.round <= plan.until) {
+        let p = m.turn
+        if showing && m.round != round {
+            round = m.round
+            std.sys.Stdio.write_out("\n== round $round ==\n${picture(m, plan.book)}") catch { _ => {} }
+        }
+        for q in 0..seats { left[q] = m.army_left(q) * 100 / std.num.max(m.players[q].brought, 1) }
+        if first_out == 0 && m.players.find_index({ q => !q.playing }) is .Some(_) { first_out = m.round }
+        // `raid`: everyone waits but the two fastest squads that can hold ground, which do as the computer would.
+        let runners: Vec<u64> = []
+        if policies[p] == "raid" {
+            for _ in 0..2u64 {
+                let best: Option<u64> = .None
+                for i in 0..m.squads.len() {
+                    if m.squads[i].owner != p || m.squads[i].hp == 0 || !m.holds_ground(i) || runners.contains(i) { continue }
+                    if best is .None || best is .Some(b) && m.stats[m.squads[i].kind].moves > m.stats[m.squads[b].kind].moves { best = .Some(i) }
+                }
+                if best is .Some(b) { runners.push(b) }
+            }
+        }
+        let ahead = [q for q in 0..seats if m.players[q].team != m.players[p].team && left[q] + AHEAD > left[p]].is_empty()
+        let away = policies[p] == "hide" || policies[p] == "flee" && ahead
+        let rushes = policies[p] == "rush" && m.round <= 2
+        let waits = policies[p] == "raid" || policies[p] == "one" || policies[p] == "wait" || policies[p].starts_with("wait:") && m.round.to_i64() <= (std.num.parse_i64(policies[p][5..]) catch { _ => 99 })
+        if away || rushes {
+            // Whoever has its go already goes on with it.
+            let next = if m.chosen is .Some(_) { m.chosen } else { m.squads.find_index({ s => s.owner == p && s.hp > 0 && !s.done }) }
+            match next {
+                .Some(i) => m.act(i, runs_to(m, i, away), .None)?
+                .None => m.end_turn()
+            }
+        } else if policies[p] == "kite" {
+            let then = m.clone()
+            bots[p].play(mut then)?
+            match m.squads.find_index({ s => s.owner == p && s.hp > 0 && s.struck && !s.done }) {
+                .Some(i) => m.act(i, runs_to(m, i, true), .None)?
+                .None => match then.orders[then.orders.len() - 1] {
+                    .Act { squad, to, target, .. } => m.act(squad, if target is .None { runs_to(m, squad, true) } else { to }, target)?
+                    other => m.follow(other)?
+                }
+            }
+        } else if waits {
+            let then = m.clone()
+            bots[p].play(mut then)?
+            match then.orders[then.orders.len() - 1] {
+                .Act { squad, to, target, .. } => if target is .None && !runners.contains(squad) { m.act(squad, if policies[p] == "one" { to_shrine(m, squad) } else { m.squads[squad].at }, .None)? } else { m.act(squad, to, target)? }
+                // An oath, or the end of a go.
+                other => m.follow(other)?
+            }
+        } else {
+            let began = std.perf.now_ns()
+            let now = (m.round, p)
+            let fresh = m.chosen is .None
+            bots[p].play(mut m)?
+            if ours[p] {
+                let took = std.perf.now_ns() - began
+                if since != now { turns.push(0) }
+                since = now
+                let last = turns.len() - 1
+                turns[last] += took
+                if fresh { goes.push(took) } else { goes[goes.len() - 1] += took }
+            }
+        }
+        orders += 1
+        if showing { std.sys.Stdio.write_out(told(m, plan.book, p)) catch { _ => {} } }
+        if ours[p] && m.orders[m.orders.len() - 1] is .Act { squad: by, target: .Some(t), .. } && !(t is .Tile(_)) {
+            let k = m.squads[by].kind
+            deeds.attacks[k] += 1
+            if m.events.any({ e => e is .Hit { by: other, squad, .. } && squad == by && other != by }) { deeds.answered[k] += 1 }
+        }
+        for e in m.events {
+            if e is .Captured { .. } { taken = true }
+            if e is .Hit { by, squad, damage, .. } && m.team_of(by) != m.team_of(squad) {
+                let v = m.stats[m.squads[squad].kind]
+                let points = (v.cost * damage).to_i64() * 100 / v.hp.to_i64()
+                if ours[m.squads[by].owner] { deeds.dealt[m.squads[by].kind] += points }
+                if ours[m.squads[squad].owner] { deeds.taken[m.squads[squad].kind] += points }
+            }
+        }
+        m.events.clear()
+    }
+    if showing { std.sys.Stdio.write_out("\n== end, round ${m.round} ==\n${picture(m, plan.book)}") catch { _ => {} } }
+    if !plan.tilt.is_empty() {
+        let text = ""
+        for p in 0..seats { text.push("T $game $p ${if m.winner == .Some(m.players[p].team) { 1i32 } else { 0i32 }} ${if m.defends(p) { 1i32 } else { 0i32 }}${tilts[p]}\n") }
+        std.sys.Stdio.write_out(text) catch { _ => {} }
+    }
+    // In a duel: how the match ended (0 time, 1 a base taken, 2 otherwise) and what the loser still had then, in percent.
+    let (foes, sum) = (0i32, 0i32)
+    for q in 0..seats { if !ours[q] { foes += 1; sum += m.army_left(q) * 100 / std.num.max(m.players[q].brought, 1) } }
+    deeds.left = m.army_left(mine) * 100 / std.num.max(m.players[mine].brought, 1)
+    deeds.foes_left = sum / std.num.max(foes, 1)
+    let loser = if m.winner == .Some(0) { 1u64 } else { 0 }
+    let how: u64 = if m.round == rules.LAST_ROUND && !taken { 0 } else if taken { 1 } else { 2 }
+    (if m.winner is .None { 2u64 } else if m.winner == .Some(m.players[mine].team) { 1 } else { 0 }, m.round, orders, how, left[loser % seats], if first_out == 0 { m.round } else { first_out }, turns, goes, deeds)
+}
+
+fn duel_many(plan: DuelPlan, a: str, b: str, games: u64) -> str needs { std.tasks.Tasks, std.sys.Stdio } fails { rules.Illegal } {
+    if plan.show >= 0 { duel_one(plan, a, b, plan.show.to_u64())? }
+    let played = std.tasks.par_map_dynamic([g for g in 0..games], 4, { g => try duel_one(plan, a, b, g) })
+    let won: u64 = 0
+    let lost: u64 = 0
+    let rounds: i32 = 0
+    let late: u64 = 0
+    let taken: u64 = 0
+    let out_round: i32 = 0
+    let early: u64 = 0
+    let kept: u64 = 0
+    let rich: u64 = 0
+    let orders: u64 = 0
+    let turns: Vec<u64> = []
+    let goes: Vec<u64> = []
+    for r in move played {
+        let one = (move r)?
+        if one.0 == 1 { won += 1 } else if one.0 == 0 { lost += 1 }
+        rounds += one.1
+        for t in one.6 { turns.push(t) }
+        for t in one.7 { goes.push(t) }
+        orders += one.2
+        if one.1 == rules.LAST_ROUND { late += 1 }
+        out_round += one.5
+        if one.5 * 2 <= one.1 { early += 1 }
+        if one.3 == 1 {
+            taken += 1
+            kept += one.4.to_u64()
+            if one.4 >= 50 { rich += 1 }
+        }
+    }
+    let n = games.to_f64()
+    turns.sort()
+    goes.sort()
+    let clock = if plan.clock && !turns.is_empty() { "; a go takes ${goes[goes.len() / 2] / 1_000_000} ms, one in twenty over ${goes[goes.len() * 19 / 20] / 1_000_000}, at most ${goes[goes.len() - 1] / 1_000_000}; all goes of a round ${turns[turns.len() / 2] / 1_000_000} ms, one in twenty over ${turns[turns.len() * 19 / 20] / 1_000_000}, at most ${turns[turns.len() - 1] / 1_000_000}" } else { "" }
+    "${fixed(won.to_f64() * 100.0 / n, 1)}% won ${fixed(lost.to_f64() * 100.0 / n, 1)}% lost, ${fixed(rounds.to_f64() / n, 1)} rounds, ${fixed(late.to_f64() * 100.0 / n, 0)}% to round 20, ${fixed(orders.to_f64() / n / 6.0, 0)} min; ${fixed(taken.to_f64() * 100.0 / n, 0)}% by a base, loser kept ${if taken == 0 { 0 } else { kept / taken }}% then, ${fixed(rich.to_f64() * 100.0 / n, 0)}% of all with half or more; first player out in round ${fixed(out_round.to_f64() / n, 1)}, in ${fixed(early.to_f64() * 100.0 / n, 0)}% before half time$clock"
+}
+
+pub struct BadOption { pub why: str }
+
+fn fixed(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed(x, digits) }
+
+fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+fn bot_of(m: rules.Match, seed: u64, level: str, trials: i32) -> rules.Bot fails { rules.Illegal } {
+    let b = rules.Bot.new(m, seed, level_of(level)?)
+    if trials > 0 && b.trials > 0 { b.trials = trials }
+    b
+}
+
+fn level_of(name: str) -> rules.Level fails { rules.Illegal } {
+    match name {
+        "easy" => .Easy
+        "normal" => .Normal
+        "hard" => .Hard
+        _ => fail rules.Illegal { why: "level must be easy, normal or hard" }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let o = cli.parse<DuelOptions>(std.os.args())?
+            let units = rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?
+            let matchups = rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)?
+            let board = rules.parse_board(o.map, std.sys.Fs.read_text("data/maps/${o.map}.txt")?)?
+            let goal: rules.Goal = match o.goal {
+                "rout" => .Rout
+                "base" => .Base
+                "siege" => .Siege
+                "waves" => .Waves
+                "shrines" => .Shrines
+                _ => fail BadOption { why: "goal must be rout, base, shrines, siege or waves" }
+            }
+            let plan = DuelPlan { board, book: rules.Book { units, matchups }, goal, points: o.points, la: o.la.clone(), lb: o.lb.clone(), tilt: o.tilt.clone(), shift: o.shift.clone(), lean: o.lean.clone(), clock: o.clock, until: o.until, trials: o.trials, tb: o.tb, teams: o.teams || board.paired(goal), pa: o.pa.clone(), pb: o.pb.clone(), heals: o.heals, size: o.size, show: o.show, seed: o.seed }
+            if o.a != "mono" {
+                std.sys.Stdio.write_out("${o.map} ${o.goal} ${o.points}: ${o.a} against ${o.b}: ${duel_many(plan, o.a, o.b, o.games)?}\n")?
+                return 0
+            }
+            for u in plan.book.units {
+                let n = o.points / u.stats.cost
+                std.sys.Stdio.write_out("${pad(u.id, 16)} ${pad(u.faction, 15)} ${pad("$n", 3)} ${duel_many(plan, "${u.id}*$n", o.b, o.games)?}\n")?
+            }
+            0
+        } catch {
+            rules.BadData { file, line, why } => { std.sys.Stdio.eprintln("$file line $line: $why"); 1 }
+            rules.Illegal { why } => { std.sys.Stdio.eprintln("a computer player broke the rules: $why"); 1 }
+            BadOption { why } => { std.sys.Stdio.eprintln(why); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("can't read or write $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a data file is not text"); 1 }
+            u => cli.report(u)
+        }
+    }
+}

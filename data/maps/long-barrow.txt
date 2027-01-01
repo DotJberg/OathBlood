@@ -1,0 +1,29 @@
+# A siege: the first start defends, the keep is its base.
+# mood: sky .50 .52 .60 sun .26 .20 .16 long .9 clouds .2 haze .60 .60 .75 thick .01 lamps 1.2
+name: The Long Barrow
+points: 1000
+mode: siege 14
+land: undead
+start: 16 4 7 11 19 9
+start: 4 3 4 13 5 9
+story: The dead of the Kings' War were asked to choose a side in the next one. They said that they had done that once. So both sides came with torches, to ask again.
+map:
+...TTT.....h...^^^^^^^^.^^f
+...TTT..w..h.^^^^^^^^^^^^^.
+..fTTT.....h.^^..^^^....^^.
+.==...w.w..r.^^...w.....^^^
+..==.......h.^^##r###...^^^
+...==.w.w..h.^^#.11.#..w^^^
+.c..==.....h.w.#.11.#...^^^
+.c...S=.w..w...rp..c#..w..^
+..f...==...f.w.#....#....^^
+.......=============.....^^
+..f...==...f.w.#....#.....^
+.c...==.ww.w...r...c#..w.^^
+.c..==.....h.w.#..c.#..c.^^
+...==.w....h...#....#..w.^^
+..==.......hf..##r###....^.
+.==c..w.w..^^^^^.ww.....^^.
+..f........^^^^^.w.w^^^^^^.
+...ff...w..h..^^^^^^^^^^^^.
+....ff.....h....^^^^^^^^..f

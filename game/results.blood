@@ -1,0 +1,306 @@
+namespace game
+
+// The pages after a match beside its summary: what each squad did, how strong the armies were, and what stood out.
+
+/// The points of an army over the rounds, one line for each player.
+const LINE: f32 = 5.0
+
+// ---- Squads ----
+
+/// The squads of a player, those that did the most first.
+fn Tale.ranking(t: Tale, player: u64) -> Vec<u64> {
+    let all = [i for i in 0..t.squads.len() if t.squads[i].owner == player]
+    all.sort_by_key { i => -(t.deeds[i].dealt * 1000 + t.deeds[i].felled) }
+    all
+}
+
+/// How it ended for a squad: its health in percent, when it fell, or where it went.
+fn Tale.fate(t: Tale, book: rules.Book, i: u64) -> str {
+    let s = t.squads[i]
+    let d = t.deeds[i]
+    if s.hp > 0 { return "${std.num.max(s.hp * 100 / book.units[s.kind].stats.hp, 1)}% health left" }
+    if d.fell { return "fell in round ${d.round}" }
+    match t.bills[s.owner].exit { .Fled => "fled", .Left => "left the field", .Captured => "lost with the base", _ => "never came" }
+}
+
+fn After.squads_page(f: After, at: Area, book: rules.Book, mut leaf: Leaf, mut art: Art, now: f32) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    let .Some(tale) = f.tale else { return }
+    let whose = leaf.whose ?? f.me
+    let x = at.x + 36
+    let w = at.w - 72
+    let n = f.names.len()
+    // Whose squads. The names stand in the colours of the match.
+    let wide = std.num.min((w + 6) / n.to_i32() - 6, 190)
+    for p in 0..n {
+        let b = Area { x: x + p.to_i32() * (wide + 6), y: at.y + 22, w: wide, h: 34 }
+        if button(b, short(if p == f.me { "Your squads" } else { f.names[p] }, wide - 34, 20), p == whose, true) {
+            leaf.whose = .Some(p)
+            leaf.rows = Scroll {}
+        }
+        fill(Area { x: b.x + 8, y: b.y + 8, w: 6, h: 18 }, rgb(SIDES[side_of(f.m, p, f.me)]))
+    }
+    let (dealt, felled, taken, end) = (x + w * 57 / 100, x + w * 68 / 100, x + w * 80 / 100, x + w - 18)
+    let y = at.y + 66
+    ending("Damage dealt", dealt, y, 16, FADED)
+    ending("Finished off", felled, y, 16, FADED)
+    ending("Damage taken", taken, y, 16, FADED)
+    ending("In the end", end, y, 16, FADED)
+    let list = Area { x: x - 4, y: y + 22, w: w + 8, h: at.y + at.h - 20 - y - 22 }
+    let all = tale.ranking(whose)
+    let most = std.num.max(if all.is_empty() { 0 } else { tale.deeds[all[0]].dealt }, 1)
+    let tall: i32 = 46
+    let up = leaf.rows.clip(list, all.len().to_i32() * tall)
+    for r in 0..all.len() {
+        let i = all[r]
+        let d = tale.deeds[i]
+        let top = list.y + r.to_i32() * tall - up
+        if top + tall < list.y || top > list.y + list.h { continue }
+        let best = r == 0 && d.dealt > 0
+        if best { fill(Area { x: list.x, y: top + 1, w: w - 8, h: tall - 1 }, tint(GOLD, 70)) }
+        fill(Area { x, y: top, w: w - 14, h: 1 }, tint(FADED, 90))
+        let gone = tale.squads[i].hp <= 0
+        likeness(book, tale.squads[i].kind, Area { x: x + 2, y: top + 3, w: 60, h: tall - 5 }, false, now, mut art)
+        let name = if i < f.called.len() { f.called[i].clone() } else if tale.best(f.m, f.me) == .Some(i) { f.star.clone() } else { "" }
+        let kind = title(book.units[tale.squads[i].kind].id)
+        let room = dealt - w * 17 / 100 - x - 74
+        text(short(if name.is_empty() { kind } else { name }, room, 20), x + 74, top + if name.is_empty() && !best { 12 } else { 3 }, 20, SEPIA)
+        if best { icon(I_STAR, x + 74, top + 26, 15, BLOOD) }
+        let under = if best && name.is_empty() { "best squad" } else if name.is_empty() { "" } else if best { "$kind, best squad" } else { kind }
+        text(short(under, room, 16), x + 74 + if best { 19 } else { 0 }, top + 25, 16, if best { BLOOD } else { FADED })
+        ending("${d.dealt}", dealt, top + 4, 20, SEPIA)
+        let long = w * 15 / 100
+        fill(Area { x: dealt - long, y: top + 31, w: long, h: 6 }, tint(FADED, 50))
+        fill(Area { x: dealt - long, y: top + 31, w: d.dealt * long / most, h: 6 }, rgb(shade(SIDES[side_of(f.m, whose, f.me)], 0.85)))
+        ending("${d.felled}", felled, top + 12, 20, if d.felled > 0 { SEPIA } else { FADED })
+        ending("${d.taken}", taken, top + 12, 20, SEPIA)
+        ending(tale.fate(book, i), end, top + 14, 16, if gone { BLOOD } else { SEPIA })
+    }
+    unclip()
+}
+
+// ---- Army strength ----
+
+/// A round number between the lines of a grid, so that five at most reach up to `most`.
+fn grid_step(most: i32) -> i32 {
+    for s in [25i32, 50, 100, 200, 250, 500, 1000, 2000] { if s * 5 >= most { return s } }
+    5000
+}
+
+/// Moves words apart that would stand on one another, each as little as the order allows, between `low` and `high`.
+fn spread(places: Vec<i32>, gap: i32, low: i32, high: i32) -> Vec<i32> {
+    let order = [i for i in 0..places.len()]
+    order.sort_by_key { i => places[i] }
+    let out = places.clone()
+    let least = low
+    for i in order {
+        out[i] = std.num.max(out[i], least)
+        least = out[i] + gap
+    }
+    let most = high
+    for n in 0..order.len() {
+        let i = order[order.len() - 1 - n]
+        out[i] = std.num.min(out[i], most)
+        most = out[i] - gap
+    }
+    out
+}
+
+/// What happened to a player's army, in words.
+fn turn_words(m: rules.Match, names: Vec<str>, player: u64, what: Turn) -> str {
+    let (who, you) = (bare(names[player]), names[player] == "You")
+    match what {
+        .Captured => "$who lost the ${if m.goal is .Siege { "keep" } else if m.goal is .Waves { "shrine" } else { "base" }}"
+        .Fled => "${if you { "Your" } else { "$who's" }} army fled"
+        .Left => "$who left"
+        .Swore => "$who kept ${if m.players[player].people < rules.OATHS.len() { rules.OATHS[m.players[player].people].name.clone() } else { "a blood oath" }}"
+    }
+}
+
+/// A place in units as points, between the pixels too.
+fn spot(x: f32, y: f32) -> raylib.Vector2 needs { Lettering } {
+    let s = Lettering.sheet()
+    point(s.x + x * s.scale, s.y + y * s.scale)
+}
+
+/// Each player's own sign on their line, so that lines on top of each other can still be told apart.
+fn pearl(side: u64, x: f32, y: f32, r: f32, color: raylib.Color) needs { raylib.RL, Lettering } {
+    let k = Lettering.sheet().scale
+    match side {
+        0 => blob(spot(x, y), r * k, r * k, color)
+        1 => raylib.RL.DrawPoly(spot(x, y), 4, r * 1.25 * k, 45.0, color)
+        2 => raylib.RL.DrawPoly(spot(x, y), 4, r * 1.35 * k, 0.0, color)
+        3 => raylib.RL.DrawPoly(spot(x, y), 3, r * 1.45 * k, -90.0, color)
+        _ => raylib.RL.DrawPoly(spot(x, y), 6, r * 1.15 * k, 0.0, color)
+    }
+}
+
+/// Where points and rounds are on the chart, in units.
+@derive(Copy)
+struct Plot { at: Area, most: i32, last: u64 }
+
+fn Plot.high(c: Plot, v: i32) -> f32 { (c.at.y + c.at.h).to_f32() - v.to_f32() * c.at.h.to_f32() / c.most.to_f32() }
+fn Plot.along(c: Plot, r: u64) -> f32 { c.at.x.to_f32() + r.to_f32() * c.at.w.to_f32() / std.num.max(c.last, 1).to_f32() }
+
+fn After.chart_page(f: After, at: Area, t: f32, mut tip: str) needs { raylib.RL, Lettering } {
+    let .Some(tale) = f.tale else { return }
+    let n = f.names.len()
+    let last = tale.strength.len() - 1
+    text("Points of army left after each round. Point at a round to read it.", at.x + 40, at.y + 22, 16, FADED)
+    let most: i32 = 1
+    for s in tale.strength { for v in s { most = std.num.max(most, v) } }
+    let step = grid_step(most)
+    let names = [short(f.names[p], 150, 20) for p in 0..n]
+    let wide: i32 = 0
+    for s in names { wide = std.num.max(wide, width(s, 20)) }
+    let g = Area { x: at.x + 88, y: at.y + 60, w: at.w - 88 - 36 - 34 - wide, h: at.h - 60 - 58 }
+    let c = Plot { at: g, most, last }
+    for v in 0..most / step + 1 {
+        let y = c.high(v * step).to_i32()
+        fill(Area { x: g.x, y, w: g.w, h: 1 }, tint(FADED, if v == 0 { 160 } else { 55 }))
+        ending("${v * step}", g.x - 12, y - 9, 16, FADED)
+    }
+    // A number under every round, or under some when they would touch.
+    let each = if last > 24 { 5u64 } else if last > 12 { 2u64 } else { 1u64 }
+    for r in 0..last + 1 {
+        if r % each == 0 { centred(if r == 0 { "Start" } else { "$r" }, c.along(r).to_i32(), g.y + g.h + 10, 16, FADED) }
+    }
+    text("Round", g.x + g.w + 26, g.y + g.h + 10, 16, FADED)
+    let (mx, my) = mouse()
+    let near = std.num.clamp(((mx - g.x) * last.to_i32() * 2 + g.w) / (2 * g.w), 0, last.to_i32()).to_u64()
+    let reads = (Area { x: g.x - 14, y: g.y - 14, w: g.w + 28, h: g.h + 44 }).has(mx, my)
+    if reads { fill(Area { x: c.along(near).to_i32(), y: g.y, w: 1, h: g.h }, rgb(FADED)) }
+    // The player's own line comes last, so it is on top.
+    let order = [p for p in 0..n if p != f.me]
+    order.push(f.me)
+    let k = Lettering.sheet().scale
+    let grow = ease(t, 0.0, 0.6) * last.to_f32()
+    for p in order {
+        let side = side_of(f.m, p, f.me)
+        let color = rgb(SIDES[side])
+        for pass in 0..2i32 {
+            // First a rim, which parts the line from others below it.
+            let (thick, ink) = if pass == 0 { (LINE + 3.0, rgb(0xe9d9b4)) } else { (LINE, color) }
+            for r in 1..last + 1 {
+                let (a, b) = (tale.strength[r - 1][p], tale.strength[r][p])
+                // Out of the match there is nothing to follow any more.
+                let part = std.f32.clamp(grow - (r - 1).to_f32(), 0.0, 1.0)
+                if a == 0 && b == 0 && !f.m.horde(p) || part <= 0.0 { continue }
+                let (x0, y0) = (c.along(r - 1), c.high(a))
+                let (x1, y1) = (x0 + (c.along(r) - x0) * part, y0 + (c.high(b) - y0) * part)
+                raylib.RL.DrawLineEx(spot(x0, y0), spot(x1, y1), thick * k, ink)
+                if r > 1 { blob(spot(x0, y0), thick / 2.0 * k, thick / 2.0 * k, ink) }
+            }
+        }
+        for r in 0..last + 1 {
+            if r.to_f32() > grow || r > 0 && tale.strength[r][p] == 0 && tale.strength[r - 1][p] == 0 { continue }
+            pearl(side, c.along(r), c.high(tale.strength[r][p]), if reads && r == near { 8.0 } else { 6.0 }, rgb(0xe9d9b4))
+            pearl(side, c.along(r), c.high(tale.strength[r][p]), if reads && r == near { 6.5 } else { 4.5 }, rgb(shade(SIDES[side], 0.8)))
+        }
+    }
+    // The names at the ends, with a line to those that had to move.
+    let ends = [c.high(tale.strength[last][p]).to_i32() for p in 0..n]
+    let rows = spread(ends, 24, g.y, g.y + g.h)
+    let right = g.x + g.w
+    for p in 0..n {
+        let color = rgb(SIDES[side_of(f.m, p, f.me)])
+        raylib.RL.DrawLineEx(spot((right + 9).to_f32(), ends[p].to_f32()), spot((right + 26).to_f32(), rows[p].to_f32()), 2.0 * k, color)
+        fill(Area { x: right + 26, y: rows[p] - 10, w: 5, h: 20 }, color)
+        text(names[p], right + 36, rows[p] - 11, 20, SEPIA)
+    }
+    // What decided things, above the line it happened to. Several in one place stand on each other.
+    let told: Vec<str> = []
+    let used: Vec<(i32, i32)> = []
+    for (round, p, what) in tale.turns {
+        let r = std.num.min(round.to_u64(), last)
+        if r.to_f32() > grow { continue }
+        let (x, y) = (c.along(r).to_i32(), c.high(tale.strength[r][p]).to_i32() - 24)
+        while used.any({ u => (u.0 - x).abs() < 24 && (u.1 - y).abs() < 24 }) { y -= 25 }
+        used.push((x, y))
+        blob(spot(x.to_f32(), y.to_f32()), 13.0 * k, 13.0 * k, rgb(shade(SIDES[side_of(f.m, p, f.me)], 0.8)))
+        blob(spot(x.to_f32(), y.to_f32()), 11.0 * k, 11.0 * k, rgb(0xf0e2c0))
+        let sign = match what { .Captured => if f.m.goal is .Siege { I_KEEP } else if f.m.goal is .Waves { I_SHRINE } else { I_FLAG }, .Fled => I_BOOT, .Left => I_CROSS, .Swore => I_DROP }
+        icon(sign, x - 8, y - 8, 16, if what is .Swore { BLOOD } else { SEPIA })
+        if reads && r == near { told.push(turn_words(f.m, f.names, p, what)) }
+    }
+    if !reads { return }
+    let by = [p for p in 0..n]
+    by.sort_by_key { p => -tale.strength[near][p] }
+    tip = if near == 0 { "At the start" } else { "After round $near" }
+    for p in by { tip.push("\n${f.names[p]}: ${tale.strength[near][p]}") }
+    for s in told { tip.push("\n$s") }
+}
+
+// ---- Moments ----
+
+/// "Your Footmen", "Ann's Footmen". Allies are only named.
+fn After.squad_name(f: After, t: Tale, book: rules.Book, i: u64) -> str {
+    let p = t.squads[i].owner
+    let unit = title(book.units[t.squads[i].kind].id)
+    if p == f.me { "your $unit" } else if f.m.horde(p) { "the enemy's $unit" } else if f.raw[p] == "Computer" { "the computer's $unit" } else { "${f.raw[p]}'s $unit" }
+}
+
+fn capital(s: str) -> str { if s.is_empty() { "" } else { "${std.text.upper(s[..1])}${s[1..]}" } }
+
+/// What stood out: a sign, a heading and a sentence each. Only what really happened.
+fn After.moments(f: After, t: Tale, book: rules.Book) -> Vec<(i32, str, str)> {
+    let out: Vec<(i32, str, str)> = []
+    if t.blow is .Some(b) { out.push((I_SWORDS, "The hardest blow", "${capital(f.squad_name(t, book, b.by))} dealt ${b.damage} damage at once to ${f.squad_name(t, book, b.squad)}, in round ${b.round}.")) }
+    if t.falls.len() > 0 {
+        let (i, round) = t.falls[0]
+        out.push((I_SKULL, "The first to fall", "${capital(f.squad_name(t, book, i))}, in round $round."))
+        let worst = (0i32, 0i32, 0i32)
+        for r in 1..f.m.last_round() + 1 {
+            let (squads, points) = (0i32, 0i32)
+            for (j, when) in t.falls {
+                if when != r { continue }
+                squads += 1
+                points += book.units[t.squads[j].kind].stats.cost
+            }
+            if points > worst.2 { worst = (r, squads, points) }
+        }
+        if worst.1 > 1 { out.push((I_CROSS, "The bloodiest round", "${worst.1} squads fell in round ${worst.0}, worth ${worst.2} points.")) }
+    }
+    for (round, p, what) in t.turns {
+        if what is .Swore { out.push((I_DROP, "A blood oath", "${turn_words(f.m, f.names, p, what)} in round $round.")) }
+    }
+    let mine = [i for i in 0..t.squads.len() if t.squads[i].owner == f.me]
+    let left = [i for i in mine if t.squads[i].hp > 0]
+    let ours = [d for d in t.falls if t.squads[d.0].owner == f.me]
+    if left.is_empty() && t.bills[f.me].exit is .Destroyed && !ours.is_empty() {
+        let (i, round) = ours[ours.len() - 1]
+        out.push((I_SHIELD, "The last to stand", "${capital(f.squad_name(t, book, i))} held out until round $round."))
+    }
+    let close: Option<(u64, i32)> = .None
+    for i in left {
+        let health = t.squads[i].hp * 100 / book.units[t.squads[i].kind].stats.hp
+        if health < if close is .Some(c) { c.1 } else { 25 } { close = .Some((i, health)) }
+    }
+    if close is .Some((i, health)) { out.push((I_SHIELD, "A narrow escape", "${capital(f.squad_name(t, book, i))} came through with ${std.num.max(health, 1)}% of their health.")) }
+    out
+}
+
+fn After.moments_page(f: After, at: Area, book: rules.Book) needs { raylib.RL, Lettering } {
+    let .Some(tale) = f.tale else { return }
+    let all = f.moments(tale, book)
+    let y = at.y + 32
+    if all.is_empty() { text("Nobody struck a blow.", at.x + 44, y, 20, SEPIA) }
+    // Four oaths and everything else at once is more than there is room for.
+    let tall = std.num.min(76, (at.h - 48) / std.num.max(all.len(), 1).to_i32())
+    for (sign, head, words) in all {
+        icon(sign, at.x + 44, y + 4, std.num.min(tall - 12, 36), BLOOD)
+        if tall >= 48 {
+            carve(head, at.x + 98, y, 22, SEPIA)
+            text(short(words, at.w - 98 - 40, 20), at.x + 98, y + 25, 20, FADED)
+        } else {
+            text(short("$head: $words", at.w - 98 - 40, 20), at.x + 98, y + 4, 20, SEPIA)
+        }
+        y += tall
+    }
+}
+
+test "names at the ends of the lines never stand on each other" {
+    assert spread([100, 40], 24, 0, 200) == [100, 40]
+    assert spread([100, 104, 98], 24, 0, 200) == [122, 146, 98]
+    assert spread([200, 200, 200, 200], 24, 0, 200) == [128, 152, 176, 200]
+    assert grid_step(1000) == 200 && grid_step(120) == 25 && grid_step(1001) == 250
+}

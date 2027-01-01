@@ -1,0 +1,259 @@
+namespace game
+
+// Finding units among all of them: search, filters and sorting, for the collection and for building armies.
+
+const ROLES: [str; 6] = ["infantry", "spears", "ranged", "cavalry", "siege", "special"]
+const ORDERS: [str; 3] = ["Cost", "Name", "Copies"]
+const BY_NAME: u64 = 1
+const BY_OWNED: u64 = 2
+const ALL: u64 = 0
+const OWNED: u64 = 1
+
+/// What to show. An empty choice shows everything.
+struct Find {
+    words: str = ""
+    people: Option<u64> = .None
+    /// A position in `ROLES`.
+    role: Option<u64> = .None
+    /// An ability: first the traits, then the skills, see `gift_name`.
+    gift: Option<u64> = .None
+    /// A position in `ORDERS`.
+    order: u64 = 0
+    /// Everything, only owned units, or only those still missing.
+    owned: u64 = ALL
+}
+
+const GIFTS: u64 = 59
+
+fn gift_name(g: u64) -> str { title(if g < rules.TRAITS.len() { rules.TRAITS[g] } else { rules.SKILLS[g - rules.TRAITS.len() + 1].name }) }
+fn gift_help(g: u64) -> str { title(if g < rules.TRAITS.len() { rules.TRAIT_HELP[g] } else { rules.SKILLS[g - rules.TRAITS.len() + 1].help }) }
+
+/// All of them as people read them: the abilities, then the skills, each from A to Z. The rules keep skills in their own order.
+fn gifts_in_order() -> Vec<u64> {
+    let out = [g for g in 0..GIFTS]
+    out.sort_by { a, b =>
+        let first = (a >= rules.TRAITS.len()).cmp(b >= rules.TRAITS.len())
+        if first is .Equal { gift_name(a).cmp(gift_name(b)) } else { first }
+    }
+    out
+}
+
+fn has_gift(s: rules.Stats, g: u64) -> bool {
+    let bit: u64 = 1
+    if g < rules.TRAITS.len() { s.has(bit << g) } else { s.skill == g - rules.TRAITS.len() + 1 }
+}
+
+fn gifts_of(s: rules.Stats) -> Vec<u64> { [g for g in 0..GIFTS if has_gift(s, g)] }
+
+fn Find.fits(f: Find, book: rules.Book, copies: Vec<u64>, i: u64) -> bool {
+    let u = book.units[i]
+    if f.owned == OWNED && copies[i] == 0 || f.owned > OWNED && copies[i] > 0 { return false }
+    if f.people is .Some(p) && people_of(book, i) != p { return false }
+    if f.role is .Some(r) && u.role != ROLES[r] { return false }
+    if f.gift is .Some(g) && !has_gift(u.stats, g) { return false }
+    // Without words there is nothing to compare, and this runs for every unit in every frame.
+    if f.words.is_empty() { return true }
+    let about = "${u.id} ${u.faction} ${std.text.lower(title(u.faction))} ${u.role} ${rules.CLASSES[u.stats.class]} ${rules.ATTACKS[u.stats.attack]}"
+    for g in gifts_of(u.stats) { about.push(" ${std.text.lower(gift_name(g))}") }
+    about = about.replace("-", " ")
+    for word in std.text.lower(f.words).replace("-", " ").split(" ") {
+        if !about.contains(word) { return false }
+    }
+    true
+}
+
+/// The units to show, in order.
+fn Find.pick(f: Find, book: rules.Book, copies: Vec<u64>) -> Vec<u64> {
+    let out = [i for i in 0..book.units.len() if f.fits(book, copies, i)]
+    out.sort_by { a, b =>
+        let first = match f.order {
+            BY_NAME => book.units[a].id.cmp(book.units[b].id)
+            BY_OWNED => copies[b].cmp(copies[a])
+            _ => book.units[a].stats.cost.cmp(book.units[b].stats.cost)
+        }
+        if first is .Equal { a.cmp(b) } else { first }
+    }
+    out
+}
+
+/// The seals of the peoples, to show one or all: one row, or two where one would make them too small to tell apart.
+/// Returns how high they are.
+/// `any` says for each faction whether the player has something of it. The others can't be chosen.
+fn Find.seals_row(mut f: Find, x: i32, y: i32, w: i32, any: Vec<bool>) -> i32 needs { raylib.RL, Lettering } {
+    let n = PEOPLES.to_i32()
+    let per = if (w - 76) / n >= 48 { n } else { (n + 1) / 2 }
+    let step = (w - 76) / per
+    let size: i32 = 46
+    let high = (n + per - 1) / per * (size + 4)
+    if button(Area { x, y, w: 62, h: high - 4 }, "All", f.people is .None, true) { f.people = .None }
+    for p in 0..n {
+        let a = Area { x: x + 76 + p % per * step + (step - size) / 2, y: y + p / per * (size + 4), w: size, h: size }
+        let lit = f.people == .Some(p.to_u64())
+        let has = any[p.to_u64()]
+        let (over, hit) = if has || lit { touched(a) } else { (false, false) }
+        if lit { outline(a.inset(-3), 2, rgb(GOLD)) }
+        seal(p.to_u64(), if over && !lit { a.inset(-2) } else { a }, 0, if !has && !lit { rgb(0x3c3834) } else if lit || over || f.people is .None { WHITE } else { rgb(0x84807a) })
+        if hit { f.people = if lit { .None } else { .Some(p.to_u64()) } }
+    }
+    high
+}
+
+/// The room that typed words need beside the name of a faction.
+const SEARCH_ROOM: i32 = 110
+
+/// The end of a text that fits into `w` units, with dots before it if the start had to go.
+fn tail(s: str, w: i32, size: i32) -> str needs { raylib.RL, Lettering } {
+    if width(s, size) <= w { return s.clone() }
+    let n: u64 = 0
+    while n < s.len() && width("...${s[n..]}", size) > w {
+        n += 1
+        while n < s.len() && s.floor_char_boundary(n) != n { n += 1 }
+    }
+    "...${s[n..]}"
+}
+
+/// Search, roles, abilities and order, as one or two rows. Returns true when the list of abilities should open.
+fn Find.tools(mut f: Find, book: rules.Book, at: Area, typing: bool) -> bool needs { raylib.RL, Lettering } {
+    let y = at.y
+    let wide = at.w - 6 * 42 - 16
+    let search = Area { x: at.x, y, w: wide, h: 38 }
+    // Before anything of the box is drawn, or the first letter would stand beside the hint for one picture.
+    if typing && Lettering.sheet().awake {
+        let quiet = Slip {}
+        quiet.typed(mut f.words, 24, false)
+    }
+    well(search)
+    outline(search, 1, rgb(if f.words.is_empty() { EDGE } else { GOLD }))
+    icon(I_LENS, search.x + 9, y + 9, 20, DIM)
+    // The seals have no names, so that of the chosen one stands right below them.
+    let from = search.x + 38
+    let end = search.x + wide - 42
+    if f.people is .Some(p) {
+        let name = "${title(rules.factions(book)[p])}:"
+        // In a narrow box the name leaves no room for what is typed, and that matters more.
+        if f.words.is_empty() || from + width(name, 20) + 10 + SEARCH_ROOM <= end {
+            text(name, from, y + 9, 20, faction_tint(p))
+            from += width(name, 20) + 10
+        }
+    }
+    // The hint only where all of it fits. What is typed shows its end, where the next letter goes.
+    if f.words.is_empty() {
+        if from + width("Type to search", 20) <= search.x + wide - 8 { text("Type to search", from, y + 9, 20, ASLEEP) }
+    } else {
+        text("${tail(f.words, end - from, 20)}${if raylib.RL.GetTime().to_i64() % 2 == 0 { "|" } else { "" }}", from, y + 9, 20, PAPER)
+    }
+    if !f.words.is_empty() && icon_button(Area { x: search.x + wide - 34, y: y + 4, w: 30, h: 30 }, I_CROSS, "", false, true) { f.words = "" }
+    for r in 0..ROLES.len() {
+        let a = Area { x: at.x + wide + 16 + r.to_i32() * 42, y, w: 38, h: 38 }
+        if icon_button(a, role_icon(ROLES[r]), "", f.role == .Some(r), true) { f.role = if f.role == .Some(r) { .None } else { .Some(r) } }
+    }
+    let low = y + 44
+    let third = (at.w - 12) / 2
+    let open = icon_button(Area { x: at.x, y: low, w: if f.gift is .None { third } else { third - 40 }, h: 34 }, I_STAR, if f.gift is .Some(g) { gift_name(g) } else { "Any ability" }, f.gift is .Some(_), true)
+    if f.gift is .Some(_) && icon_button(Area { x: at.x + third - 36, y: low, w: 36, h: 34 }, I_CROSS, "", false, true) { f.gift = .None }
+    f.order = choices(Area { x: at.x + third + 12, y: low, w: third, h: 34 }, [o.clone() for o in ORDERS], f.order)
+    open
+}
+
+/// The abilities by what they are good for, each group from A to Z with traits and skills together.
+fn gift_groups() -> Vec<(str, Vec<str>)> {
+    [
+        ("Attack", ["aim", "ambush", "bloodscent", "breath", "burn", "burst", "charge", "deadeye", "firestorm", "flurry", "frenzy", "leap", "overwatch", "pierce", "sapper", "skirmish", "splash", "swarm", "volley"])
+        ("Defence", ["brace", "drain", "fortify", "hollow", "regrow", "rooted", "shieldwall", "sporing", "steady", "thorns"])
+        ("Moving, hiding", ["blink", "climb", "clockwork", "forestwalk", "keen-ears", "nimble", "smoke", "stealth", "swim", "swoop", "trample", "tunnel"])
+        ("Helps friends", ["barrier", "bulwark", "gate", "keeper", "leader", "mend", "raise", "rally", "surge", "wind"])
+        ("Weakens enemies", ["bloom", "chill", "dread", "hex", "shove", "snare", "venom", "warcry"])
+    ]
+}
+
+/// All abilities to choose from, over the screen. True when done.
+fn Find.gifts(mut f: Find) -> bool needs { raylib.RL, Lettering } {
+    let room = Lettering.sheet()
+    curtain()
+    let at = Area { x: room.w / 2 - 500, y: room.h / 2 - 320, w: 1000, h: 640 }
+    panel(at)
+    carve("Units with an ability", at.x + 32, at.y + 24, 38, PAPER)
+    let tip = ""
+    let done = false
+    let y = at.y + 126
+    for (heading, ids) in gift_groups() {
+        carve(heading, at.x + 32, y + 7, 22, GOLD)
+        for i in 0..ids.len() {
+            let g = [g for g in 0..GIFTS].find({ g => gift_name(g) == title(ids[i]) }) ?? continue
+            let a = Area { x: at.x + 206 + (i % 7).to_i32() * 110, y: y + (i / 7).to_i32() * 40, w: 104, h: 36 }
+            let lit = f.gift == .Some(g)
+            if (if g >= rules.TRAITS.len() { icon_button(a, I_STAR, gift_name(g), lit, true) } else { button(a, gift_name(g), lit, true) }) {
+                f.gift = .Some(g)
+                done = true
+            }
+            let (mx, my) = mouse()
+            if a.has(mx, my) { tip = "${gift_name(g)}: ${gift_help(g)}." }
+        }
+        y += (ids.len().to_i32() + 6) / 7 * 40 + 12
+    }
+    let _ = paragraph(if tip.is_empty() { "Point at one to see what it does. A star marks a skill, used in place of an attack." } else { tip }, at.x + 32, at.y + 72, at.w - 64, 20, if tip.is_empty() { DIM } else { GOLD })
+    if button(Area { x: at.x + at.w - 172, y: at.y + 22, w: 140, h: 42 }, "Close", false, true) { done = true }
+    done
+}
+
+fn test_book() -> rules.Book needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rules.BadData } { rules.Book { units: rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?, matchups: rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? } }
+
+test "every ability stands in one group, from A to Z" {
+    let all: Vec<str> = []
+    for (_, ids) in gift_groups() {
+        for i in 0..ids.len() {
+            if i > 0 { assert ids[i - 1] < ids[i] }
+            all.push(title(ids[i]))
+        }
+    }
+    all.sort()
+    let names = [gift_name(g) for g in 0..GIFTS]
+    names.sort()
+    assert all == names
+}
+
+test "abilities and skills are read from A to Z" {
+    let order = gifts_in_order()
+    let traits = rules.TRAITS.len()
+    for i in 1..GIFTS {
+        assert (order[i] >= traits) == (i >= traits)
+        if i != traits { assert gift_name(order[i - 1]) < gift_name(order[i]) }
+    }
+}
+
+test "filters and sorting" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let copies: Vec<u64> = Vec.filled(book.units.len(), 0)
+        let archers = book.find("archers") ?? 0
+        let knights = book.find("knights") ?? 0
+        copies[archers] = 1
+        copies[knights] = 3
+        assert Find {}.pick(book, copies).len() == book.units.len()
+        assert Find { owned: OWNED, order: BY_OWNED }.pick(book, copies) == [knights, archers]
+        assert Find { owned: OWNED }.pick(book, copies) == [archers, knights]
+        assert Find { owned: 2 }.pick(book, copies).len() == book.units.len() - 2
+        for p in 0..PEOPLES { assert Find { people: .Some(p) }.pick(book, copies).len().to_i32() == kinds_of(book, copies)[p].1 }
+        // Not all have as many units, and everyone still finds their own.
+        assert kinds_of(book, copies).len() == PEOPLES && kinds_of(book, copies)[0] == (2, 16)
+        for id in ["sun-serpent", "chained-dragon", "frost-dragon", "bone-dragon", "sea-drake"] {
+            let i = book.find(id) ?? 0
+            assert rules.factions(book)[people_of(book, i)] == book.units[i].faction && book.units[i].stats.skill == rules.BREATH
+        }
+        let shooters = Find { role: .Some(2) }.pick(book, copies)
+        for i in shooters { assert book.units[i].role == "ranged" }
+        let brace = rules.TRAITS.find_index({ t => t == "brace" }) ?? 0
+        let braced = Find { gift: .Some(brace) }.pick(book, copies)
+        assert !braced.is_empty()
+        for i in braced { assert book.units[i].stats.has(rules.BRACE) }
+        // Words may be parts of names, peoples and abilities, in any order.
+        assert Find { words: "Volley hum" }.pick(book, copies) == [archers]
+        assert Find { words: "nobody" }.pick(book, copies).is_empty()
+        let all = Find { order: BY_NAME }.pick(book, copies)
+        let names = [book.units[i].id.clone() for i in all]
+        for i in 1..names.len() { assert names[i - 1] <= names[i] }
+        assert GIFTS == rules.TRAITS.len() + rules.SKILLS.len() - 1
+        // Every ability leads to someone, or the filter would promise too much.
+        for g in 0..GIFTS { assert !Find { gift: .Some(g) }.pick(book, copies).is_empty() }
+    }
+}

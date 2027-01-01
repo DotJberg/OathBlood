@@ -1,0 +1,124 @@
+X:1
+T:Things Under Glass
+C:Blood Game
+%use battle, dark and strange, for Ryole, the hive and gnawers
+% Dark and strange, for uncanny otherworldly factions, the hive and gnawers. Seven beats (2+2+3), so the ground never sits still.
+% The main theme is spoiled at B: its leap of a fifth lands one half step short on the tritone.
+% Form: stalk 6, A1 8, A2 8 (choir & fiddle), B 8 (spoiled theme), C 8 (swarm builds), A3 8 (full climax), D 8 (menacing turnaround, no energy drop).
+%map 3 19 8 22 10 23 11 21 12 17 13 20
+%mix 17 1.36 19 0.72 20 1.05 21 0.62 22 1.22 23 0.72 4 0.28 5 1.12 9 0.54 14 1.00
+%drive 0.50
+%tone -1.0 1.2
+%%MIDI beat 90 78 68 2
+M:7/8
+L:1/8
+Q:1/4=126
+K:Dphr
+% War drum kit (instr 17, no transpose): C great drum, D snare, E crash, F low tom, G mid tom, A bone click, B shaker, c sub-boom
+%def d_st C2 FB [CD]FA
+%def d_st2 [CE]2 FG [CD]FA
+%def d_sk C2 AB [CF]AA
+%def d_drv [CE]2 FG [CD]FG
+%def d_drv2 C2 FG [CD]FA
+%def d_big [cE]2 FG [CD]FG
+%def d_fill C2 FG D/D/F/F/G
+%def d_fill2 [CE]2 FG D/D/G/G/F
+%def ost D,D, E,D, _A,G,E,
+%def ost2 D,D, F,E, D,B,,C,
+%def ostg G,G, _A,G, CB,_A,
+%def ba D,,4 _A,,3
+%def bb D,,4 B,,,2 C,,
+%def bg G,,4 E,,3
+%def sd [D,_A,]2 [D,_A,]2 [D,_A,]3
+%def sf [D,F,]2 [D,F,]2 [C,E,]3
+%def sg [G,_D]2 [G,_D]2 [G,_D]3
+V:1 name="Lute"
+%%MIDI channel 4
+!mf! $ost | $ost2 | $ost | $ost2 | $ost | $ost2 |
+!mf! $ost | $ost2 | $ost | $ost2 | $ostg*2 | $ost | $ost2 |
+!mf! $ost | $ost2 | $ost | $ost2 | $ostg*2 | $ost | $ost2 |
+!mp! $ost*2 | $ostg*2 | $ost*2 | $ost2*2 |
+!mf! $ost*2 | $ostg*2 | $ost2*2 | $ostg | $ost2 |
+!f! $ost | $ost2 | $ost | $ost2 | $ostg*2 | $ost | $ost2 |
+!f! $ost | $ost2 | $ost | $ost2 | $ostg | $ost2 | $ost | $ost2 |
+V:2 name="Dark Hurdy-gurdy"
+%%MIDI channel 8
+!mf! D2 E2 _A3- | _A4 G2 E | F2 E2 D3- | D4 C2 B, | D2 E2 _A2 G | F2 E2 D3 |
+!mf! D2 E2 _A2 G | F2 E2 D3 | D2 E2 _A2 G | F2 E2 C3 | G2 _A2 c2 B | _A2 G2 E3 | F2 E2 D2 C | D7 |
+!mf! D2 E2 _A2 G | F2 E2 D3 | D2 E2 _A2 G | F2 E2 C3 | G2 _A2 c2 B | _A2 G2 E3 | F2 E2 D2 C | D7 |
+!f! D4 _A2 G | F2 E2 D3 | C4 _G2 F | E2 _D2 C3 | D4 _A2 B | c2 B2 _A3 | G2 F2 E3 | D7 |
+!mf! D2 z2 _A2 G | F2 z2 D2 E | _A2 z2 G2 F | E2 z2 D2 E | G2 z2 _A2 B | c2 B2 _A3 | G2 F2 E2 F | _A4 G3 |
+!f! D2 E2 _A2 G | F2 E2 D3 | D2 E2 _A2 G | F2 E2 C3 | G2 _A2 c2 B | _A2 G2 E3 | F2 E2 D2 C | D7 |
+!f! D2 E2 _A2 G | F2 E2 D3 | D2 E2 _A2 G | F2 E2 C3 | G2 _A2 G2 F | E2 _D2 C3 | D2 E2 _A2 G | F2 E2 D3 |
+V:3 name="Battle Strings"
+%%MIDI channel 3
+!mf! $sd | $sf | $sd | $sf | $sd | $sf |
+!mf! $sd | $sf | $sd | $sf | $sg*2 | $sd | $sf |
+!f! $sd | $sf | $sd | $sf | $sg*2 | $sd | $sf |
+!mp! [D,_A,]7 | [D,_A,]7 | [C,_G,]7 | [C,_G,]7 | [D,_A,]7 | [F,B,]7 | [G,_D]7 | [D,_A,]7 |
+!mf! $sd*2 | [_A,,_E,]2 [_A,,_E,]2 [_A,,_E,]3 | [_A,,_E,]2 [_A,,_E,]2 [_A,,_E,]3 | [B,,F,]2 [B,,F,]2 [B,,F,]3 | [B,,F,]2 [B,,F,]2 [B,,F,]3 | !f! [C,G,]2 [C,G,]2 [B,,F,]3 | [_A,,_E,]2 [_A,,_E,]2 [C,G,]3 |
+!f! [D,_A,D]7 | [F,B,F]4 [E,B,E]3 | [D,_A,D]7 | [F,B,F]4 [C,G,C]3 | [G,_DG]7 | [_A,D_A]4 [E,B,E]3 | [F,B,F]4 [E,B,E]3 | [D,_A,D]7 |
+!f! $sd | $sf | $sd | $sf | $sg | [C,G,]2 [C,G,]2 [E,B,]3 | $sd | [F,B,]2 [E,B,]2 [D,_A,]3 |
+V:4 name="Low brass"
+%%MIDI channel 14
+!mp! [D,_A,]4 D,3 | z4 C,2 B,, | [D,_A,]4 D,3 | z4 C,2 B,, | !mf! [D,_A,]4 _A,2 G, | F,2 E,2 D,3 |
+!mf! D,7 | F,4 E,3 | D,7 | F,4 C,3 | G,7 | _A,4 E,3 | F,4 E,3 | D,7 |
+!f! [D,_A,]4 D,3 | [F,B,]4 E,3 | [D,_A,]4 D,3 | [F,B,]4 C,3 | [G,_D]4 G,3 | [_A,D]4 E,3 | [F,B,]4 E,3 | [D,_A,]7 |
+!mf! [D,_A,]7 | [D,_A,]7 | [C,_G,]7 | [C,_G,]7 | [D,_A,]7 | [F,B,]7 | [G,_D]7 | [D,_A,]7 |
+!f! D,2 z2 D,2 E, | _A,2 z2 _A,2 G, | _A,2 z2 _A,2 G, | F,2 z2 E,2 D, | B,2 z2 B,2 _A, | G,2 z2 G,2 F, | C4 B,3 | _A,4 G,3 |
+!f! [D,_A,]4 D,3 | [F,B,]4 E,3 | [D,_A,]4 D,3 | [F,B,]4 C,3 | [G,_D]4 G,3 | [_A,D]4 E,3 | [F,B,]4 E,3 | [D,_A,]7 |
+!mf! [D,_A,]4 D,3 | [F,B,]4 E,3 | [D,_A,]4 D,3 | [F,B,]4 C,3 | [G,_D]4 F,3 | [E,B,]4 C,3 | !f! [D,_A,]4 _A,2 G, | F,2 E,2 [D,_A,]3 |
+V:5 name="Bass"
+%%MIDI channel 5
+!mf! $ba | $bb | $ba | $bb | $ba | $bb |
+!mf! $ba | $bb | $ba | $bb | $bg*2 | $ba | $bb |
+!f! $ba | $bb | $ba | $bb | $bg*2 | $ba | $bb |
+!mf! D,,4 _A,,3 | D,,4 _A,,3 | C,,4 _G,,3 | C,,4 _G,,3 | D,,4 _A,,3 | F,,4 C,3 | G,,4 E,,3 | D,,4 _A,,3 |
+!f! $ba*2 | _A,,4 D,,3 | _A,,4 D,,3 | B,,4 E,,3 | B,,4 E,,3 | C,4 G,,3 | _A,,4 _A,,3 |
+!f! $ba | $bb | $ba | $bb | $bg*2 | $ba | $bb |
+!f! $ba | $bb | $ba | $bb | $bg | C,,4 E,,3 | $ba | $bb |
+V:6 name="Choir"
+%%MIDI channel 9
+Z6 | Z8 |
+!mp! [D_A]7 | [DF]4 [DE]3 | [D_A]7 | [DF]4 [CE]3 | [G_d]7 | [_Ad]4 [EB]3 | [FB]4 [EB]3 | [D_A]7 |
+!p! [D_A]7 | [DF]7 | [C_G]7 | [CE]7 | [D_A]7 | [FB]7 | [G_d]7 | [D_A]7 |
+!mp! [DE]7 | [D_A]7 | [D_AB]7 | [D_AB]7 | !mf! [FB_d]7 | [FB_d]7 | !f! [G_dc]7 | [_Ad_g]7 |
+!f! [D_Ad]7 | [FB]4 [EB]3 | [D_Ad]7 | [FB]4 [CE]3 | [G_dg]7 | [_Ad]4 [EB]3 | [FB]4 [EB]3 | [D_Ad]7 |
+!mf! [D_A]7 | [FB]4 [EB]3 | [D_A]7 | [FB]4 [CE]3 | [G_d]7 | [EB]4 [CE]3 | [D_A]7 | [DF]4 [DE]3 |
+V:7 name="Dark Glass"
+%%MIDI channel 10
+!mp! d7 | z7 | _a7 | z7 | b7 | z4 _a3 |
+Z8 |
+!mp! z7 | d7 | z7 | c7 | z7 | B7 | z7 | _A7 |
+!mf! d7 | z7 | _g7 | z7 | d7 | z7 | _d7 | z7 |
+!mp! e7 | d7 | _a7 | b7 | _d'7 | b7 | c'7 | _a7 |
+!mp! d7 | z7 | _a7 | z7 | g7 | z7 | _a7 | z7 |
+!mf! d7 | z7 | _a7 | z7 | g7 | z7 | _a7 | z7 |
+V:8 name="Dark Fiddle"
+%%MIDI channel 13
+Z6 |
+!mf! z4 d2 e | _a2 g2 f2 e | d4 z3 | z4 f2 e | g2 _a2 c'2 b | _a2 g2 e3 | f2 e2 d2 c | d7 |
+!f! d2 e2 _a2 g | f2 e2 d3 | d2 e2 _a2 g | f2 e2 c3 | g2 _a2 c'2 b | _a2 g2 e3 | f2 e2 d2 c | d7 |
+!mp! z4 _a2 g | f2 e2 d3 | z4 _g2 f | e2 _d2 c3 | z4 _a2 b | c'2 b2 _a3 | g2 f2 e3 | d7 |
+!f! d2 ed e2 _a | _a2 gf g2 e | f2 ef _a2 g | _a2 b2 _a2 g | b2 _ab _d'2 b | _d'2 c'b _a2 g | c'2 b2 _a2 g | g2 _a2 b2 g |
+!f! d2 e2 _a2 g | f2 e2 d3 | d2 e2 _a2 g | f2 e2 c3 | g2 _a2 c'2 b | _a2 g2 e3 | f2 e2 d2 c | d7 |
+!f! d2 e2 _a2 g | f2 e2 d3 | z4 _a2 g | f2 e2 c3 | g2 _a2 g2 f | e2 _d2 c3 | d2 e2 _a2 g | f2 e2 d3 |
+V:9 name="Dark Bell"
+%%MIDI channel 11
+!mf! D7 | Z5 |
+!mp! D7 | Z3 | G7 | Z3 |
+!mf! D7 | Z3 | G7 | Z3 |
+!mf! D7 | z7 | C7 | z7 | D7 | F7 | G7 | D7 |
+!mp! D7 | z7 | _A7 | z7 | B7 | z7 | C7 | _A7 |
+!f! D7 | z7 | D7 | z7 | G7 | z7 | F7 | D7 |
+!mf! D7 | z7 | D7 | z7 | G7 | z7 | D7 | z7 |
+V:12 name="War drums"
+%%MIDI channel 12
+[K:C]
+!f! [cE]2 FB [CD]FA | $d_st | $d_st | $d_st2 | $d_st | $d_fill |
+!mf! $d_st2 | $d_st | $d_st | $d_st2 | $d_st | $d_st | $d_st | $d_fill |
+!f! $d_drv | $d_drv2 | $d_drv | $d_drv2 | $d_drv | $d_drv2 | $d_drv | $d_fill2 |
+!mf! $d_sk | C2 AB G/A/A/A/A | $d_sk | C2 AB G/A/A/A/A | $d_sk | C2 AB [CF]FA | C2 FG [CD]FA | $d_fill |
+!f! C2 AB [CF]FG | C2 AB [CF]FG | C2 FG [CD]FA | C2 FG [CD]FA | $d_drv | $d_drv2 | [CE]2 FG [CD]FG | $d_fill2 |
+!f! $d_big | $d_drv2 | $d_drv | $d_drv2 | $d_big | $d_drv2 | $d_drv | $d_fill2 |
+!f! $d_drv | $d_drv2 | $d_drv | $d_drv2 | $d_big | $d_drv2 | $d_drv | $d_fill2 |

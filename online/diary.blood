@@ -1,0 +1,280 @@
+namespace online
+
+// What the host's game writes about a match, for the relay to log. It tells everything, hidden squads too, so it
+// only ever goes to the relay. Lines that start with `@` are for `build/replay`, the others for people.
+
+/// The most a host keeps. The relay takes no more for one match either.
+const DIARY_BYTES: u64 = 1_900_000
+/// Refused orders and errors past this many aren't written down.
+const MOST_TROUBLE: u64 = 300
+/// The host sends this much, this often, to stay under the relay's speed limit.
+const PAGE: u64 = 4000
+const PAGE_EVERY: u64 = SECOND / 10
+
+/// Everything needed to play a logged match again with the same units and maps.
+@derive(std.Json)
+pub struct Script {
+    pub rules: str
+    pub map: str
+    pub map_print: str
+    pub goal: rules.Goal
+    pub points: i32
+    pub seed: u64
+    pub names: Vec<str>
+    pub teams: Vec<u64>
+    /// Unit ids, by player.
+    pub armies: Vec<Vec<str>>
+    /// What each army bought with its last points, see `rules.EXTRAS`.
+    pub extras: Vec<u32> = []
+    /// How many squads each wave has.
+    pub waves: Vec<u64> = []
+    /// The players who are people, and play at the same time.
+    pub people: Vec<u64> = []
+}
+
+struct Diary {
+    /// The id of each unit in the book.
+    ids: Vec<str>
+    /// When and what.
+    lines: Vec<(u64, str)> = []
+    bytes: u64 = 0
+    /// The match has begun, so there is something to log.
+    begun: bool = false
+    /// How many lines the relay has, and how many it had before this diary's first.
+    sent: u64 = 0
+    before: Option<u64> = .None
+    next: u64 = 0
+    trouble: u64 = 0
+    /// How things stood after the last order.
+    hp: Vec<i32> = []
+    known: Vec<Vec<bool>> = []
+    shrines: Vec<Option<u64>> = []
+    /// Whose go it was before the last order.
+    turn: u64 = 0
+    /// The go was passed over before its time was up, because the line of whoever had it is gone.
+    without: bool = false
+    /// The round, and when it began.
+    round: i32 = 0
+    since: u64 = 0
+    /// Whether a guest has played through the relay.
+    shared: bool = false
+    orders: u64 = 0
+}
+
+fn Diary.new(book: rules.Book) -> Diary { Diary { ids: [u.id.clone() for u in book.units] } }
+
+fn Diary.add(mut d: Diary, at: u64, text: str) {
+    if d.bytes > DIARY_BYTES { return }
+    if text.starts_with("REFUSED") || text.starts_with("ERROR") {
+        d.trouble += 1
+        if d.trouble > MOST_TROUBLE { return }
+    }
+    d.bytes += text.len()
+    d.lines.push((at, text.clone()))
+}
+
+/// The relay says how many lines it has, so none is lost or written twice when the line breaks.
+fn Diary.resume_from(mut d: Diary, heard: u64) {
+    let before = d.before ?? heard
+    // A relay that started again has nothing, and gets everything.
+    d.sent = if heard >= before { std.num.min(heard - before, d.lines.len()) } else { 0 }
+    d.before = .Some(std.num.min(before, heard))
+}
+
+fn Table.note(mut t: Table, text: str) { t.diary.add(t.now, text) }
+
+/// Sends the relay the next few lines. A match that no guest plays through the relay is none of its business.
+fn Table.post_diary(mut t: Table) {
+    if t.seats.find_index({ s => s.wire.road == .Shared }) is .Some(_) { t.diary.shared = true }
+    if !t.diary.shared || !t.diary.begun || t.code.is_empty() || !t.post.open || t.now < t.diary.next { return }
+    t.diary.next = t.now + PAGE_EVERY
+    let size: u64 = 0
+    while size < PAGE && t.diary.sent < t.diary.lines.len() {
+        let line = t.diary.lines[t.diary.sent]
+        size += line.1.len()
+        t.post.put("0 ${(t.now - line.0) / SECOND} ${line.1}")
+        t.diary.sent += 1
+    }
+}
+
+fn clock_text(ns: u64) -> str {
+    let s = ns / SECOND
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+}
+
+fn spot_text(s: rules.Spot) -> str { if s.floor > 0 { "${s.x},${s.y} floor ${s.floor + 1}" } else { "${s.x},${s.y}" } }
+
+fn goal_name(g: rules.Goal) -> str { match g { .Shrines => "shrines", .Base => "base", .Rout => "rout", .Siege => "siege", .Waves => "waves" } }
+
+/// Writes down who plays what. The same lines start the log again when the host's game was closed in between.
+fn Table.note_start(mut t: Table, m: rules.Match, book: rules.Book) {
+    t.diary.begun = true
+    let names = t.names()
+    let print = board_print(t.game.board)
+    let timer = if t.game.timer == 0 { "no clock" } else { "${clock_text(t.game.timer * SECOND)} a go" }
+    let sides = if t.game.goal is .Siege { "${t.game.board.siege_rounds()} rounds to hold the keep" } else if t.game.goal is .Waves { "${t.game.board.waves()} waves (${level_name(t.game.horde)})" } else if t.game.teams { "two teams" } else { "everyone for themselves" }
+    t.note("MATCH ${t.game.board.name}, ${t.game.board.w}x${t.game.board.h}, ${goal_name(t.game.goal)}, ${t.game.points} points, ${names.len()} players, $sides, $timer, game $VERSION, rules ${t.rules[..8]}, map ${print[..8]}")
+    let armies: Vec<Vec<str>> = Vec.filled(names.len(), [])
+    // As they were brought: the match keeps a chosen oath to itself.
+    let extras: Vec<u32> = Vec.filled(names.len(), 0)
+    for i in 0..t.seats.len() {
+        let p = t.player_of[i]
+        let who = if i == 0 { "host" } else if t.seats[i].taken { "guest" } else if t.seats[i].level is .Some(l) { "computer, ${level_name(l)}" } else { "" }
+        armies[p] = [t.diary.ids[u].clone() for u in t.picks[i].army]
+        extras[p] = t.picks[i].extras
+        let kinds: Vec<str> = []
+        for u in 0..t.diary.ids.len() {
+            let n = [k for k in t.picks[i].army if k == u].len()
+            if n > 0 { kinds.push("$n ${t.diary.ids[u]}") }
+        }
+        for n in 0..rules.EXTRAS.len() { if rules.has_extra(t.picks[i].extras, n) { kinds.push(rules.EXTRAS[n].name.clone()) } }
+        t.note("PLAYER ${p + 1} ${names[p]} ($who), seat ${i + 1}, team ${m.players[p].team + 1}, start ${m.players[p].start + 1}: ${std.text.join(kinds, ", ")}")
+    }
+    if t.game.goal is .Waves {
+        let p = names.len() - 1
+        armies[p] = [t.diary.ids[s.kind].clone() for s in m.squads if s.owner == p]
+        t.note("HORDE player ${p + 1}: ${std.text.join(["$n" for n in m.waves], ", ")} squads in each wave, ${std.text.join(armies[p], ", ")}")
+    }
+    let seed = seed_of(t.secret, [s.salt.clone() for s in t.seats])
+    let script = Script { rules: t.rules.clone(), map: t.game.board.name.clone(), map_print: print, goal: t.game.goal, points: t.game.points, seed, names, teams: [p.team for p in m.players], armies, extras, waves: m.waves.clone(), people: [p for p in 0..m.players.len() if m.person(p)] }
+    t.note("@setup ${std.json.encode(script)}")
+    t.remember(m)
+    t.diary.turn = m.turn
+    t.diary.round = m.round
+    t.diary.since = t.now
+}
+
+fn Table.remember(mut t: Table, m: rules.Match) {
+    t.diary.hp = [s.hp for s in m.squads]
+    t.diary.known = [m.known_to(team) for team in 0..m.score.len()]
+    t.diary.shrines = [s.team for s in m.shrines]
+}
+
+fn Table.side_name(t: Table, m: rules.Match, team: u64) -> str {
+    let names = t.names()
+    std.text.join([names[p].clone() for p in 0..names.len() if m.players[p].team == team], " and ")
+}
+
+/// A squad with its number, so the log can be searched for it.
+fn Table.squad_name(t: Table, m: rules.Match, i: u64) -> str { "${t.names()[m.squads[i].owner]}'s ${t.diary.ids[m.squads[i].kind]}#$i" }
+
+/// Writes down the last order and what came of it.
+fn Table.note_order(mut t: Table, m: rules.Match) {
+    if !t.diary.begun || m.orders.len() == 0 { return }
+    let names = t.names()
+    let n = m.orders.len()
+    let order = m.orders[n - 1]
+    let said: Vec<str> = []
+    let actor: Option<u64> = .None
+    let by = t.diary.turn
+    match order {
+        .Place { squad, to } => said.push("${t.squad_name(m, squad)} is placed at ${spot_text(to)}")
+        .Act { squad, to, target, .. } => {
+            actor = .Some(squad)
+            let from = to
+            for e in m.events { if e is .Moved { squad: i, from: f, .. } && i == squad { from = f } }
+            let deed = match target {
+                .None => ""
+                .Some(.Squad(d)) => ", attacks ${t.squad_name(m, d)}"
+                .Some(.Tile(s)) => ", attacks the ground at ${spot_text(s)}"
+                .Some(.Skill(s)) => ", uses ${rules.SKILLS[m.stats[m.squads[squad].kind].skill].name} at ${spot_text(s)}"
+            }
+            said.push("${t.squad_name(m, squad)} ${if from == to { "stays at" } else { "${spot_text(from)} to" }} ${spot_text(to)}$deed")
+        }
+        .TakeBack => said.push("${names[by]} takes the last move back")
+        .Swear { at, .. } => said.push("${names[by]} keeps the oath at ${spot_text(at)}: ${rules.OATHS[m.players[by].people].name}")
+        .EndTurn => said.push("${names[by]} ends the go")
+        .TimeUp => said.push(if t.diary.without { "${names[by]} is away and is passed over" } else { "${names[by]}'s time is up" })
+        .Leave { player } => said.push("${names[player]} left the match, and the army with them")
+    }
+    for e in m.events {
+        match e {
+            .Moved { squad, from, to, .. } => if actor != .Some(squad) { said.push("${t.squad_name(m, squad)} ends up at ${spot_text(to)} from ${spot_text(from)}") }
+            .Ambushed { squad, met } => said.push("${if met { "runs into a hidden enemy and stops" } else { "finds the target gone" }} at ${spot_text(m.squads[squad].at)}")
+            .Hit { by, squad, damage, soaked, .. } => said.push("${t.squad_name(m, by)} hits ${t.squad_name(m, squad)} for $damage${if soaked > 0 { " and $soaked on the shield" } else { "" }}")
+            .Struck { by, at, damage } => said.push("${t.squad_name(m, by)} does $damage to what stands at ${spot_text(at)}")
+            .Healed { squad, amount, .. } => said.push("${t.squad_name(m, squad)} heals $amount")
+            .Fell { squad, .. } => said.push("${t.squad_name(m, squad)} is destroyed")
+            .Burned { at } => said.push("${spot_text(at)} burns")
+            .Trampled { at } => said.push("a giant walks through what stands at ${spot_text(at)}")
+            .Exploded { at } => said.push("the powder at ${spot_text(at)} goes off")
+            .Happened { what } => said.push("the map: ${m.board.happenings[what].text}")
+            .Captured { player } => said.push("${names[player]} loses their base")
+            .Fled { player } => said.push("${names[player]} flees the field")
+            .Rose { squad, at, .. } => said.push("${t.squad_name(m, squad)} stands again at ${spot_text(at)}")
+            .Brimmed { player } => said.push("${names[player]}'s bowl is full")
+            .Came { wave, side } => said.push("wave $wave comes from ${if side is .Some(s) { "the ${rules.SIDE_NAMES[s]}" } else { "all sides" }}")
+            .Used { .. } | .Vanished { .. } | .Heard { .. } | .Left { .. } | .OutOfTime { .. } | .Swore { .. } => {}
+        }
+    }
+    for i in 0..m.squads.len() {
+        let u = m.stats[m.squads[i].kind]
+        let now = m.squads[i].hp
+        let had = t.diary.hp[i]
+        if now == had || now == 0 { continue }
+        let fell = (had + u.health - 1) / u.health - m.squads[i].living(u)
+        said.push("${t.squad_name(m, i)} has $now of ${u.hp} health, ${m.squads[i].living(u)} of ${u.size} standing${if fell > 0 { ", lost $fell" } else { "" }}")
+    }
+    t.note("#$n ${std.text.join(said, "; ")}")
+    t.note("@$n ${std.json.encode(order)}")
+    t.diary.orders += 1
+
+    let before = std.mem.take(mut t.diary.known)
+    let shrines = std.mem.take(mut t.diary.shrines)
+    t.remember(m)
+    for team in 0..m.score.len() {
+        let found: Vec<str> = []
+        for i in 0..m.squads.len() {
+            if t.diary.known[team][i] && !before[team][i] && m.team_of(i) != team { found.push("${t.squad_name(m, i)} at ${spot_text(m.squads[i].at)}") }
+        }
+        if !found.is_empty() { t.note("FOUND by ${t.side_name(m, team)}: ${std.text.join(found, ", ")}") }
+    }
+    for i in 0..m.shrines.len() {
+        if m.shrines[i].team != shrines[i] && m.shrines[i].team is .Some(team) { t.note("SHRINE at ${spot_text(m.shrines[i].at)} now belongs to ${t.side_name(m, team)}") }
+    }
+    t.diary.turn = m.turn
+    if t.phase is .Placing || m.round == t.diary.round && !m.over { return }
+    t.note("TIME round ${t.diary.round} took ${clock_text(t.now - t.diary.since)} and ${t.diary.orders} orders")
+    t.note_score(m)
+    if !m.over { t.note("TURN ${names[m.turn]} begins round ${m.round}") }
+    t.diary.round = m.round
+    t.diary.since = t.now
+    t.diary.orders = 0
+}
+
+fn Table.note_score(mut t: Table, m: rules.Match) {
+    let names = t.names()
+    let said: Vec<str> = []
+    for p in 0..names.len() {
+        let team = m.players[p].team
+        let held = [s for s in m.shrines if s.team == .Some(team)].len()
+        let alive = [i for i in 0..m.squads.len() if m.squads[i].owner == p && m.squads[i].hp > 0].len()
+        said.push("${names[p]} ${if m.players[p].playing { "" } else { "(out) " }}score ${m.score[team]}, $held shrines, $alive squads, ${m.army_left(p)} of ${m.players[p].brought} points")
+    }
+    t.note("${if m.over { "END in round" } else { "ROUND" }} ${m.round}: ${std.text.join(said, "; ")}")
+}
+
+fn Table.note_result(mut t: Table, m: rules.Match) {
+    let who = if m.winner is .Some(team) { "${t.side_name(m, team)} won" } else { "a draw" }
+    t.note("RESULT $who in round ${m.round}")
+    t.note_pay([m.pay_rounds(p) for p in 0..m.players.len()], m.winner)
+}
+
+/// The host walked out, so everyone who stayed is paid as a winner.
+fn Table.note_abandoned(mut t: Table) {
+    t.note("RESULT ${t.seats[0].name} hosted and left in round ${t.round}, which ends the match")
+    t.note_pay([t.round for _ in 0..t.seats.len()], .None)
+}
+
+fn Table.note_pay(mut t: Table, rounds: Vec<i32>, winner: Option<u64>) {
+    let said: Vec<str> = []
+    let over = t.phase is .Over
+    for i in 0..t.seats.len() {
+        if !t.human(i) { continue }
+        let team = if t.game.teams { t.seats[i].team } else { i }
+        let left = t.seats[i].out || i == 0 && !over
+        let coins = if left { t.seats[i].took } else { rules.pay(t.game.points, t.game.partners(), rounds[i], !over || winner == .Some(team)) }
+        said.push("${t.seats[i].name} $coins${if left { " (left)" } else { "" }}")
+    }
+    t.note("PAY ${std.text.join(said, ", ")}")
+}

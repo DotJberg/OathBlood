@@ -1,0 +1,157 @@
+namespace rules
+
+/// A starting army is the first units listed for the faction, and two squads of the very first ones. Boxes hold the rest.
+const STARTER_TYPES: u64 = 8
+const STARTER_PAIRS: u64 = 4
+/// A new player chooses among the first factions in `units.txt`. The rest come from boxes.
+pub const STARTING: u64 = 4
+pub const ANY_BOX: i32 = 100
+pub const FACTION_BOX: i32 = 150
+/// What an extra copy brings when it is traded in: two of them pay for a box.
+pub const TRADE_PAY: i32 = 50
+/// Enough for three boxes.
+const FIRST_COINS: i32 = 3 * ANY_BOX
+
+/// What a player owns. Kept on their own computer.
+@derive(std.Json)
+pub struct Collection {
+    /// Empty until the player has chosen one.
+    pub name: str = ""
+    pub coins: i32 = 0
+    /// Copies of each unit, by its id in `units.txt`, so adding units doesn't mix them up.
+    pub owned: Map<str, u64>
+    /// The lessons have paid their coins.
+    pub taught: bool = false
+    /// Recruits since the last rare or legendary one. Counts towards `WITHIN`.
+    pub dry: u64 = 0
+}
+
+/// How rare a unit is: about looks and luck, never about strength for its points.
+pub const LEVELS: [str; 4] = ["common", "uncommon", "rare", "legendary"]
+/// Out of 100 recruits, how many are of each level. The level is rolled first, then a unit of that level.
+pub const CHANCES: [u64; 4] = [60, 27, 10, 3]
+pub const RARE: u64 = 2
+/// A rare or legendary one comes at the latest with this many recruits.
+pub const WITHIN: u64 = 10
+/// In each faction: this many legendary, then rare, then uncommon. The rest are common.
+const OF_A_FACTION: [u64; 3] = [1, 2, 5]
+
+/// Reads `levels.txt`: a unit and its level on each line. Every unit once, and each faction's share as `OF_A_FACTION` says.
+pub fn parse_levels(text: str, units: [UnitType]) -> Vec<u64> fails { BadData } {
+    let out: Vec<u64> = Vec.filled(units.len(), LEVELS.len())
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1
+        let w = words(raw)
+        if w.is_empty() { continue }
+        if w.len() != 2 { fail bad("levels.txt", line, "expected a unit and its level") }
+        let .Some(u) = units.find_index({ k => k.id == w[0] }) else { fail bad("levels.txt", line, "there is no unit ${w[0]}") }
+        let .Some(l) = LEVELS.find_index({ k => k == w[1] }) else { fail bad("levels.txt", line, "${w[1]} is no level") }
+        if out[u] != LEVELS.len() { fail bad("levels.txt", line, "${w[0]} is listed twice") }
+        out[u] = l
+    }
+    for u in 0..units.len() {
+        if out[u] == LEVELS.len() { fail bad("levels.txt", 0, "${units[u].id} is missing") }
+        // Counted once for each faction, at its first unit.
+        if units.find_index({ k => k.faction == units[u].faction }) != .Some(u) { continue }
+        for n in 0..OF_A_FACTION.len() {
+            let l = LEVELS.len() - 1 - n
+            let have = [v for v in 0..units.len() if units[v].faction == units[u].faction && out[v] == l].len()
+            if have != OF_A_FACTION[n] { fail bad("levels.txt", 0, "${units[u].faction} has $have ${LEVELS[l]}, not ${OF_A_FACTION[n]}") }
+        }
+    }
+    out
+}
+
+/// The level of every unit in the book, as a place in `LEVELS`. A book without levels has only common ones.
+pub fn levels(book: Book) -> Vec<u64> { if book.levels.is_empty() { Vec.filled(book.units.len(), 0) } else { book.levels.clone() } }
+
+/// Rolls the level of the next recruit after `dry` recruits without a rare one.
+pub fn roll_level(mut rng: std.rand.Rng, dry: u64) -> u64 {
+    let from: u64 = if dry + 1 >= WITHIN { RARE } else { 0 }
+    let sum: u64 = 0
+    for l in from..LEVELS.len() { sum += CHANCES[l] }
+    let r = rng.below(sum)
+    for l in from..LEVELS.len() {
+        if r < CHANCES[l] { return l }
+        r -= CHANCES[l]
+    }
+    LEVELS.len() - 1
+}
+
+/// The units a new player of this faction gets, with copies.
+pub fn starter(book: Book, faction: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for u in 0..book.units.len() {
+        if book.units[u].faction != faction || out.len() == STARTER_TYPES { continue }
+        let copies: u64 = if out.len() < STARTER_PAIRS { 2 } else { 1 }
+        out.push((u, copies))
+    }
+    out
+}
+
+pub fn Collection.begin(book: Book, faction: str) -> Collection {
+    let c = Collection { coins: FIRST_COINS, owned: Map.new() }
+    for s in starter(book, faction) { c.owned.insert(book.units[s.0].id.clone(), s.1) }
+    c
+}
+
+/// Copies owned of each unit in the book.
+pub fn Collection.copies(c: Collection, book: Book) -> Vec<u64> { [c.owned.get_cloned(u.id) ?? 0 for u in book.units] }
+
+/// Buys a box and opens it: one squad of any unit, or of any unit in one faction. `.None` without enough coins.
+/// Every way to get a unit goes through here, so all share one roll and one count. A copy too many is traded in, as before.
+pub fn Collection.open_box(mut c: Collection, mut rng: std.rand.Rng, book: Book, faction: Option<str>) -> Option<u64> {
+    let price = if faction is .Some(_) { FACTION_BOX } else { ANY_BOX }
+    let pool = [u for u in 0..book.units.len() if (faction is .None || faction is .Some(f) && book.units[u].faction == f)]
+    if c.coins < price || pool.is_empty() { return .None }
+    c.coins -= price
+    // The level first, then a unit of it. Where the pool has none of that level, the next one down, and only then up.
+    let of = levels(book)
+    let want = roll_level(mut rng, c.dry)
+    let level = want
+    for step in 0..2 * LEVELS.len() {
+        let l = if step <= want { want - step } else { step - 1 }
+        if l < LEVELS.len() && pool.any({ u => of[u] == l }) {
+            level = l
+            break
+        }
+    }
+    let among = [u for u in pool if of[u] == level]
+    let u = among[rng.below(among.len())]
+    c.dry = if level >= RARE { 0 } else { c.dry + 1 }
+    let id = book.units[u].id.clone()
+    let had = c.owned.get_cloned(id) ?? 0
+    c.owned.insert(id, had + 1)
+    .Some(u)
+}
+
+/// Trades in copies of a unit for coins. False, and nothing changes, when that would take the last one.
+pub fn Collection.trade_in(mut c: Collection, id: str, n: u64) -> bool {
+    let had = c.owned.get_cloned(id) ?? 0
+    if n == 0 || n >= had { return false }
+    c.owned.insert(id.clone(), had - n)
+    c.coins += n.to_i32() * TRADE_PAY
+    true
+}
+
+/// What a winner gets for any match, and one coin more for this many points of an army.
+pub const WINNER_PAY: i32 = 100
+pub const POINTS_A_COIN: i32 = 10
+/// A lost match pays in full from this round on, and in proportion before it, so giving up at once is no shortcut.
+const FULL_PAY_ROUND: i32 = 5
+
+/// The rounds a match counts for a player's coins: pass it to `pay`. Whoever is still in a match among several sides
+/// when somebody else wins it is paid as for a full match, because they didn't cut it short.
+pub fn Match.pay_rounds(m: Match, player: u64) -> i32 {
+    let q = m.players[player]
+    if m.over && m.score.len() > 2 && q.playing && m.winner != .Some(q.team) { std.num.max(m.round, FULL_PAY_ROUND) } else { m.round }
+}
+
+/// Coins for a match: for a win 100 and one for every 10 points of an army, three quarters of that in a team of friends
+/// (`teams`), and half for losing.
+pub fn pay(points: i32, teams: bool, rounds: i32, won: bool) -> i32 {
+    let quarters = if !won { 2 } else if teams { 3 } else { 4 }
+    let full = (WINNER_PAY + points / POINTS_A_COIN) * quarters / 4 / 5 * 5
+    if won { full } else { full * std.num.clamp(rounds, 0, FULL_PAY_ROUND) / FULL_PAY_ROUND }
+}

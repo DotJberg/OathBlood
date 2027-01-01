@@ -1,0 +1,135 @@
+X:1
+T:The Last Bell
+C:Blood Game
+%use the last rounds of a battle
+% The last three rounds of a battle: urgent, breathless, time running out. Deep bronze bell, driving battle strings, heroic horns, surging choir and heavy war drums climbing D minor -> E minor -> F sharp minor -> urgent A turnaround straight into bar 1.
+% Form: call 4, D1 8, D2 8, E 8, F sharp 12, A surge 8 (accelerating bell & roll with zero drop into loop).
+%map 2 18 3 19 11 21 12 17 13 20
+%mix 17 1.35 18 1.28 19 0.90 20 1.12 21 0.96 4 0.24 5 1.12 9 0.58 14 1.04
+%drive 0.50
+%tone -1.0 1.2
+%%MIDI beat 92 80 72 2
+M:4/4
+L:1/8
+Q:1/4=136
+K:Dmin
+% War drum kit (instr 17, no transpose): C great drum, D snare, E crash, F low tom, G mid tom, A wood/clock tick, B shaker, c sub-boom
+%def d_p1 C2 FB [CD]F FB
+%def d_p2 [CE]2 FB [CD]F FG
+%def d_p3 [cE]2 FF [CD]F FG
+%def d_drv C2 FF [CD]F FG
+%def d_fill C2 FF D2 F/F/G/G/
+%def d_fill2 [CE]2 FG D/D/F/F/ G/G/D/D/
+%def sd [D,A,]D, [F,A,]D, [D,A,]D, [F,A,]D,
+%def sb [_B,,F,]_B,, [D,F,]_B,, [_B,,F,]_B,, [D,F,]_B,,
+%def sg [G,,D,]G,, [_B,,D,]G,, [G,,D,]G,, [_B,,D,]G,,
+%def sa [A,,E,]A,, [^C,E,]A,, [A,,E,]A,, [^C,E,]A,,
+%def se [E,B,]E, [G,B,]E, [E,B,]E, [G,B,]E,
+%def sc [C,G,]C, [E,G,]C, [C,G,]C, [E,G,]C,
+%def sea [A,,E,]A,, [C,E,]A,, [A,,E,]A,, [C,E,]A,,
+%def seb [B,,^F,]B,, [^D,^F,]B,, [B,,^F,]B,, [^D,^F,]B,,
+%def sfs [^F,^C]^F, [A,^C]^F, [^F,^C]^F, [A,^C]^F,
+%def sfd [=D,A,]=D, [^F,A,]=D, [=D,A,]=D, [^F,A,]=D,
+%def sfb [=B,,^F,]=B,, [=D,^F,]=B,, [=B,,^F,]=B,, [=D,^F,]=B,,
+%def sfc [^C,^G,]^C, [=E,^G,]^C, [^C,^G,]^C, [=E,^G,]^C,
+%def ld D,A,DA, FA,DA,
+%def lb _B,,F,_B,F, DF,_B,F,
+%def lg G,,D,G,D, _B,D,G,D,
+%def la A,,E,A,E, ^CE,A,E,
+%def le E,B,EB, GB,EB,
+%def lc C,G,CG, EG,CG,
+%def lfs ^F,^C^F^C A^C^F^C
+%def lfd =D,A,=DA, ^FA,=DA,
+V:1 name="Battle Strings"
+%%MIDI channel 3
+!f! $sd | $sd | $sd | [_B,,F,]_B,, [D,F,]_B,, [C,G,]C, [E,G,]C, |
+!mf! $sd*2 | $sb*2 | $sg*2 | $sa*2 |
+!f! $sd*2 | $sb*2 | $sg*2 | $sa*2 |
+!f! $se*4 | $sc*2 | $sea | $seb |
+!f! $sfs*4 | $sfd*2 | $sfb | $sfc | $sfs*4 |
+!mf! $sa*2 | [A,,E,A,]A,, [C,E,A,]A,, [A,,E,A,]A,, [C,E,A,]A,, | [A,,F,A,]A,, [D,F,A,]A,, [A,,F,A,]A,, [D,F,A,]A,, |
+!f! [A,,E,A,]A,, [^C,E,A,]A,, [A,,E,A,]A,, [^C,E,A,]A,, | [A,,F,A,]A,, [D,F,A,]A,, [A,,F,A,]A,, [D,F,A,]A,, | [A,,G,A,]A,, [_B,,G,A,]A,, [A,,G,A,]A,, [_B,,G,A,]A,, | [A,,E,A,]A,, [^C,E,A,]A,, [A,,E,A,]A,, [^C,E,A,]A,, |
+V:2 name="Horn"
+%%MIDI channel 2
+!f! D4 A3 G | F3 E D4 | D4 A3 _B | c3 A G2 E2 |
+!f! D4 A3 G | F3 E D2 A,2 | D4 _B3 A | G3 F D4 | G4 d3 c | _B3 A G2 D2 | E4 A4 | ^C4 E2 G2 |
+!f! D4 A3 G | F3 E D2 A,2 | D4 _B3 A | G3 F D4 | G4 d3 c | _B3 A G2 D2 | E4 A4 | ^C4 E4 |
+!f! E4 B3 A | G3 ^F E2 B,2 | E4 B3 A | G3 ^F E4 | c4 B3 A | G3 ^F E2 G2 | A4 c4 | B6 G2 |
+!f! ^F4 ^c3 =B | A3 ^G ^F2 ^C2 | ^F4 ^c3 =B | A3 ^G ^F4 | =d4 ^c3 =B | A3 ^G ^F2 A2 | =B4 =d4 | ^c6 A2 |
+^F4 ^c3 =B | A3 ^G ^F2 A2 | ^c4 =e4 | ^f4 =e2 ^c2 |
+!mf! A4 E2 A2 | c4 B2 A2 | d4 c2 B2 | c4 ^c4 |
+!f! e4 d2 c2 | d4 c2 _B2 | c2 _B2 A2 G2 | A2 _B2 ^c2 e2 |
+V:3 name="Warm Fiddle"
+%%MIDI channel 13
+Z4 | Z8 |
+!mf! z4 d2 e2 | f2 e2 d2 A2 | z4 d2 f2 | g2 f2 d4 | z4 g2 a2 | _b2 a2 g2 d2 | e2 f2 g2 e2 | a6 g2 |
+!f! e4 b3 a | g3 ^f e2 B2 | e2 ^f2 g2 b2 | a2 g2 ^f2 e2 | c'4 b3 a | g3 ^f e2 g2 | a2 b2 c'2 a2 | b6 g2 |
+!f! ^f4 ^c'3 =b | a3 ^g ^f2 ^c2 | ^f2 ^g2 a2 ^c'2 | =b2 a2 ^g2 ^f2 | =d'4 ^c'3 =b | a3 ^g ^f2 a2 | =b2 ^c'2 =d'2 =b2 | ^c'6 a2 |
+^f4 ^c'3 =b | a3 ^g ^f2 a2 | ^c'4 =e'2 ^c'2 | ^f'4 =e'2 ^c'2 |
+!mf! e4 ^c2 e2 | a4 g2 e2 | a4 g2 f2 | a4 g2 e2 |
+!f! a4 g2 e2 | _b4 a2 f2 | g2 f2 e2 d2 | e2 f2 g2 a2 |
+V:4 name="Lute"
+%%MIDI channel 4
+!f! $ld*3 | $lb |
+!mf! $ld*2 | $lb*2 | $lg*2 | $la*2 |
+!mf! $ld*2 | $lb*2 | $lg*2 | $la*2 |
+!f! $le*4 | $lc*2 | $la | $le |
+!f! $lfs*4 | $lfd*2 | $le | $lfs | $lfs*4 |
+!mf! $la*4 | !f! $la*4 |
+V:5 name="Bass"
+%%MIDI channel 5
+!f! D,,3 D,, D,,2 A,,2 | D,,3 D,, D,,2 A,,2 | D,,3 D,, D,,2 A,,2 | _B,,2 _B,,2 C,2 C,2 |
+!mf! D,,3 D,, D,,2 A,,2 | D,,3 D,, D,,2 A,,2 | _B,,3 _B,, _B,,2 F,,2 | _B,,3 _B,, _B,,2 F,,2 |
+G,,3 G,, G,,2 D,2 | G,,3 G,, G,,2 D,2 | A,,3 A,, A,,2 E,,2 | A,,2 A,,2 A,,2 ^C,2 |
+!f! D,,3 D,, D,,2 A,,2 | D,,3 D,, D,,2 A,,2 | _B,,3 _B,, _B,,2 F,,2 | _B,,3 _B,, _B,,2 F,,2 |
+G,,3 G,, G,,2 D,2 | G,,3 G,, G,,2 D,2 | A,,3 A,, A,,2 E,,2 | A,,2 A,,2 A,,2 B,,2 |
+!f! E,,3 E,, E,,2 B,,2 | E,,3 E,, E,,2 B,,2 | E,,3 E,, E,,2 B,,2 | E,,3 E,, E,,2 B,,2 |
+C,3 C, C,2 G,,2 | C,3 C, C,2 G,,2 | A,,3 A,, A,,2 A,,2 | B,,3 B,, B,,2 ^D,2 |
+!f! ^F,,3 ^F,, ^F,,2 ^C,2 | ^F,,3 ^F,, ^F,,2 ^C,2 | ^F,,3 ^F,, ^F,,2 ^C,2 | ^F,,3 ^F,, ^F,,2 ^C,2 |
+=D,3 =D, =D,2 A,,2 | =D,3 =D, =D,2 A,,2 | =B,,3 =B,, =B,,2 =B,,2 | ^C,3 ^C, ^C,2 ^C,2 |
+^F,,3 ^F,, ^F,,2 ^C,2 | ^F,,3 ^F,, ^F,,2 ^C,2 | ^F,,3 ^F,, ^F,,2 ^C,2 | ^F,,2 ^F,,2 =E,,2 =E,,2 |
+!mf! A,,A,,A,,A,, A,,A,,A,,A,, | A,,A,,A,,A,, A,,A,,A,,A,, | A,,A,,A,,A,, A,,A,,A,,A,, | A,,A,,A,,A,, A,,A,,A,,A,, |
+!f! A,,A,,A,,A,, A,,A,,A,,A,, | A,,A,,A,,A,, A,,A,,A,,A,, | A,,A,,A,,A,, A,,A,,A,,A,, | A,,A,,A,,A,, A,,A,,A,,A,, |
+V:6 name="Low brass"
+%%MIDI channel 14
+!f! [D,A,]4 z2 D,2 | [D,A,]4 D,2 F,2 | [D,A,]4 z2 D,2 | [_B,,F,]4 [C,G,]4 |
+!mf! D,4 A,3 G, | F,3 E, D,4 | D,4 _B,3 A, | G,3 F, D,4 | G,4 D3 C | _B,3 A, G,4 | E,4 A,4 | ^C,4 E,4 |
+!f! [D,A,]4 z2 D,2 | [D,A,]4 z2 D,2 | [_B,,F,]4 z2 _B,,2 | [_B,,F,]4 z2 _B,,2 |
+[G,,D,]4 z2 G,,2 | [G,,D,]4 z2 G,,2 | [A,,E,]4 z2 A,,2 | [A,,E,]4 [B,,^F,]4 |
+!f! [E,B,]4 z2 E,2 | [E,B,]4 z2 E,2 | [E,B,]4 z2 E,2 | [E,B,]4 z2 E,2 |
+[C,G,]4 z2 C,2 | [C,G,]4 z2 C,2 | [A,,E,]4 z2 A,,2 | [B,,^F,]4 z2 B,,2 |
+!f! [^F,^C]4 z2 ^F,2 | [^F,^C]4 z2 ^F,2 | [^F,^C]4 z2 ^F,2 | [^F,^C]4 z2 ^F,2 |
+[=D,A,]4 z2 =D,2 | [=D,A,]4 z2 =D,2 | [=B,,^F,]4 z2 =B,,2 | [^C,^G,]4 z2 ^C,2 |
+[^F,^C]2 z2 ^F,2 ^F,2 | [^F,^C]2 z2 ^F,2 ^F,2 | [^F,^C]4 [^F,^C]4 | [^F,^C]4 [=E,=B,]4 |
+!mf! [A,,E,]8 | [A,,E,]4 [A,,G,]4 | [A,,E,]4 [A,,F,]4 | [A,,E,]4 [A,,^C,]4 |
+!f! [A,,E,]4 [A,,G,]4 | [A,,F,]4 [A,,D,]4 | [A,,G,]4 [A,,_B,]4 | [A,,E,]4 [A,,A,]4 |
+V:7 name="Choir"
+%%MIDI channel 9
+Z4 | Z8 |
+!mp! [DA]8 | [DA]8 | [D_B]8 | [D_B]8 | [DG]8 | [DG]8 | [EA]8 | [^CA]8 |
+!mf! [EB]8 | [EB]8 | [EB]8 | [EB]8 | [Gc]8 | [Gc]8 | [Ac]8 | [^FB]8 |
+!f! [A^c]8 | [A^c]8 | [A^c]8 | [A^c]8 | [A=d]8 | [A=d]8 | [=B=d]8 | [^G^c]8 |
+[^FA^c]8 | [^FA^c]8 | [A^c=e]8 | [A^c^f]8 |
+!mf! [EA]8 | [EA]8 | [EAc]8 | [FAd]8 |
+!f! [GA^c]8 | [FAd]8 | [G_Bd]8 | [EA^c]8 |
+V:8 name="Dark Bell"
+%%MIDI channel 11
+!f! D8 | z8 | D8 | z8 |
+!mf! D8 | z8 | _B,8 | z8 | G8 | z8 | A8 | z8 |
+!mf! D8 | z8 | _B,8 | z8 | G8 | z8 | A8 | z8 |
+!f! E8 | z8 | E8 | z8 | c8 | z8 | A8 | B8 |
+!f! ^F8 | z8 | ^F8 | z8 | =d8 | z8 | =B8 | ^c8 |
+^F8 | ^F8 | ^F8 | ^F8 |
+!mf! A8 | z8 | A8 | z8 |
+!f! A4 A4 | A4 A4 | A2 A2 A2 A2 | A2 A2 A2 A2 |
+V:12 name="War drums"
+%%MIDI channel 12
+[K:C]
+!f! [cE]2 FB [CD]F FG | $d_drv | $d_p2 | $d_fill2 |
+!mf! $d_p1 | $d_p1 | $d_p1 | $d_p2 | $d_p1 | $d_p1 | $d_p1 | $d_fill |
+!f! $d_p2 | $d_drv | $d_p1 | $d_drv | $d_p2 | $d_drv | $d_p2 | $d_fill2 |
+!f! $d_p3 | $d_drv | $d_p2 | $d_drv | $d_p2 | $d_drv | $d_p2 | $d_fill2 |
+!f! $d_p3 | $d_drv | $d_p2 | $d_drv | $d_p3 | $d_drv | $d_p2 | $d_fill2 |
+$d_p3 | $d_drv | $d_p3 | $d_fill2 |
+!f! $d_p2 | $d_drv | $d_p2 | $d_fill |
+!f! $d_p3 | $d_drv | [CE]2 [CD]2 [CE]2 [CD]2 | [CE]2 [CD]2 D/D/F/F/ G/G/D/D/ |

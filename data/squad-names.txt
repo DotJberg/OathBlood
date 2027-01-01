@@ -1,0 +1,20 @@
+# What squads are called. For each faction: first words | second words. Any two of them make a name of 16 letters at most.
+
+humans: Merry Muddy Lucky Rusty Sunday Old Honest Hungry Tipsy Barley Copper Late | Lanterns Badgers Ploughs Roosters Bells Sparrows Millers Kettles Hedges Geese Boots Candles
+wood-elves: Silent Green Autumn Mossy Hollow Birch Amber Fern Quiet Rowan Dusk Thorn | Antlers Leaves Owls Branches Foxes Whispers Roots Shadows Finches Acorns Paths Ravens
+orcs: Red Loud Broken Bloody Grim Ugly Iron Mad Smoky Angry Bitter Black | Tusks Fists Skulls Boars Teeth Drums Hammers Axes Dogs Howlers Jaws Knuckles
+dwarves: Deep Stout Bronze Granite Sooty Gruff Anvil Steady Ember Coal Heavy Seventh | Beards Hammers Helmets Lamps Barrels Picks Oaths Forges Rivets Tankards Gates Stones
+water-elves: Silver Misty Pearl Willow Rain River Pale Lily Still Winter Reed Blue | Herons Currents Tides Ripples Swans Otters Lakes Bells Songs Bridges Kelpies Mirrors
+mountain-elves: High White Windy Frozen Eagle Lonely Stony Cloud Bright Sharp Snow Thin | Peaks Horns Goats Ledges Falcons Echoes Cliffs Arrows Ridges Wings Summits Hawks
+ryole: Clear Bright Ninth Glass Patient Humming Exact Tired Hidden Violet Careful Second | Lenses Circles Sparks Prisms Theories Mirrors Needles Wards Letters Halos Vials Proofs
+ryole-beasts: Marked Wild Wary Swift Shaggy Loyal Free Scarred Golden Stray Proud Howling | Paws Manes Hooves Claws Tails Feathers Whiskers Hunters Horns Runners Packs Snouts
+tidefolk: Salty Coral Drowned Low Foggy Stormy Shell Briny Deep Kelp Wet Moonlit | Anchors Lanterns Gulls Reefs Hooks Waves Sirens Crabs Nets Wrecks Eels Pearls
+gnawers: Greasy Quick Sly Cheesy Ninety Crooked Sewer Sticky Nibbled Loose Smelly Lucky | Whiskers Tails Pockets Knives Crumbs Cellars Buckets Noses Fuses Gutters Lids Thieves
+saurians: Sunny Jade Basking Emerald Scaly Lazy Hissing Golden Ancient Humid Hot Noble | Fangs Suns Crests Idols Tails Scales Temples Claws Feathers Serpents Steps Drums
+hive: Humming Yellow Many Striped Endless Bitter Waxen Buzzing Clicking Dusty First Hungry | Stings Wings Hives Legs Shells Eyes Swarms Combs Feelers Tunnels Drums Jaws
+undead: Old Quiet Hollow Patient Dusty Pale Bony Late Second Cold Buried Seventh | Ribs Graves Candles Shrouds Spades Bells Crypts Jaws Nails Mourners Sextons Knuckles
+vampires: Velvet Crimson Pale Thirsty Silken Midnight Polite Ivory Ruby Scarlet Late Elder | Fangs Capes Lace Coffins Roses Candles Goblets Masks Mirrors Veils Bats Waltzes
+giants: Big Slow Mossy Rocky Tall Hungry Heavy Sleepy Gruff Stony High Loud | Boots Thumbs Boulders Beards Hills Kettles Toes Pines Shepherds Belts Yawns Snores
+sporelings: Damp Spotted Tuesday Little Musty Soft Creamy Autumn Mouldy Shady Rainy Violet | Caps Gills Stems Rings Spores Puffs Cousins Logs Truffles Toads Snails Threads
+clockmakers: Brass Exact Prompt Oily Handy Copper Winding Polished Noon Steel Clever Rusty | Gears Springs Keys Hours Pinions Chimes Rivets Dials Cuckoos Levers Screws Minutes
+avians: Early Loud Gaudy Swift Cloudy Painted Proud Restless Molting Bright Sky Nosy | Beaks Talons Nests Wings Plumes Crests Eggs Rooks Finches Songs Perches Quills

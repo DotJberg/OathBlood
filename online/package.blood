@@ -1,0 +1,5 @@
+Package {
+    name: "online"
+    version: "0.1.0"
+    deps: [Dep { name: "rules" }, Dep { name: "tls", source: .Blood, caps: [.Fs] }]
+}

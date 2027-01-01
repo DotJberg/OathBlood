@@ -1,0 +1,53 @@
+namespace game
+
+// What a match sounds like, as text, so that `art/music/listen.py` can mix it without a window or speakers.
+
+/// Every squad's sounds, one squad on a line.
+fn sounds_of(book: rules.Book) -> str {
+    let out = ""
+    for u in book.units {
+        out.push("${u.id}\t${u.faction}\tstep=${step_sound(u)}\tshot=${if u.stats.far > 1 { shot_sound(u) } else { "" }}\thit=${hit_sound(u, 0)}\ton-armour=${hit_sound(u, 9)}\thurt=${hurt_sound(u)}\tfall=${fall_sound(u)}\troar=${roar_sound(u)}\n")
+    }
+    out
+}
+
+/// A match of two peoples between computer players: when each sound comes in seconds, its name, and its side.
+fn heard_match(book: rules.Book, board: rules.Board, move armies: Vec<Vec<u64>>, seed: u64, most: f32) -> str fails { rules.Illegal } {
+    let m = rules.Match.new(board, book, rules.Setup { armies, teams: [0, 1], seed })
+    let bots = [rules.Bot.new(m, seed + p, .Normal) for p in 0..2u64]
+    let s = Stage.new(m, ["You", "They"])
+    let out = ""
+    while !m.over && s.now < most {
+        let turn = m.turn
+        bots[turn].play(mut m)?
+        if m.turn != turn { s.noises.push(Noise { name: if m.turn == 0 { "turn-ours" } else { "turn-theirs" }, x: m.board.w.to_f32() / 2.0 }) }
+        let _ = s.absorb(mut m, book, rules.EVERYONE, [])
+        // The computer takes a moment before each squad.
+        let rest: f32 = 0.25
+        while !s.ready() || rest > 0.0 {
+            s.play(m, book, rules.EVERYONE, 1.0 / 60.0)
+            if s.ready() { rest -= 1.0 / 60.0 }
+            for n in std.mem.take(mut s.noises) { out.push("${s.now}\t${n.name}\t${(n.x / m.board.w.to_f32() - 0.5) * 2.0}\n") }
+        }
+    }
+    out
+}
+
+test "a match is heard" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let to = std.sys.Env.var_non_empty("BLOOD_GAME_EARS") ?? ""
+        assert sounds_of(book).split("\n").len() == book.units.len() + 1
+        if !to.is_empty() { std.sys.write_text("$to/units.tsv", sounds_of(book))? }
+        let fights: Vec<str> = if to.is_empty() { ["humans orcs crossroads".clone()] } else { std.sys.Fs.read_text("$to/fights.txt")?.trim().split("\n") }
+        for n in 0..fights.len() {
+            let f = fights[n].split(" ")
+            let board = rules.parse_board(f[2], std.sys.Fs.read_text("data/maps/${f[2]}.txt")?)?
+            let rng = std.rand.seeded(n + 1)
+            let armies = [rules.draft(mut rng, book, .Some(f[p].clone()), 1200) for p in 0..2u64]
+            let heard = heard_match(book, board, move armies, n + 1, if to.is_empty() { 20.0 } else { 150.0 })?
+            assert heard.contains("step-")
+            if !to.is_empty() { std.sys.write_text("$to/${f[0]}-${f[1]}.tsv", heard)? }
+        }
+    }
+}

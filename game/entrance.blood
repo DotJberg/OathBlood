@@ -1,0 +1,316 @@
+namespace game
+
+// Recruiting as a scene. Who fits into the pub walks in at the door with two mates; who doesn't waits in the yard:
+// the door opens, we go out and round to them. Then the card comes, in the light of its level.
+//
+// The pictures are in `data/art/recruit`, made by `art/recruit.py` and laid out by `art/recruit_pack.py`: the door
+// opening, the way out and the yard as whole pictures, and a sheet for each unit, listed in `units.txt` there.
+// A unit without a sheet keeps the stone doors and the plain card.
+
+// Where things are in the pictures, in pixels of 1920 by 1080 and metres from the eye, as art/recruit.py wrote them
+// into door.json and yard.json. shortcut: copied by hand, read them from a file if the scene is ever built anew.
+const E_STOP_Y: f32 = 973.85
+const E_STOP: f32 = 5.0455
+const E_DOOR_Y: f32 = 804.92
+const E_DOOR: f32 = 7.694
+const E_BEFORE_Y: f32 = 742.57
+const E_BEFORE: f32 = 9.543
+const E_METRE: f32 = 1706.67
+/// Half the doorway, in pixels.
+const E_GAP: f32 = 184.0
+const E_DOOR_FRAMES: i32 = 20
+const E_OUT_FRAMES: i32 = 48
+const E_FPS: f32 = 24.0
+/// Seconds the picture slides across the yard, of which the first ones still belong to the way out.
+const E_SLIDE: f32 = 2.4
+const E_LAP: f32 = 0.5
+/// Seconds for one loop of the walk, two steps.
+const E_LOOP: f32 = 0.8
+const E_SLOWEST: f32 = 0.8
+/// The air of the room and of the yard lasts 6 s; it comes again when it has surely ended, or the repeat is dropped.
+const E_AIR: f32 = 6.1
+/// The yard's horizon in the picture, 1080 rows high: who stands further off stands nearer to this row.
+const E_HORIZON: f32 = 629.4
+/// A creature lower than this many rows is small in the yard; if its squad has several, two or three stand there.
+const E_SMALL: f32 = 380.0
+/// Their shields bear runes, which a mirror would turn round.
+fn runed(id: str) -> bool { id == "shieldbearers" || id == "rune-smiths" }
+/// The colour of each level and how strong its light is.
+const E_LIGHT: [(u32, f32); 4] = [(0xffcc7a, 0.25), (0xff8c33, 0.45), (0x9ec7ff, 0.6), (0xff4d14, 1.0)]
+
+/// A unit's frames. `w` and `h` are one cell, which stands on the ground at `foot`. `at` is where that point is in the
+/// whole picture, `depth` how far from the eye, `stride` how far a loop of the walk carries. `rows` are its moves.
+struct Frames { texture: raylib.Texture, w: f32, h: f32, columns: i32, foot_x: f32, foot_y: f32, at_x: f32, at_y: f32, depth: f32, stride: f32, rows: Vec<(str, i32)> }
+
+fn Frames.count(s: Frames, row: str) -> i32 {
+    for r in s.rows { if r.0 == row { return r.1 } }
+    0
+}
+
+fn Frames.cell(s: Frames, row: str, n: i32) -> raylib.Rectangle {
+    let first: i32 = 0
+    for r in s.rows {
+        if r.0 == row && r.1 > 0 {
+            let i = first + (n % r.1 + r.1) % r.1
+            return rect((i % s.columns).to_f32() * s.w, (i / s.columns).to_f32() * s.h, s.w, s.h)
+        }
+        first += r.1
+    }
+    rect(0.0, 0.0, s.w, s.h)
+}
+
+fn frames(name: str) -> Option<Frames> needs { raylib.RL, raylib.Pixels, std.sys.Fs } {
+    let text = std.sys.Fs.read_text("data/art/recruit/units.txt") catch { _ => return .None }
+    for line in text.lines() {
+        let w = rules.words(line)
+        if w.len() != 11 || w[0] != name { continue }
+        let n = [(std.num.parse_i32(w[i + 1]) ?? 0).to_f32() for i in 0..9u64]
+        let rows: Vec<(str, i32)> = []
+        for part in w[10].split(",") {
+            let two = part.split(":")
+            if two.len() == 2 { rows.push((two[0].clone(), std.num.parse_i32(two[1]) ?? 0)) }
+        }
+        let texture = painting("data/art/recruit/units/$name.png")?
+        return .Some(Frames { texture, w: n[0], h: n[1], columns: std.num.max(1, n[2].to_i32()), foot_x: n[3] / 10.0, foot_y: n[4] / 10.0, at_x: n[5] / 10.0, at_y: n[6] / 10.0, depth: n[7] / 1000.0, stride: n[8] / 1000.0, rows })
+    }
+    .None
+}
+
+/// A whole picture of the scene.
+fn whole(name: str) -> Option<raylib.Texture> needs { raylib.RL, raylib.Pixels } {
+    let image = load_file("data/art/recruit/$name.jpg")?
+    let t = raylib.RL.LoadTextureFromImage(image)
+    raylib.Pixels.UnloadImage(image)
+    raylib.RL.SetTextureFilter(t, raylib.TEXTURE_FILTER_BILINEAR)
+    .Some(t)
+}
+
+/// One recruit's scene. `mate` is the second look, for who comes in beside the leader. `frame` is the one picture of
+/// the door or the way out that shows now, `shown` its name. `card` is when the card comes and `long` when all is
+/// still, in seconds. `heard`: the sounds up to there have played.
+struct Entrance { unit: u64, level: u64, inside: bool, lead: Frames, mate: Vec<Frames> = [], yard: Vec<raylib.Texture> = [], near: Vec<raylib.Texture> = [], light: Vec<raylib.Texture> = [], frame: Vec<raylib.Texture> = [], shown: str = "", card: f32 = 0.0, long: f32 = 0.0, heard: f32 = -1.0 }
+
+fn Entrance.open(book: rules.Book, unit: u64, level: u64) -> Option<Entrance> needs { raylib.RL, raylib.Pixels, std.sys.Fs } {
+    let id = book.units[unit].id.clone()
+    let inside = frames("$id.enter")
+    let e = if inside is .Some(lead) {
+        Entrance { unit, level, inside: true, lead, mate: if frames("$id.enter.b") is .Some(m) { [m] } else { [] } }
+    } else {
+        Entrance { unit, level, inside: false, lead: frames("$id.wait")?, yard: if whole("yard") is .Some(y) { [y] } else { [] } }
+    }
+    if !e.inside && e.yard.is_empty() {
+        e.close()
+        return .None
+    }
+    if whole("light") is .Some(l) { e.light.push(l) }
+    if !e.inside && painting("data/art/recruit/near.png") is .Some(n) { e.near.push(n) }
+    let (_, _, _, card) = e.times()
+    e.card = card
+    e.long = card + 0.5
+    .Some(e)
+}
+
+fn Entrance.close(e: Entrance) needs { raylib.RL } {
+    raylib.RL.UnloadTexture(e.lead.texture)
+    for m in e.mate { raylib.RL.UnloadTexture(m.texture) }
+    for t in e.yard { raylib.RL.UnloadTexture(t) }
+    for t in e.near { raylib.RL.UnloadTexture(t) }
+    for t in e.light { raylib.RL.UnloadTexture(t) }
+    for t in e.frame { raylib.RL.UnloadTexture(t) }
+}
+
+/// How long one loop of the walk takes. Who takes small steps takes them quicker, or a wind-up toy needs ten seconds
+/// to cross the room; the feet still don't slide.
+fn Entrance.loop(e: Entrance) -> f32 { if e.lead.stride < 0.3 { E_LOOP } else { std.f32.min(E_LOOP, e.lead.stride / E_SLOWEST) } }
+
+/// Metres a second. Who floats (a flame, a banshee: no step to measure) comes at a walker's pace.
+fn Entrance.speed(e: Entrance) -> f32 { if e.lead.stride < 0.3 { 1.25 } else { e.lead.stride / e.loop() } }
+
+/// When the door begins to open, when we are outside, when the picture has come round to who waits, and when the
+/// card comes. A rare one and a legendary one are announced before the door moves.
+fn Entrance.times(e: Entrance) -> (f32, f32, f32, f32) {
+    let omen: f32 = if e.level >= rules.RARE { 1.2 } else { 0.0 }
+    if e.inside {
+        let t0 = 0.5 + omen
+        // The last mate starts a little behind the leader.
+        let there = t0 + (E_BEFORE - E_STOP) / e.speed() + 0.55
+        return (t0, there, there, there + 0.5)
+    }
+    let t0 = 0.5 + omen
+    let out = t0 + E_DOOR_FRAMES.to_f32() / E_FPS + 0.5
+    let round = out + E_OUT_FRAMES.to_f32() / E_FPS + E_SLIDE - E_LAP
+    (t0, out, round, round + if e.lead.count("roar") > 0 { 2.4 } else { 1.3 })
+}
+
+/// The one picture of the door or the way out, read when it is first asked for: all of them at once would be 250 MB
+/// on the graphics card.
+fn Entrance.picture(mut e: Entrance, name: str) -> Option<raylib.Texture> needs { raylib.RL, raylib.Pixels } {
+    if e.shown != name {
+        let t = whole(name)?
+        for old in e.frame { raylib.RL.UnloadTexture(old) }
+        e.frame = [t]
+        e.shown = name.clone()
+    }
+    if e.frame.is_empty() { .None } else { .Some(e.frame[0]) }
+}
+
+fn numbered(name: str, n: i32) -> str { if n < 10 { "$name-00$n" } else { "$name-0$n" } }
+
+/// What is heard, and when. The room and the night are six seconds long each and begin again.
+fn Entrance.cues(e: Entrance, book: rules.Book) -> Vec<(f32, str)> {
+    let (t0, out, round, card) = e.times()
+    let cues: Vec<(f32, str)> = [(t0 - 0.03, "door-opens"), (card, "card-flip"), (card + if e.level >= rules.RARE { HARD_LANDING } else { 0.3 }, "recruit-${rules.LEVELS[e.level]}")]
+    if e.level >= rules.RARE { cues.push((0.1, "recruit-omen")) }
+    if e.inside {
+        for n in 0..3i32 { cues.push((n.to_f32() * E_AIR, "tavern-room")) }
+        let step = step_sound(book.units[e.unit])
+        let n: i32 = 0
+        while !step.is_empty() && t0 + 0.4 + n.to_f32() * e.loop() / 2.0 < out {
+            cues.push((t0 + 0.4 + n.to_f32() * e.loop() / 2.0, step.clone()))
+            n += 1
+        }
+    } else {
+        cues.push((0.0, "tavern-room"))
+        for n in 0..3i32 { cues.push((out - 0.6 + n.to_f32() * E_AIR, "yard-night")) }
+        let roar = roar_sound(book.units[e.unit])
+        if !roar.is_empty() && e.lead.count("roar") > 0 { cues.push((round - 0.7, roar)) }
+    }
+    // When the card lies still, nothing new begins.
+    [c.clone() for c in cues if c.0 <= card + 0.31]
+}
+
+/// Leaves out everything up to the card.
+fn Entrance.skip(mut e: Entrance) { e.heard = e.card - 0.01 }
+
+/// Draws the scene `t` seconds after the recruit was chosen, into `room`, and plays what is heard by then. `clear` is
+/// how much of the room's right side the card will take.
+fn Entrance.play(mut e: Entrance, room: Area, clear: i32, t: f32, book: rules.Book, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering } {
+    for cue in e.cues(book) { if cue.0 > e.heard && cue.0 <= t { kit.audio.play(cue.1, 0.0) } }
+    e.heard = std.f32.max(e.heard, t)
+    let (t0, out, round, card) = e.times()
+    let c = place(room)
+    let k = std.f32.max(c.height / 1080.0, c.width / 1920.0)
+    // When the card comes, the picture moves to the middle of what the card leaves free.
+    // Who walks in looks at us, so the card comes on the right. Who waits outside looks to the right, so the card
+    // comes on the left, over tail or wing, and in a narrow room the picture moves until the head is clear of it.
+    let lean = c.width * clear.to_f32() / room.w.to_f32() / 2.0
+    let head = c.x + c.width / 2.0 + lean + (e.lead.at_x - 2880.0) * k + (e.lead.w - e.lead.foot_x) * 2.0 * k - (c.x + c.width - 8.0)
+    let aside = if e.inside { -std.f32.min(lean, std.f32.max(0.0, 960.0 * k - c.width / 2.0)) } else { std.f32.max(lean - std.f32.max(0.0, head), c.width / 2.0 - 960.0 * k) }
+    let middle = c.x + c.width / 2.0 + aside * ease(t, card, card + 0.6)
+    let top = c.y + c.height / 2.0 - 540.0 * k
+    let (colour, strong) = E_LIGHT[e.level]
+    scissor(c.x.to_i32(), c.y.to_i32(), c.width.to_i32(), c.height.to_i32())
+    fill(room, rgb(0x0b0807))
+    let open = (t - t0) / (E_DOOR_FRAMES.to_f32() / E_FPS)
+    let door = std.num.clamp((open * (E_DOOR_FRAMES - 1).to_f32()).to_i32(), 0, E_DOOR_FRAMES - 1)
+    if e.inside || t < out {
+        if e.picture(numbered("door", door)) is .Some(p) { raylib.RL.DrawTexturePro(p, rect(0.0, 0.0, p.width.to_f32(), p.height.to_f32()), rect(middle - 960.0 * k, top, 1920.0 * k, 1080.0 * k), point(0.0, 0.0), 0.0, WHITE) }
+        // The light that falls in through the open door, in the level's colour.
+        if !e.light.is_empty() {
+            let l = e.light[0]
+            let flicker = if e.inside { 1.0 } else { 0.85 + 0.15 * std.f32.sin(t * 9.0) }
+            raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+            raylib.RL.DrawTexturePro(l, rect(0.0, 0.0, l.width.to_f32(), l.height.to_f32()), rect(middle - 960.0 * k, top, 1920.0 * k, 1080.0 * k), point(0.0, 0.0), 0.0, glass(colour, strong * flicker * ease(open, 1.0, 1.35)))
+            raylib.RL.EndBlendMode()
+        }
+    } else if t < out + E_OUT_FRAMES.to_f32() / E_FPS {
+        let n = std.num.min(E_OUT_FRAMES - 1, ((t - out) * E_FPS).to_i32())
+        if e.picture(numbered("out", n)) is .Some(p) { raylib.RL.DrawTexturePro(p, rect(0.0, 0.0, p.width.to_f32(), p.height.to_f32()), rect(middle - 960.0 * k, top, 1920.0 * k, 1080.0 * k), point(0.0, 0.0), 0.0, WHITE) }
+    } else {
+        // The yard is twice as wide as the screen. The way out ends on its left half, and the picture slides on to the right one.
+        let from = out + E_OUT_FRAMES.to_f32() / E_FPS - E_LAP
+        let pan = 1920.0 * ease(t, from, from + E_SLIDE)
+        let y = e.yard[0]
+        raylib.RL.DrawTexturePro(y, rect(0.0, 0.0, y.width.to_f32(), y.height.to_f32()), rect(middle - (960.0 + pan) * k, top, 3840.0 * k, 1080.0 * k), point(0.0, 0.0), 0.0, WHITE)
+        let roars = e.lead.count("roar")
+        let since = ((t - (round - 0.7)) * 6.0).to_i32()
+        let cell = if roars > 0 && t >= round - 0.7 && since < roars { e.lead.cell("roar", since) } else { e.lead.cell("idle", ((t - out) * e.lead.count("idle").to_f32()).to_i32()) }
+        // A small one alone is lost in a big yard. Its squad mates are the same picture again, further off, at another
+        // moment of the same move. 110 rows of a cell are room for the shadow.
+        let size = book.units[e.unit].stats.size
+        if size >= 2 && e.lead.h * 2.0 - 110.0 < E_SMALL {
+            for (aside, off, moment) in [(-0.66f32, 0.74f32, 4i32), (0.74, 0.86, 2)] {
+                if aside < 0.0 && size < 3 { continue }
+                let idle = e.lead.cell("idle", ((t - out) * e.lead.count("idle").to_f32()).to_i32() + moment)
+                stand_at(e.lead, idle, middle + (e.lead.at_x + aside * e.lead.w * 2.0 - pan - 960.0) * k, top + (E_HORIZON + (e.lead.at_y - E_HORIZON) * off) * k, 2.0 * k * off, raylib.Color { r: 225, g: 225, b: 225, a: 255 }, false, 1.0 + 0.004 * std.f32.sin(t * 1.7 + aside * 5.0))
+            }
+        }
+        stand_at(e.lead, cell, middle + (e.lead.at_x - pan - 960.0) * k, top + e.lead.at_y * k, 2.0 * k, WHITE, false, 1.0 + 0.004 * std.f32.sin(t * 1.7))
+        // A rail close before us slides past faster than the yard, from beyond the right edge to beyond the left one:
+        // the yard is one flat picture, and this is what makes it a place we walk through.
+        for n in e.near { raylib.RL.DrawTexturePro(n, rect(0.0, 0.0, n.width.to_f32(), n.height.to_f32()), rect(middle + (900.0 - 960.0 - 1.35 * pan) * k, top, 3840.0 * k, 1080.0 * k), point(0.0, 0.0), 0.0, WHITE) }
+    }
+    if e.inside && t >= t0 {
+        let speed = e.speed()
+        // The gap opens from the right post: whoever is still outside shows only through it.
+        let share = std.f32.clamp((door.to_f32() - 5.5) / 8.5, 0.0, 1.0)
+        // Its top is the beam over the door, 2.3 m up: a spear held high goes behind it.
+        let lintel = std.f32.max(c.y, top + (E_DOOR_Y - 2.3 * E_METRE / E_DOOR) * k)
+        let hole = rect(middle + (E_GAP - 2.0 * E_GAP * share) * k, lintel, 2.0 * E_GAP * share * k, top + (E_DOOR_Y + 4.0) * k - lintel)
+        let slope = (E_STOP_Y - E_BEFORE_Y) / (1.0 / E_STOP - 1.0 / E_BEFORE)
+        // Two mates behind the leader, the last one first so that the nearer cover the farther: metres to the side,
+        // metres behind, seconds later, and whether he is turned round.
+        // Broad ones stand further apart.
+        let apart = std.f32.clamp(0.55 * e.lead.w * 2.0 * e.lead.depth / E_METRE, 0.9, 1.5)
+        // No more of them than the squad has: one who fights alone comes alone.
+        let size = book.units[e.unit].stats.size
+        for (way, back, late, mirror) in [(1.0f32, 0.6f32, 0.55f32, true), (-1.0, 0.45, 0.3, false), (0.0, 0.0, 0.0, false)] {
+            if way > 0.0 && size < 3 || way < 0.0 && size < 2 { continue }
+            let side = way * apart
+            let leads = back == 0.0
+            if !leads && e.lead.count("walk") == 0 { continue }
+            let s = if leads || e.mate.is_empty() { e.lead } else { e.mate[0] }
+            let end = E_STOP + back
+            let start = E_BEFORE + back + late * speed
+            let d = std.f32.max(end, start - speed * (t - t0))
+            // He stops on the frame his walk begins with, where both feet are down.
+            let arrives = t0 + (start - end) / speed
+            let n = s.count("walk")
+            let cell = if d > end { s.cell("walk", std.f32.floor((t - arrives) / e.loop() * n.to_f32()).to_i32()) } else { s.cell("stand", if leads { 0 } else { s.count("stand") - 1 }) }
+            // Through the doorway close together, then a little apart.
+            let x = middle + side * (0.5 + 0.5 * ease(E_DOOR - d, 0.0, E_DOOR - end)) * E_METRE / d * k
+            let y = top + (E_STOP_Y + slope * (1.0 / d - 1.0 / E_STOP)) * k
+            // A dark shape in the yard, and the whole man in the light as he comes through the door.
+            let lit = (255.0 * (0.1 + 0.9 * ease(E_DOOR + 0.7 - d, 0.0, 1.4))).to_u8()
+            let outside = d > E_DOOR
+            if outside {
+                if hole.width < 1.0 { continue }
+                scissor(hole.x.to_i32(), hole.y.to_i32(), hole.width.to_i32(), hole.height.to_i32())
+            }
+            stand_at(s, cell, x, y, 2.0 * k * s.depth / d, raylib.Color { r: lit, g: lit, b: lit, a: 255 }, mirror && !runed(book.units[e.unit].id), if d > end { 1.0 } else { 1.0 + 0.006 * std.f32.sin(t * 2.1 + late * 9.0) })
+            if outside { scissor(c.x.to_i32(), c.y.to_i32(), c.width.to_i32(), c.height.to_i32()) }
+        }
+    }
+    unscissor()
+}
+
+/// One cell of a sheet with its ground point at `x`, `y` on the screen. `size` is screen pixels for one of the sheet,
+/// and `tall` stretches it upwards: a breath.
+fn stand_at(s: Frames, cell: raylib.Rectangle, x: f32, y: f32, size: f32, tint: raylib.Color, mirror: bool, tall: f32) needs { raylib.RL } {
+    let foot = if mirror { s.w - s.foot_x } else { s.foot_x }
+    let from = if mirror { rect(cell.x, cell.y, -cell.width, cell.height) } else { cell }
+    raylib.RL.DrawTexturePro(s.texture, from, rect(x - foot * size, y - s.foot_y * size * tall, s.w * size, s.h * size * tall), point(0.0, 0.0), 0.0, tint)
+}
+
+test "every unit has its recruiting pictures, each sheet both its files, and the door, the way out, the yard and the light are there" {
+    provide { std.sys.Host } {
+        let at = "data/art/recruit"
+        let missing: Vec<str> = []
+        let sheets: Vec<str> = []
+        for line in std.sys.Fs.read_text("$at/units.txt")?.lines() {
+            let w = rules.words(line)
+            if w.len() != 11 || w[0] == "#" { continue }
+            sheets.push(w[0].clone())
+            for end in ["jpg", "alpha.png"] { if !std.sys.Fs.exists("$at/units/${w[0]}.$end")? { missing.push("${w[0]}.$end") } }
+        }
+        for u in test_book()?.units {
+            if sheets.find_index({ s => s == "${u.id}.enter" || s == "${u.id}.wait" }) is .None { missing.push(u.id.clone()) }
+        }
+        let shared: Vec<str> = ["light.jpg", "yard.jpg", "near.jpg", "near.alpha.png"]
+        for n in 0..E_DOOR_FRAMES { shared.push("${numbered("door", n)}.jpg") }
+        for n in 0..E_OUT_FRAMES { shared.push("${numbered("out", n)}.jpg") }
+        for f in shared { if !std.sys.Fs.exists("$at/$f")? { missing.push(f.clone()) } }
+        let none: Vec<str> = []
+        assert missing == none
+    }
+}

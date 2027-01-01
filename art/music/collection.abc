@@ -1,0 +1,69 @@
+X:1
+T:The Quiet Hall
+C:Blood Game
+%use collection and drafting
+% For the collection and the draft. The main theme in three beats, in a major mode, played softly.
+% Form: A 8 (harp, psaltery), A 8 (recorder), B 8, C 8 (harp and choir alone), A 8 (all), B 8 (leads back).
+%tone -3 5
+%%MIDI beat 82 74 68 6
+M:3/4
+L:1/8
+Q:1/4=88
+K:G
+%def g G,,D,G,B,DG
+%def em E,,B,,E,G,B,E
+%def f =F,,C,=F,A,C=F
+%def am A,,E,A,CEA
+%def dm D,A,D=FAd
+%def c C,G,CEGc
+%def gb B,,D,G,B,DG
+%def d D,A,D^FAd
+V:1 name="Recorder"
+%%MIDI channel 1
+Z8 |
+!mp! g4 d'c' | b3 a g2 | =f4 c'b | a3 g e2 | g4 d'e' | =f'3 e' d'2 | c'2 b2 a2 | g6 |
+e4 g2 | d4 B2 | c3 d e2 | B6 | A2 c2 =f2 | e4 c2 | d2 ^f2 a2 | d'6 |
+Z8 |
+!mf! g4 d'c' | b3 a g2 | =f4 c'b | a3 g e2 | g4 d'e' | =f'3 e' d'2 | c'2 b2 a2 | g6 |
+!mp! e4 g2 | d4 B2 | c3 d e2 | B6 | A2 c2 =f2 | e4 c2 | !p! d6- | d4 z2 |
+V:3 name="Strings"
+%%MIDI channel 3
+Z8 |
+!p! [B,DG]6 | [B,EG]6 | [A,C=F]6 | [CEA]6 | [B,DG]6 | [A,D=F]6 | [CEG]6 | [B,DG]6 |
+!mp! [CEG]6 | [B,DG]6 | [A,CE]6 | [G,B,E]6 | [A,C=F]6 | [G,CE]6 | [A,D^F]6 | [A,D^F]6 |
+Z8 |
+!mp! [B,DG]6 | [B,EG]6 | [A,C=F]6 | [CEA]6 | [B,DG]6 | [A,D=F]6 | [CEG]6 | [B,DG]6 |
+!mp! [CEG]6 | [B,DG]6 | [A,CE]6 | [G,B,E]6 | !p! [A,C=F]6 | [G,CE]6 | [A,D]6 | [A,D^F]6 |
+V:5 name="Bass"
+%%MIDI channel 5
+Z8 |
+!p! G,,6 | E,,6 | =F,,6 | A,,6 | G,,6 | D,,6 | C,6 | G,,6 |
+C,6 | B,,6 | A,,6 | E,,6 | =F,,6 | C,6 | D,6 | D,,6 |
+Z8 |
+!mp! G,,4 D,2 | E,,4 B,,2 | =F,,4 C,2 | A,,4 E,2 | G,,4 D,2 | D,4 A,,2 | C,4 E,2 | G,,6 |
+!p! C,6 | B,,6 | A,,6 | E,,6 | =F,,6 | C,6 | D,,6 | D,,6 |
+V:7 name="Harp"
+%%MIDI channel 7
+!mf! $g | $em | $f | $am | $g | $dm | $c | $g |
+!mp! $g | $em | $f | $am | $g | $dm | $c | $g |
+$c | $gb | $am | $em | $f | $c | $d | D,A,D^Fda |
+!mf! E,,B,,E,G, [Be]2 | D,A,D^F [Ad]2 | C,G,CE [Gc]2 | B,,D,G,B, [Gd]2 | E,,B,,E,G, [eg]2 | D,A,D^F [d^f]2 | C,G,CE ge | D,A,D^F ad |
+!mp! $g | $em | $f | $am | $g | $dm | $c | $g |
+$c | $gb | $am | $em | $f | $c | $d | D,6 |
+V:9 name="Choir"
+%%MIDI channel 9
+Z8 | Z8 | Z8 |
+!p! [GB]6 | [^FA]6 | [EG]6 | [DG]6 | [GB]6 | [Ad]6 | [Gc]6 | [^FA]6 |
+!pp! [DG]6 | [EB]6 | [C=F]6 | [EA]6 | [DG]6 | [D=F]6 | [EG]6 | [DG]6 |
+Z8 |
+V:11 name="Bell"
+%%MIDI channel 11
+Z8 | !p! g6 | Z7 | Z8 | !p! e'6 | z6 | c'6 | z6 | e'6 | z6 | c'6 | d'6 |
+g6 | z6 | =f6 | z6 | g6 | z6 | c'6 | g6 | Z8 |
+V:15 name="Psaltery"
+%%MIDI channel 15
+!mp! g4 d'c' | b3 a g2 | =f4 c'b | a3 g e2 | g4 d'e' | =f'3 e' d'2 | c'2 b2 a2 | g6 |
+Z8 | Z8 |
+!p! z6 | z6 | z2 g2 c'2 | b6 | z6 | z2 a2 d'2 | c'2 e'2 c'2 | a6 |
+!p! d'6 | z4 b2 | c'6 | z4 a2 | b6 | a6 | g4 e2 | d6 |
+Z8 |

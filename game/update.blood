@@ -1,0 +1,1321 @@
+namespace game
+
+// The game updates itself, when the player says yes. At launch a worker asks the public releases for `update.txt`. If it
+// names a newer version, the title asks whether to update. After a yes the menu is locked while the worker downloads the
+// package for this system, compares its SHA-256 with the one in that file and unpacks it beside the old game. Then the
+// two change places and the game starts again. For the versions just before it a release also has a small package with
+// only what changed, see `patch.blood`. The old one goes away only when the new one has opened its window.
+// Blood's standard library has no HTTPS, so the system's `curl` fetches: macOS, Windows 10 and Linux all carry it.
+// RELEASE.md says what a release must publish.
+
+/// This version. `game/package.blood` says the same, and a test holds the two together.
+pub const VERSION: str = "1.0.0"
+
+/// The only place an update may come from.
+const RELEASES: str = "https://github.com/DotJberg/blood-game-releases/releases/"
+
+/// A file of a release: its address, its SHA-256 and its bytes, and where the download waits.
+struct Package { url: str, sum: str, size: u64, file: str = "" }
+
+/// A newer version: its number, the package for this system, and the one with only what changed since this version.
+struct Release { version: str, full: Package, small: Option<Package> = .None }
+
+/// What the notes beside the game call a version. With the sum, so that a package that was put right is another one.
+fn Release.key(o: Release) -> str { "${o.version} ${o.full.sum}" }
+
+/// What is downloaded for it.
+fn Release.package(o: Release) -> Package { (o.small ?? o.full).clone() }
+
+/// Where updates come from, what the player starts (on Windows the folder it is in), where the download and the
+/// version file go, and the system's curl and chmod. Found before the worker starts, because only the first thread may
+/// read the environment.
+struct Home { from: str, game: str, file: str, list: str, curl: str = "curl", chmod: str = "chmod" }
+
+/// Where an update stands. `Offered`: the player is asked, and `why` says what went wrong if a try just failed. `ByHand`:
+/// this game can't be replaced here, or that version was `tried` and never opened.
+enum Update { None, Looking, Offered { o: Release, why: str }, Loading { o: Release, stopping: bool }, Ready { o: Release }, ByHand { version: str, tried: bool }, Updated }
+
+/// What the worker for updates can be told: to clear up after the last one, to look for a newer version, or to get it.
+enum Errand { Tidy, Look, Fetch { o: Release } }
+
+/// How long a new version may take to begin, in nanoseconds. Then it gets twice that to open its window.
+const OPENS_WITHIN: u64 = 90_000_000_000
+
+/// The three numbers of a version.
+fn version_numbers(version: str) -> Option<[u64; 3]> {
+    let parts = version.split(".")
+    if parts.len() != 3 { return .None }
+    let n: [u64; 3] = [0, 0, 0]
+    for i in 0..3u64 {
+        if parts[i].len() > 6 { return .None }
+        n[i] = std.num.parse_u64(parts[i]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    }
+    .Some(n)
+}
+
+/// Whether `theirs` is a later version than `ours`. Anything that isn't a version is not.
+fn newer(theirs: str, ours: str) -> bool {
+    let (.Some(t), .Some(o)) = (version_numbers(theirs), version_numbers(ours)) else { return false }
+    for i in 0..3u64 {
+        if t[i] != o[i] { return t[i] > o[i] }
+    }
+    false
+}
+
+/// Letters, digits, dots and dashes: a file's name with nothing in it that leads elsewhere.
+fn plain(name: str) -> bool {
+    if name.is_empty() || name.contains("..") { return false }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if !(b >= 97 && b <= 122 || b >= 65 && b <= 90 || b >= 48 && b <= 57 || b == 45 || b == 46) { return false }
+    }
+    true
+}
+
+/// No file of a release is larger, in bytes.
+const BIGGEST: u64 = 100_000_000_000
+
+/// What `update.txt` offers this system, if it is newer than `ours`. The file says `version 0.2.0`, then for each
+/// system `linux ADDRESS SHA-256 BYTES`. The address must be a file of that version under `from`. Lines that begin with
+/// anything else are for other systems, or for later versions of the game, and don't matter here. After `linux-from
+/// 0.1.9` come the same three for a package that makes the new version out of that one.
+fn offered(file: str, from: str, system: str, ours: str) -> Option<Release> {
+    let version = ""
+    let (full, small): (Option<Package>, Option<Package>) = (.None, .None)
+    for line in file.lines() {
+        let words = line.trim().split(" ")
+        if line.trim().is_empty() { continue }
+        if words.len() == 2 && words[0] == "version" && version.is_empty() && version_numbers(words[1]) is .Some(_) {
+            version = words[1].clone()
+            continue
+        }
+        if words[0] == "$system-from" && words.len() == 5 && words[1] == ours { small = package("${from}download/v$version/", words[2], words[3], words[4]) }
+        if words[0] != system { continue }
+        if words.len() != 4 || version.is_empty() { return .None }
+        full = .Some(package("${from}download/v$version/", words[1], words[2], words[3])?)
+    }
+    if newer(version, ours) { .Some(Release { version, full: full?, small }) } else { .None }
+}
+
+/// `.None` if the address isn't a file right under `base`, or the rest isn't a sum and a size.
+fn package(base: str, url: str, sum: str, size: str) -> Option<Package> {
+    if !url.starts_with(base) || !plain("${url[base.len()..]}") || sum.len() != 64 || !plain(sum) { return .None }
+    let size = std.num.parse_u64(size) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    if size == 0 || size > BIGGEST { return .None }
+    .Some(Package { url: url.clone(), sum: sum.clone(), size })
+}
+
+fn system() -> str {
+    match std.os.target() {
+        .MacOs => "mac"
+        .Windows => "windows"
+        _ => "linux"
+    }
+}
+
+/// Where updates come from. `BLOOD_GAME_UPDATE_TEST` names this computer itself instead, to try an update without a
+/// release. It can name nothing else.
+fn source() -> str needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOOD_GAME_UPDATE_TEST") is .Some(t) && t.starts_with("http://127.0.0.1:") && t.ends_with("/") && plain("${t[17..t.len() - 1]}") { return t }
+    RELEASES.clone()
+}
+
+/// Whether the program at `me` runs out of the AppImage that is mounted at `dir`. One started by another program's
+/// AppImage inherits that one's variables, and must never take its file for its own.
+fn from_image(me: str, dir: str) -> bool { !dir.is_empty() && me.starts_with("$dir/") }
+
+/// `.None` for a game that didn't come from a package, which has nothing to replace: no AppImage, no folder made by
+/// the installer, no app.
+fn update_home() -> Option<Home> needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let from = source()
+    let list = "${folder_of(save_path()?)}/update.txt"
+    let me = std.sys.Process.self_path() catch { std.sys.IoError { .. } => return .None }
+    if std.os.target() is .Linux {
+        let game = std.sys.Env.var_non_empty("APPIMAGE")?
+        let dir = std.sys.Env.var_non_empty("APPDIR")?
+        let mine = try { from_image(std.sys.Fs.resolve(me)?, std.sys.Fs.resolve(dir)?) } catch { std.sys.IoError { .. } => false }
+        return if mine { .Some(Home { from, game: game.clone(), file: "$game.new", list }) } else { .None }
+    }
+    if std.os.target() is .Windows {
+        let game = folder_of(me)
+        if !exists("$game/Uninstall.exe") { return .None }
+        return .Some(Home { from, game: game.clone(), file: "$game/Blood-update.exe", list, curl: "${std.sys.Env.var_non_empty("SystemRoot") ?? "C:/Windows"}/System32/curl.exe" })
+    }
+    let end = me.find(".app/Contents/MacOS/") ?? return .None
+    let game = "${me[..end + 4]}"
+    .Some(Home { from, game: game.clone(), file: "$game.dmg", list, curl: "/usr/bin/curl" })
+}
+
+/// What an update puts in place, and where each lies before. What was there gets `.old` behind its name.
+fn Home.parts(h: Home) -> Vec<(str, str)> {
+    match std.os.target() {
+        .Windows => [("${h.game}/Blood.exe", "${h.game}/new/Blood.exe"), ("${h.game}/data", "${h.game}/new/data")]
+        _ => [(h.game.clone(), "${h.game}.new")]
+    }
+}
+
+/// A small note beside the game. All but `lock` hold a `Release.key`:
+/// - `trial`: was put in place and hasn't opened its window yet. ` started` behind it: its program runs.
+/// - `ready`: is unpacked, whole, and waits to be put in place.
+/// - `held`: was about to be put in place. Goes when it works, so if it is there, something kept it from that, and the
+///   next launch says so.
+/// - `patch`: not a note but the download of a small package.
+/// - `lock`: on Windows only, see `Home.hold`.
+/// - `room`: on Windows only and for a moment, see `Home.room`.
+fn Home.note(h: Home, name: str) -> str { "${h.game}${if std.os.target() is .Windows { "/" } else { "." }}$name" }
+
+fn Home.said(h: Home, name: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(h.note(name)) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" } }
+
+/// Writes a note. False if there is no writing here.
+fn Home.say(h: Home, name: str, words: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(h.note(name), std.bytes.of_str(words).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn Home.unsay(h: Home, name: str) needs { std.sys.Fs } { clear_away(h.note(name)) }
+
+/// Locks this game's files: shared by every open game, alone by the one that replaces them. -1 if it can't be had. On
+/// Windows a file of its own is locked, elsewhere the game's, which leaves nothing behind.
+fn Home.hold(h: Home, how: std.os.FlockMode) -> i32 needs { std.sys.Fs } {
+    try {
+        let fd = match std.os.target() {
+            .Windows => std.sys.Fs.open(h.note("lock"), .ReadWriteCreate)?
+            .MacOs => std.sys.Fs.open("${h.game}/Contents/MacOS/Blood", .Read)?
+            _ => std.sys.Fs.open(h.game, .Read)?
+        }
+        std.sys.Fs.lock(fd, how) catch { std.sys.IoError { .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return -1
+        } }
+        std.os.into_raw(move fd)
+    } catch { std.sys.IoError { .. } => -1 }
+}
+
+fn let_loose(hold: i32) needs { std.sys.Fs } { if hold >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(hold)) } }
+
+/// Locks a file of ours, made if it isn't there, for this game alone. `.None` if another one has it, -1 where there are no
+/// locks. Reading and writing it go on, on Windows too.
+fn take(path: str) -> Option<i32> needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { std.sys.IoError { kind, .. } => {
+            std.sys.Fs.close_quiet(move fd)
+            return if kind == .WouldBlock { .None } else { .Some(-1) }
+        } }
+        .Some(std.os.into_raw(move fd))
+    } catch { std.sys.IoError { .. } => .Some(-1) }
+}
+
+fn exists(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// Takes away a file or a folder, if it is there and can be.
+fn clear_away(path: str) needs { std.sys.Fs } {
+    if exists(path) { try { std.sys.Fs.remove_tree(path)? } catch { std.sys.IoError { .. } => {} } }
+}
+
+/// Five minutes, in nanoseconds: for programs that may not be stopped halfway, but could hang.
+const HANGS_AFTER: u64 = 300_000_000_000
+
+/// Starts a program that nobody sees, and waits for it. False if it failed, or if `halt` or the time stopped it.
+fn ran(cmd: std.sys.Command, halt: std.sync.Atomic<bool>, within: u64 = 0xffff_ffff_ffff_ffff) -> bool needs { std.sys.Process } {
+    if halt.load(.Relaxed) { return false }
+    let child = std.sys.spawn_io(cmd, quiet()) catch { std.sys.IoError { .. } => return false }
+    let began = std.perf.now_ns()
+    loop {
+        if halt.load(.Relaxed) || std.perf.now_ns() - began > within {
+            child.abort()
+            return false
+        }
+        let done = child.wait_within(100_000_000) catch { std.sys.IoError { .. } => {
+            child.abort()
+            return false
+        } }
+        if done is .Some(_) { break }
+    }
+    let exit = child.wait() catch { std.sys.IoError { .. } => return false }
+    exit is .Code { code: 0 }
+}
+
+fn quiet() -> std.sys.SpawnOptions { std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: false } }
+
+fn command_of(program: str, args: Vec<str>) -> std.sys.Command {
+    let cmd = std.sys.command(program)
+    for a in args { std.sys.arg(mut cmd, a) }
+    cmd
+}
+
+/// Downloads `url` to `into` with the system's curl. Only the kind of address that `from` has is followed, also when the
+/// server sends the game on, and no more than `most` bytes.
+fn Home.get(h: Home, url: str, into: str, most: u64, limits: Vec<str>, halt: std.sync.Atomic<bool>) -> bool needs { std.sys.Process } {
+    let kind = if h.from == RELEASES { "=https" } else { "=http" }
+    // -q: no settings file of the player's changes what is fetched.
+    let cmd = command_of(h.curl, ["-q", "-fsSL", "--proto", kind.clone(), "--proto-redir", kind.clone(), "--max-filesize", "$most", "-o", into.clone()])
+    for a in limits { std.sys.arg(mut cmd, a) }
+    std.sys.arg(mut cmd, url)
+    ran(cmd, halt)
+}
+
+/// The SHA-256 of a file, as text. Read in pieces, because a package is 600 MB.
+fn sum_of(path: str, halt: std.sync.Atomic<bool>) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let hash = std.crypto.Sha256.new()
+    let piece = std.bytes.Bytes.with_capacity(1 << 20)
+    while !halt.load(.Relaxed) {
+        piece.clear()
+        if std.sys.Fs.read_some(fd, mut piece)? == 0 { return std.enc.hex_32(hash.finish()) }
+        hash.update(piece.view_of())
+    }
+    ""
+}
+
+/// Whether the disk with the game has room for that many KiB more. If it can't be told, it has.
+fn Home.room(h: Home, kib: u64, halt: std.sync.Atomic<bool>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .Windows {
+        // There a file that is made longer takes its room at once.
+        let probe = h.note("room")
+        defer clear_away(probe)
+        // Where it can't be made the disk isn't full, but the folder shut.
+        let fd = std.sys.Fs.open(probe, .ReadWriteCreate) catch { std.sys.IoError { .. } => return true }
+        return try {
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.truncate(fd, std.num.min(kib, 1 << 40) * 1024)?
+            true
+        } catch { std.sys.IoError { .. } => false }
+    }
+    ran(command_of("/bin/sh", ["-c", "k=$$(df -Pk \"$$1\" | sed -n 's/.* \\([0-9][0-9]*\\)  *[0-9][0-9]*% .*/\\1/p'); [ -z \"$$k\" ] || [ \"$$k\" -ge \"$$2\" ]", "sh", folder_of(h.game), "$kib"]), halt)
+}
+
+/// Fetches the version file. No answer within five seconds is none.
+fn Home.ask(h: Home, halt: std.sync.Atomic<bool>) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if !h.get("${h.from}latest/download/update.txt", h.list, 10_000, ["--max-time", "5"], halt) { return .None }
+    .Some(std.sys.Fs.read_text(h.list) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None })
+}
+
+/// Whether the download is there, whole and right.
+fn right(o: Package, halt: std.sync.Atomic<bool>) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(o.file)?.len == o.size && sum_of(o.file, halt)? == o.sum } catch { std.sys.IoError { .. } => false }
+}
+
+/// Whether all of the download is there, right or not.
+fn Package.whole(o: Package) -> bool needs { std.sys.Fs } { try { std.sys.Fs.stat(o.file)?.len == o.size } catch { std.sys.IoError { .. } => false } }
+
+const NO_ROOM: str = "There is not enough disk space"
+const TORN: str = "The new version couldn't be unpacked beside the old one"
+const CUT: str = "The download didn't finish"
+const WRONG: str = "The downloaded file isn't the one that was published"
+const NO_FIT: str = "The small update doesn't fit this copy of the game"
+const IN_USE: str = "The new version couldn't be put in place, maybe because another program was using a file of the game"
+const SHUT: str = "The game can't write in its own folder"
+
+/// What must stay free beside the packages, in KiB. A disk with less than that is taken for full.
+const SPARE: u64 = 50_000
+
+/// What went wrong: `why`, or that the disk is full.
+fn Home.unless_full(h: Home, why: str, halt: std.sync.Atomic<bool>) -> str needs { std.sys.Fs, std.sys.Process } { if h.room(SPARE, halt) { why } else { NO_ROOM.clone() } }
+
+/// Downloads the package, checks it, unpacks it beside the game and says that it is ready. Returns what went wrong, if
+/// anything did.
+fn Home.fetch(h: Home, o: Release, halt: std.sync.Atomic<bool>) -> str needs { std.sys.Fs, std.sys.Process } {
+    // Already there, if something kept it from being put in place.
+    if h.said("ready") == o.key() && [p.1.clone() for p in h.parts() if !exists(p.1)].is_empty() { return "" }
+    h.unsay("ready")
+    let p = o.package()
+    // Whole already, if it was stopped while it checked or unpacked.
+    if !right(p, halt) {
+        // Asked before, so that a disk that is too small doesn't cost a download. On Linux the package is the new version.
+        let need = if o.small is .Some(_) { p.size + o.full.size } else if std.os.target() is .Linux { p.size } else { p.size * 2 }
+        if !h.room(need / 1024 + SPARE, halt) { return NO_ROOM.clone() }
+        // Gives up on a line that brings under 1000 bytes a second for half a minute.
+        if !h.get(p.url, p.file, p.size, ["--connect-timeout", "15", "-y", "30", "-Y", "1000"], halt) { return h.unless_full(CUT, halt) }
+        if !right(p, halt) { return WRONG.clone() }
+    }
+    if o.small is .Some(_) {
+        if !h.patched(o, halt) { return h.unless_full(NO_FIT, halt) }
+    } else if !h.unpack(halt) && (halt.load(.Relaxed) || !h.unpack(halt)) {
+        // The package is right, so this is the computer's fault and may pass: another program, a leftover.
+        return h.unless_full(TORN, halt)
+    }
+    if !h.say("ready", o.key()) { return h.unless_full(SHUT, halt) }
+    if p.file != h.parts()[0].1 { clear_away(p.file) }
+    ""
+}
+
+/// Closes the disk image `$1`. If the game was killed while it unpacked, that is still open, and can't be opened again.
+/// It is found by the path of its file, because the player may have a "Blood" open too.
+const MAC_CLOSE: str = "p=$$(cd \"$$(dirname \"$$1\")\" && pwd -P)/$$(basename \"$$1\"); hdiutil info | P=$$p awk '/^image-path/ { ours = substr($$0, index($$0, \":\") + 2) == ENVIRON[\"P\"] } ours && /^.dev.disk/ { print $$1; ours = 0 }' | while read -r d; do hdiutil detach -quiet -force \"$$d\"; sleep 1; done"
+
+/// Copies the app out of the disk image `$1` to `$2`.
+const MAC_UNPACK: str = "m=$$(mktemp -d) && hdiutil attach -quiet -nobrowse -readonly -mountpoint \"$$m\" \"$$1\" && ditto \"$$m/Blood.app\" \"$$2\"; ok=$$?; hdiutil detach -quiet -force \"$$m\"; exit $$ok"
+
+/// Unpacks the package beside the game. True only when all of it is on the disk itself, so that a power cut a moment
+/// later leaves nothing half written that counts as whole.
+fn Home.unpack(h: Home, halt: std.sync.Atomic<bool>) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let next = "${h.game}.new"
+    // The Mac's isn't stopped halfway unless it hangs, else its disk image would stay open. It takes seconds.
+    let never = std.sync.Atomic.new(false)
+    let done = match std.os.target() {
+        // The installer only unpacks, into `new` beside itself. The sum was compared already: its own check would show a window.
+        .Windows => ran(command_of(h.file, ["/S", "/NCRC", "/UNPACK"]), halt)
+        .MacOs => {
+            let _ = ran(command_of("/bin/sh", ["-c", MAC_CLOSE.clone(), "sh", h.file.clone()]), never, HANGS_AFTER)
+            if halt.load(.Relaxed) { return false }
+            // Half a copy may be left over from then.
+            clear_away(next)
+            ran(command_of("/bin/sh", ["-c", MAC_UNPACK.clone(), "sh", h.file.clone(), next]), never, HANGS_AFTER)
+        }
+        _ => ran(command_of(h.chmod, ["+x", next]), halt)
+    }
+    if !done { return false }
+    try {
+        for p in h.parts() { flush(p.1, halt)? }
+        !halt.load(.Relaxed)
+    } catch { std.sys.IoError { .. } => false }
+}
+
+/// Has the system write a file, or all files of a folder, to the disk now.
+fn flush(path: str, halt: std.sync.Atomic<bool>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    // Thousands of files, and the game waits for this when it closes.
+    if halt.load(.Relaxed) { return }
+    match std.sys.Fs.stat(path)?.kind {
+        .Dir => { for f in std.sys.Fs.list(path)? { flush("$path/${f.name}", halt)? } }
+        .File => {
+            // Windows only does it for a file that is open for writing.
+            let fd = std.sys.Fs.open(path, if std.os.target() is .Windows { .ReadWrite } else { .Read })?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.sync(fd, .Stable)?
+        }
+        _ => {}
+    }
+}
+
+/// Takes away what an update that is over left behind.
+fn Home.tidy_old(h: Home) needs { std.sys.Fs } {
+    // It isn't over while the old version couldn't be put back whole.
+    if exists(h.note("trial")) && any_there(["${p.0}.old" for p in h.parts()]) { return }
+    for p in h.parts() {
+        clear_away("${p.0}.old")
+        clear_away("${p.0}.bad")
+    }
+}
+
+/// Takes away what was unpacked and downloaded, but not the file `keep`. The note goes first, so nothing half gone counts
+/// as ready.
+fn Home.tidy_new(h: Home, keep: str) needs { std.sys.Fs } {
+    h.unsay("ready")
+    for f in [h.parts()[0].1.clone(), h.file.clone(), h.note("patch"), "${h.game}/new"] { if f != keep { clear_away(f) } }
+}
+
+fn any_there(paths: Vec<str>) -> bool needs { std.sys.Fs } {
+    for p in paths { if exists(p) { return true } }
+    false
+}
+
+/// Puts the new version in place. If any of it can't be, the old one is back and the answer is false.
+fn swap(parts: Vec<(str, str)>) -> bool needs { std.sys.Fs } {
+    try {
+        // Something older under that name would be put back instead of the game.
+        for p in parts { if !exists(p.1) || exists("${p.0}.old") { return false } }
+        for p in parts {
+            std.sys.Fs.rename(p.0, "${p.0}.old")?
+            std.sys.Fs.rename(p.1, p.0)?
+        }
+        true
+    } catch { std.sys.IoError { .. } => {
+        // The new version goes back to where it waited, whole, for the next try.
+        put_back(parts)
+        false
+    } }
+}
+
+/// Puts the old version back in place of one that didn't work.
+fn swap_back(parts: Vec<(str, str)>) needs { std.sys.Fs } {
+    for p in parts { clear_away("${p.0}.bad") }
+    put_back([(p.0.clone(), "${p.0}.bad") for p in parts])
+}
+
+/// Puts back what `swap` moved away, and what took its place to the second name. Only renames, so a file that is held
+/// can cost nothing but the try: at the next start `settle` goes on with it.
+fn put_back(parts: Vec<(str, str)>) needs { std.sys.Fs } {
+    for p in parts {
+        if !exists("${p.0}.old") { continue }
+        try {
+            if exists(p.0) { std.sys.Fs.rename(p.0, p.1)? }
+            std.sys.Fs.rename("${p.0}.old", p.0)?
+        } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// Does what a `swap` that broke off left to do.
+fn finish(parts: Vec<(str, str)>) needs { std.sys.Fs } {
+    for p in parts {
+        if !exists(p.1) { continue }
+        try {
+            if exists(p.0) { std.sys.Fs.rename(p.0, "${p.0}.old")? }
+            std.sys.Fs.rename(p.1, p.0)?
+        } catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// The first thing every game does: ends a change of versions that a power cut or a crash broke off, forwards if this
+/// is the new version, back if it is the old one. And tells the version before, which may be waiting, that this one runs.
+/// False if another game is just being replaced, and this one with it: then it keeps its hands off all of that.
+fn Home.settle(h: Home, ours: str) -> bool needs { std.sys.Fs } {
+    let words = h.said("trial").split(" ")
+    if words.len() < 2 { return true }
+    if words[0] == ours {
+        finish(h.parts())
+        let _ = h.say("trial", "${words[0]} ${words[1]} started")
+        return true
+    }
+    // The program goes first, both ways. With it away, this old one was started before that and runs from `.old`.
+    if exists("${h.parts()[0].0}.old") { return false }
+    if any_there(["${p.0}.old" for p in h.parts()]) {
+        swap_back(h.parts())
+    } else if any_there([p.1.clone() for p in h.parts()]) {
+        // It broke off before anything was moved, so that version was never tried.
+        h.unsay("trial")
+    }
+    true
+}
+
+/// Starts the game that is in place.
+fn Home.start(h: Home) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = command_of(match std.os.target() {
+        .Windows => "${h.game}/Blood.exe"
+        // The program itself and not `open`, so that it can be waited for and stopped.
+        .MacOs => "${h.game}/Contents/MacOS/Blood"
+        _ => h.game.clone()
+    }, [])
+    std.sys.in_dir(mut cmd, if std.os.target() is .Windows { h.game.clone() } else { folder_of(h.game) })
+    std.sys.spawn_io(cmd, quiet())?
+}
+
+/// Leaves a program running by itself. One that can't be left is waited for.
+fn let_go(move child: std.sys.IoChild) needs { std.sys.Process } {
+    if child.detach() is .Err(e) {
+        let std.sys.IoDetachError { child: still, .. } = move e
+        let _ = still.wait() catch { std.sys.IoError { .. } => std.sys.Exit.Unknown }
+    }
+}
+
+/// Starts the version just put in place and waits for its window. False if it closes without one, or takes longer than
+/// `patience` until its program runs, or twice that from there.
+fn Home.opens(h: Home, key: str, patience: u64) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let child = h.start() catch { std.sys.IoError { .. } => return false }
+    let (since, begun) = (std.perf.now_ns(), false)
+    loop {
+        let gone = (child.wait_within(200_000_000) catch { std.sys.IoError { .. } => .Some(.Unknown) }) is .Some(_)
+        if !exists(h.note("trial")) {
+            let_go(move child)
+            return true
+        }
+        if !begun && h.said("trial") != key {
+            begun = true
+            since = std.perf.now_ns()
+        }
+        if gone || std.perf.now_ns() - since > (if begun { patience * 2 } else { patience }) {
+            child.abort()
+            return false
+        }
+    }
+}
+
+/// The last thing the old game does, with its window closed and everything saved: the new version takes its place and
+/// starts. If that opens no window, the old one comes back. `hold` is the lock that says no other game is open.
+fn Home.hand_over(h: Home, key: str, hold: i32, patience: u64) needs { std.sys.Fs, std.sys.Process } {
+    h.tidy_old()
+    // With something still there `settle` would take it for this version. Without the note nobody could tell whether the
+    // new one runs.
+    let swapped = !any_there(["${p.0}.old" for p in h.parts()]) && h.say("trial", key) && swap(h.parts())
+    let_loose(hold)
+    if swapped {
+        h.unsay("ready")
+        if h.opens(key, patience) { return }
+        let _ = h.say("trial", key)
+        swap_back(h.parts())
+    } else if !any_there(["${p.0}.old" for p in h.parts()]) {
+        // Else `settle` still has to end it.
+        h.unsay("trial")
+    }
+    try { let_go(h.start()?) } catch { std.sys.IoError { .. } => {} }
+}
+
+/// Tells the version before this one, which still waits, that this one has its window.
+/// False if no update led here.
+fn Home.arrived(h: Home, ours: str) -> bool needs { std.sys.Fs } {
+    if !h.said("trial").starts_with("$ours ") { return false }
+    for n in ["trial", "held"] { h.unsay(n) }
+    true
+}
+
+/// Ends an update that worked: the number in the list of installed programs, and the old version goes.
+fn Home.clean(h: Home, ours: str, halt: std.sync.Atomic<bool>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    if std.os.target() is .Windows && exists("${h.game}/Blood.exe.old") {
+        // The game had another name up to 0.3.0. Its entry in the start menu keeps that, because the uninstaller from then only removes that one.
+        for (name, value) in [("DisplayVersion", ours.clone()), ("DisplayName", "OathBlood")] {
+            let _ = ran(command_of("${folder_of(h.curl)}/reg.exe", ["add", "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Blood-game", "/v", name.clone(), "/d", value.clone(), "/f"]), halt)
+        }
+    }
+    // The old program ends a moment after this one has its window. Until then Windows doesn't let it be removed.
+    for _ in 0..50 {
+        h.tidy_old()
+        if exists(h.note("trial")) || halt.load(.Relaxed) || !any_there(["${p.0}.old" for p in h.parts()]) { return }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+}
+
+/// Looks for a newer version. Nothing is downloaded.
+fn Home.look(h: Home, ours: str, halt: std.sync.Atomic<bool>) -> Update needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    h.clean(ours, halt)
+    // Without an answer everything stays as it is, for the next time.
+    let text = h.ask(halt) ?? return .None
+    let .Some(found) = offered(text, h.from, system(), ours) else {
+        h.tidy_new("")
+        // `failed` is from 0.2.1 and before.
+        for n in ["failed", "held"] { h.unsay(n) }
+        return .None
+    }
+    let small: Option<Package> = if found.small is .Some(s) { .Some(Package { file: h.note("patch"), ..s.clone() }) } else { .None }
+    let o = Release { version: found.version, full: Package { file: h.file.clone(), ..found.full }, small }
+    // Half a download, from a game that was killed.
+    for p in [o.full.clone(), o.package()] { if !p.whole() { clear_away(p.file) } }
+    let held = h.said("held") == o.key()
+    // Also shows whether the game may write here at all. A full disk is another matter, which may pass.
+    let shut = !h.say("held", "") && h.room(SPARE, halt)
+    h.unsay("held")
+    if h.said("trial").starts_with(o.key()) {
+        h.tidy_new("")
+        return .ByHand { version: o.version, tried: true }
+    }
+    if shut { return .ByHand { version: o.version, tried: false } }
+    .Offered { o, why: if held { IN_USE.clone() } else { "" } }
+}
+
+/// Gets the version that the player said yes to.
+fn Home.update(h: Home, o: Release, halt: std.sync.Atomic<bool>) -> Update needs { std.sys.Fs, std.sys.Process } {
+    // Two open games may both hear yes. The second would write into what the first one is making.
+    let mine = if o.small is .Some(_) { take(o.package().file) ?? return .Offered { o: o.clone(), why: IN_USE.clone() } } else { -1 }
+    defer let_loose(mine)
+    let why = h.fetch(o, halt)
+    if why.is_empty() { return .Ready { o: o.clone() } }
+    // A whole download stays for the next try. One that was stopped while it was checked isn't wrong.
+    let bad = (why == WRONG || why == NO_FIT) && !halt.load(.Relaxed)
+    let p = o.package()
+    h.tidy_new(if p.whole() && !bad { p.file } else { "" })
+    // Then the whole package is the next offer, and only if the player wants it.
+    .Offered { o: if bad { Release { small: .None, ..o.clone() } } else { o.clone() }, why }
+}
+
+/// The worker for updates. It answers all but `Tidy`.
+fn Bench.herald(b: Bench, home: Option<Home>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let .Some(h) = home else { return }
+    loop {
+        let n = match b.errands.recv() catch { std.sync.ChannelClosed => return } {
+            .Tidy => {
+                h.clean(VERSION, b.halt)
+                continue
+            }
+            .Look => h.look(VERSION, b.halt)
+            .Fetch { o } => h.update(o, b.halt)
+        }
+        let _ = b.news.send(n)
+    }
+}
+
+/// Whether no other game is open here, and then none can open until this one lets go.
+fn App.only_one(mut a: App) -> bool needs { std.sys.Fs } {
+    let .Some(h) = a.home.clone() else { return false }
+    let_loose(a.hold)
+    a.hold = h.hold(.ExclusiveNonBlocking)
+    if a.hold >= 0 { return true }
+    a.hold = h.hold(.SharedNonBlocking)
+    false
+}
+
+/// Back to the plain question.
+fn App.offer_again(mut a: App) {
+    let o = match a.update { .Offered { o, .. } | .Loading { o, .. } | .Ready { o } => o.clone(), _ => return }
+    a.update = .Offered { o, why: "" }
+}
+
+/// Takes in what the worker says.
+fn App.hear_of_update(mut a: App) needs { Workshop } {
+    let n = Workshop.news() ?? return
+    // The late answer to a look. A download only ends as ready or with what went wrong.
+    if a.update is .Loading { .. } && (n is .None | .ByHand { .. } || n is .Offered { why, .. } && why.is_empty()) { return }
+    // The player stopped it, whatever came of it meanwhile.
+    if a.update is .Loading { stopping: true, .. } {
+        a.offer_again()
+        a.popup = .None
+        return
+    }
+    if n is .None {
+        // Nothing newer is only said to whoever asked, and doesn't take away the word of the last one.
+        if a.update is .Looking {
+            a.update = .None
+            a.notice = "No newer version was found, or the server didn't answer."
+        }
+        return
+    }
+    a.update = n
+}
+
+/// The version that isn't here yet, if there is one.
+fn App.newer_version(a: App) -> str {
+    match a.update {
+        .Offered { o, .. } | .Loading { o, .. } | .Ready { o } => o.version.clone()
+        .ByHand { version, .. } => version.clone()
+        _ => ""
+    }
+}
+
+/// What the title says about updates: a line beside the version, which begins at `left`, and after one a plate that
+/// ends at `right`. Asks once by itself, as soon as nothing else is open.
+fn App.update_note(mut a: App, left: i32, right: i32, y: i32) needs { raylib.RL, Lettering } {
+    if a.update is .Updated {
+        let words = "Updated to $VERSION"
+        let at = Area { x: right - width(words, 20) - 16, y, w: width(words, 20) + 28, h: 46 }
+        backing(at)
+        text(words, at.x + 14, at.y + 12, 20, PAPER)
+        if touched(at).1 || a.now > 10.0 { a.update = .None }
+        return
+    }
+    let words = if a.update is .Looking { "Looking for a new version" } else if a.newer_version().is_empty() { return } else { "Version ${a.newer_version()} is available" }
+    let at = Area { x: left + 140, y: Lettering.sheet().h - 28, w: width(words, 16), h: 24 }
+    let (over, hit) = if a.update is .Looking { (false, false) } else { touched(at) }
+    text(words, at.x, at.y + 4, 16, if over { PAPER } else if a.update is .Looking { DIM } else { GOLD })
+    if hit || !a.asked && !(a.update is .Looking) && a.popup is .None && Lettering.sheet().awake {
+        a.asked = true
+        a.popup = .Update
+    }
+}
+
+/// For whoever couldn't join a friend because the versions differ: the way to the question on the title.
+fn App.update_button(mut a: App, at: Area) needs { raylib.RL, Lettering, Workshop } {
+    if a.home is .None || a.barred || !online.outdated(a.notice) { return }
+    if !button(at, "Look for a new version", false, true) { return }
+    a.notice = ""
+    a.asked = false
+    if a.newer_version().is_empty() {
+        a.update = .Looking
+        Workshop.update(.Look)
+    }
+    a.go(.Menu)
+}
+
+/// Closes the game for the version that is ready, unless another one is open. Looks again every two seconds.
+fn App.try_restart(mut a: App) needs { std.sys.Fs } {
+    let (.Ready { o }, .Some(h)) = (a.update.clone(), a.home.clone()) else { return }
+    if a.now < a.again { return }
+    a.again = a.now + 2.0
+    if !a.only_one() { return }
+    // Without this note the next launch couldn't say that it went wrong.
+    if !h.say("held", o.key()) {
+        a.update = .Offered { o, why: SHUT.clone() }
+        return
+    }
+    a.restart = o.key()
+    a.quit = true
+}
+
+/// Asks whether to update, says what went wrong, and shows how it goes. Until that is over the menu stays locked.
+fn App.ask_update(mut a: App, mut kit: Kit) -> bool needs { raylib.RL, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    a.try_restart()
+    curtain()
+    let room = Lettering.sheet()
+    let middle = room.w / 2
+    let at = Area { x: middle - 320, y: room.h / 2 - 150, w: 640, h: 300 }
+    parchment(at)
+    let version = a.newer_version()
+    let low = at.y + at.h - 96
+    let (name, words) = match a.update {
+        .Offered { o, why } => if why.is_empty() {
+            let waits = a.waiting is .Some(_) || a.waiting_match() is .Some(_)
+            ("Version $version is available", "Would you like to update?\nIt is a download of ${megabytes(o.package().size)} MB, and the game restarts when it is done.${if waits { "\nYour unfinished match may not open in the new version." } else { "" }}")
+        } else { ("The update didn't work", "$why, so your game is as it was.${if why == NO_FIT || why == WRONG { "\nThe whole game is a download of ${megabytes(o.full.size)} MB." } else { "" }}") }
+        .ByHand { tried: true, .. } => ("The update didn't work", "Version $version didn't open, so your old version is back. You can also get the new one at dotjberg.com/blood")
+        .ByHand { .. } => ("Version $version is available", "This game can't update itself. Get the new version at dotjberg.com/blood")
+        .Loading { o, stopping } => {
+            let p = o.package()
+            let have = try { std.sys.Fs.stat(p.file)?.len } catch { std.sys.IoError { .. } => 0 }
+            let share = std.num.min(have.to_f32() / std.num.max(p.size, 1).to_f32(), 1.0)
+            let bar = Area { x: at.x + 70, y: at.y + 144, w: at.w - 140, h: 14 }
+            fill(bar, rgb(0x2a2420))
+            fill(Area { w: (bar.w.to_f32() * share).to_i32(), ..bar }, rgb(BLOOD))
+            ("Updating to $version", if stopping { "Stopping" } else if have < p.size { "${megabytes(have)} of ${megabytes(p.size)} MB" } else { "Checking and installing" })
+        }
+        .Ready { .. } => ("Updating to $version", if a.quit { "Restarting" } else { "Close the other open OathBlood, then this one restarts." })
+        _ => return true
+    }
+    carve_centred(name, middle, at.y + 44, 38, SEPIA)
+    let below = at.y + 102
+    for part in words.split("\n") { below = wrapped_centred(part, middle, below, 520, 20, SEPIA) }
+    if a.update is .Loading { .. } | .Ready { .. } {
+        kit.back = false
+        let stopping = a.update is .Loading { stopping: true, .. }
+        if !button(Area { x: middle - 80, y: low + 8, w: 160, h: 42 }, "Cancel", false, !stopping && !a.quit) { return false }
+        let .Loading { o, .. } = a.update.clone() else {
+            a.offer_again()
+            return true
+        }
+        a.update = .Loading { o, stopping: true }
+        Workshop.leave_update()
+        return false
+    }
+    let .Offered { o, why } = a.update.clone() else { return button(Area { x: middle - 120, y: low, w: 240, h: 56 }, "Close", false, true) }
+    if big_button(Area { x: middle - 250, y: low, w: 240, h: 56 }, if why.is_empty() { "Yes" } else { "Try again" }, "", true, 0.0) {
+        Workshop.update(.Fetch { o: o.clone() })
+        a.update = .Loading { o, stopping: false }
+        return false
+    }
+    let no = button(Area { x: middle + 10, y: low, w: 240, h: 56 }, if why.is_empty() { "No" } else { "Close" }, false, true) || kit.back
+    // Said once. The next time it is the question again.
+    if no { a.offer_again() }
+    no
+}
+
+fn megabytes(bytes: u64) -> u64 { (bytes + 999_999) / 1_000_000 }
+
+test "a version is newer by its numbers, not its letters" {
+    assert newer("0.2.0", "0.1.4") && newer("0.1.10", "0.1.9") && newer("1.0.0", "0.9.9") && newer("0.1.5", "0.1.4")
+    assert !newer("0.1.4", "0.1.4") && !newer("0.1.3", "0.1.4") && !newer("0.1.9", "0.1.10")
+    assert !newer("", "0.1.4") && !newer("0.2", "0.1.4") && !newer("v0.2.0", "0.1.4") && !newer("0.2.0-rc", "0.1.4") && !newer("9999999.0.0", "0.1.4") && !newer("0.-2.0", "0.1.4")
+}
+
+test "the code and the package name the same version" {
+    provide { std.sys.Host } {
+        let package = std.sys.Fs.read_text("game/package.blood")?
+        assert package.contains("version: \"$VERSION\"")
+    }
+}
+
+const SUM: str = "0e45cf151abeb1e4ef938702ef65f0a53af680ab87bc3df58dceed8cec654ec5"
+
+test "an update is offered for this system, and only when it is newer" {
+    let file = "version 0.2.0\nlinux ${RELEASES}download/v0.2.0/Blood.AppImage $SUM 580213240\r\nwindows ${RELEASES}download/v0.2.0/Blood-Setup.exe $SUM 604728674\n\n"
+    let o = offered(file, RELEASES, "windows", "0.1.4") ?? Release { version: "", full: Package { url: "", sum: "", size: 0 } }
+    assert (o.version, o.full.url, o.full.sum, o.full.size) == ("0.2.0", "${RELEASES}download/v0.2.0/Blood-Setup.exe", SUM, 604728674)
+    assert offered(file, RELEASES, "linux", "0.1.4") is .Some(_)
+    assert offered(file, RELEASES, "mac", "0.1.4") is .None
+    assert offered(file, RELEASES, "linux", "0.2.0") is .None && offered(file, RELEASES, "linux", "0.3.0") is .None
+    assert offered("", RELEASES, "linux", "0.1.4") is .None && offered("<html>Not Found</html>", RELEASES, "linux", "0.1.4") is .None
+}
+
+test "a small package is offered to exactly the version it is for" {
+    let line = "${RELEASES}download/v0.2.0/Blood-0.1.9-linux.patch $SUM 9"
+    let file = "version 0.2.0\nlinux ${RELEASES}download/v0.2.0/Blood.AppImage $SUM 580213240\nlinux-from 0.1.9 $line\nwindows-from 0.1.8 $line\n"
+    for (ours, size) in [("0.1.9", 9u64), ("0.1.8", 580213240), ("0.1.10", 580213240)] {
+        assert offered(file, RELEASES, "linux", ours) is .Some(o) && o.package().size == size && o.full.size == 580213240
+    }
+    // One that isn't in order counts as none.
+    for wrong in [line.replace("github", "example"), line.replace("0/Blood", "0/../Blood"), line.replace(" 9", " x"), "$line 9"] {
+        assert offered(file.replace("0.1.9 $line", "0.1.9 $wrong"), RELEASES, "linux", "0.1.9") is .Some(o) && o.small is .None
+    }
+}
+
+test "an address anywhere else is refused" {
+    let good = "linux ${RELEASES}download/v0.2.0/Blood.AppImage $SUM 9"
+    assert offered("version 0.2.0\n$good", RELEASES, "linux", "0.1.4") is .Some(_)
+    let elsewhere = [
+        "https://example.com/Blood.AppImage", "http://github.com/DotJberg/blood-game-releases/releases/download/v0.2.0/Blood.AppImage"
+        "https://github.com/Someone/blood-game-releases/releases/download/v0.2.0/Blood.AppImage", "${RELEASES}download/v0.2.0/../../../../Other/thing/Blood.AppImage"
+        "${RELEASES}download/v0.2.0/a/Blood.AppImage", "${RELEASES}download/v0.2.0/Blood.AppImage?x=https://example.com", "${RELEASES}download/v0.2.0/x@example.com"
+        "${RELEASES}download/v0.1.9/Blood.AppImage", "${RELEASES}download/v0.2.0/", "https://github.com.example.com/DotJberg/blood-game-releases/releases/download/v0.2.0/Blood.AppImage"
+    ]
+    for address in elsewhere {
+        assert offered("version 0.2.0\nlinux $address $SUM 9", RELEASES, "linux", "0.1.4") is .None
+    }
+    // Without a version first, with a sum or a size that isn't one, or with a word too many.
+    assert offered(good, RELEASES, "linux", "0.1.4") is .None && offered("$good\nversion 0.2.0", RELEASES, "linux", "0.1.4") is .None
+    for end in ["abc 9", "${SUM[..63]}/ 9", "$SUM much", "$SUM", "$SUM 9 more", "$SUM 0", "$SUM 100000000001", "$SUM 18446744073709551615"] {
+        assert offered("version 0.2.0\nlinux ${RELEASES}download/v0.2.0/Blood.AppImage $end", RELEASES, "linux", "0.1.4") is .None
+    }
+}
+
+test "lines that this version of the game doesn't know don't keep it from its update" {
+    let good = "linux ${RELEASES}download/v0.2.0/Blood.AppImage $SUM 9"
+    for line in ["linux-program ${RELEASES}download/v0.2.0/Blood-Program $SUM 9 0.1.9", "mac https://example.com/x $SUM 9", "windows", "a few words more than that, and no address", "# note"] {
+        for file in ["version 0.2.0\n$line\n$good", "version 0.2.0\n$good\n$line", "$line\nversion 0.2.0\n$good"] {
+            let o = offered(file, RELEASES, "linux", "0.1.4") ?? Release { version: "", full: Package { url: "", sum: "", size: 0 } }
+            assert (o.version, o.full.sum, o.full.size) == ("0.2.0", SUM, 9)
+        }
+    }
+}
+
+test "another program's AppImage is never taken for the game's" {
+    assert from_image("/tmp/.mount_Blood.1/blood-game", "/tmp/.mount_Blood.1")
+    assert !from_image("/home/me/blood/build/blood-game", "/tmp/.mount_Editor.1") && !from_image("/tmp/.mount_Blood.12/blood-game", "/tmp/.mount_Blood.1") && !from_image("/home/me/blood-game", "")
+}
+
+test "updates come from the releases, or for a trial from this computer, and from nowhere else" {
+    provide { std.sys.Host, std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_UPDATE_TEST", "http://127.0.0.1:8123/")?) } { assert source() == "http://127.0.0.1:8123/" }
+    for other in ["https://example.com/", "http://127.0.0.1:80@example.com/", "http://127.0.0.1:8123/x/", "http://127.0.0.1.example.com/", "http://127.0.0.1:8123", "http://192.168.1.5:80/", ""] {
+        provide { std.sys.Host, std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_UPDATE_TEST", other)?) } { assert source() == RELEASES }
+    }
+}
+
+/// A game of one file in a new folder, as on Linux, with a curl that takes its files from `rel` there and counts how
+/// often it fetches a package.
+fn trial_home() -> Home needs { std.sys.Fs, std.sys.Env, std.sys.Random, std.sys.Process, std.sys.Clock } fails { std.sys.IoError } {
+    let dir = std.r#test.TempDir.with_prefix("update")?.keep()
+    std.sys.Fs.make_dir_all("$dir/rel")?
+    put("$dir/curl", "#!/bin/sh\nfor a; do [ \"$$b\" = -o ] && to=$$a; b=$$a; done\ncase $$b in *update.txt) ;; *) echo x >> $dir/fetched;; esac\ncp \"$dir/rel/$${b##*/}\" \"$$to\"\n")?
+    let _ = ran(command_of("chmod", ["+x", "$dir/curl"]), std.sync.Atomic.new(false))
+    put("$dir/game", "old")?
+    Home { from: RELEASES.clone(), game: "$dir/game", file: "$dir/game.new", list: "$dir/list", curl: "$dir/curl" }
+}
+
+fn put(path: str, words: str) needs { std.sys.Fs } fails { std.sys.IoError } { std.sys.Fs.write_atomic(path, std.bytes.of_str(words).view_of())? }
+
+fn read(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" } }
+
+/// Publishes `words` as version 9.0.0 there, under a sum that is right or not. Returns its key.
+fn publish(h: Home, words: str, fair: bool) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let rel = "${folder_of(h.game)}/rel"
+    let sum = if fair { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(words).view_of())) } else { SUM.clone() }
+    put("$rel/Blood.AppImage", words)?
+    put("$rel/update.txt", "version 9.0.0\nlinux ${RELEASES}download/v9.0.0/Blood.AppImage $sum ${words.len()}\n")?
+    "9.0.0 $sum"
+}
+
+/// What an answer of the worker means, and how many packages were fetched here so far.
+fn outcome(h: Home, n: Update) -> (str, u64) needs { std.sys.Fs } {
+    let word = match n {
+        .None | .Looking | .Loading { .. } | .Updated => "none"
+        .Offered { why, .. } => if why.is_empty() { "offered" } else if why == IN_USE { "held" } else { "failed" }
+        .Ready { .. } => "ready"
+        .ByHand { tried, .. } => if tried { "tried" } else { "by hand" }
+    }
+    (word.clone(), read("${folder_of(h.game)}/fetched").len() / 2)
+}
+
+/// One launch where the player says no, or isn't asked.
+fn launch(h: Home) -> (str, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { outcome(h, h.look("0.1.4", std.sync.Atomic.new(false))) }
+
+/// One launch where the player says yes.
+fn accept(h: Home) -> (str, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    let halt = std.sync.Atomic.new(false)
+    let n = h.look("0.1.4", halt)
+    if n is .Offered { o, .. } { return outcome(h, h.update(o, halt)) }
+    outcome(h, n)
+}
+
+fn on_linux() -> bool { std.os.target() is .Linux }
+
+test "nothing is downloaded before a yes, and then once, however often it takes to put it in place" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let h = trial_home()?
+            let key = publish(h, "new", true)?
+            for _ in 0..2 { assert launch(h) == ("offered", 0) && !exists(h.file) && !exists(h.note("ready")) && !exists(h.note("held")) }
+            assert accept(h) == ("ready", 1) && h.said("ready") == key
+            assert launch(h) == ("offered", 1) && accept(h) == ("ready", 1) && read(h.game) == "old" && read(h.file) == "new"
+            // No answer changes nothing.
+            std.sys.Fs.rename("${folder_of(h.game)}/rel", "${folder_of(h.game)}/away")?
+            assert launch(h) == ("none", 1) && h.said("ready") == key && exists(h.file)
+            std.sys.Fs.rename("${folder_of(h.game)}/away", "${folder_of(h.game)}/rel")?
+            // Without its note what lies there isn't ready. It is looked at, and is whole.
+            h.unsay("ready")
+            assert accept(h) == ("ready", 1)
+            // Half of it isn't, whatever its size.
+            h.unsay("ready")
+            put(h.file, "nee")?
+            assert accept(h) == ("ready", 2) && read(h.file) == "new"
+            // What a killed game left of a download goes at the next launch.
+            h.unsay("ready")
+            put(h.file, "ne")?
+            assert launch(h) == ("offered", 2) && !exists(h.file)
+            // Nor is one ready whose file is gone, whatever its note says.
+            assert h.say("ready", key) && accept(h) == ("ready", 3) && read(h.file) == "new"
+            // Another package under the same number is another version.
+            let _ = publish(h, "newer", true)?
+            assert accept(h) == ("ready", 4) && read(h.file) == "newer"
+            // Nothing newer any more: all of it goes.
+            put("${folder_of(h.game)}/rel/update.txt", "version 0.1.4\n")?
+            assert launch(h) == ("none", 4) && !exists(h.file) && !exists(h.note("ready")) && read(h.game) == "old"
+        }
+    }
+}
+
+test "a package that is right is never given up when unpacking it fails, nor downloaded again" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            // `chmod` stands for the unpacking on all three systems. It fails as often as `bad` has lines.
+            let h = trial_home()?
+            let dir = folder_of(h.game)
+            put("$dir/chmod", "#!/bin/sh\n[ -s $dir/bad ] || exec chmod \"$$@\"\nsed -i 1d $dir/bad\nexit 1\n")?
+            let _ = ran(command_of("chmod", ["+x", "$dir/chmod"]), std.sync.Atomic.new(false))
+            let torn = Home { chmod: "$dir/chmod", ..h }
+            let key = publish(torn, "new", true)?
+            put("$dir/bad", "x\nx\nx\nx\n")?
+            for _ in 0..2 { assert accept(torn) == ("failed", 1) && read(torn.file) == "new" }
+            assert accept(torn) == ("ready", 1) && torn.said("ready") == key
+            // A single failure is made good at the same launch.
+            torn.unsay("ready")
+            put("$dir/bad", "x\n")?
+            assert accept(torn) == ("ready", 1)
+        }
+    }
+}
+
+test "on the Mac an image that an earlier start left open is closed first, and nobody else's" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let dir = std.r#test.TempDir.with_prefix("mac")?.keep()
+            for d in ["bin", "gone", "my apps", "image/Blood.app"] { std.sys.Fs.make_dir_all("$dir/$d")? }
+            let file = "$dir/my apps/Blood.app.dmg"
+            put(file, "package")?
+            put("$dir/image/Blood.app/program", "new")?
+            // Two images are open, the player's own first. As on a Mac, one that is open can't be opened again.
+            put("$dir/disk4", "/Users/me/Blood.app.dmg")?
+            put("$dir/disk7", std.sys.Fs.resolve(file)?)?
+            put("$dir/show", "[ -f $$1 ] || exit 0\necho ================\necho \"image-path      : $$(cat $$1)\"\nprintf '/dev/%s\\tGUID_partition_scheme\\t\\n/dev/%ss1\\tApple_HFS\\t/Volumes/Blood\\n' $$1 $$1\n")?
+            put("$dir/bin/hdiutil", "#!/bin/sh\ncd $dir\necho \"$$*\" >> calls\nfor a; do m=$$b; b=$$a; done\ncase $$1 in\ninfo) echo 'framework       : 671'; sh show disk4; sh show disk7;;\nattach) [ ! -f disk7 ] || exit 1; cp -r image/. \"$$m\"; echo x > disk7;;\ndetach) case $$b in /dev/*) mv $${b#/dev/} gone/;; *) mv disk7 gone/;; esac;;\nesac\n")?
+            put("$dir/bin/ditto", "#!/bin/sh\nmkdir -p \"$$2\" && cp -r \"$$1/.\" \"$$2\"\n")?
+            for (name, script) in [("close", MAC_CLOSE), ("unpack", MAC_UNPACK)] { put("$dir/$name", "PATH=$dir/bin:$$PATH\n$script\n")? }
+            let halt = std.sync.Atomic.new(false)
+            let _ = ran(command_of("chmod", ["+x", "$dir/bin/hdiutil", "$dir/bin/ditto"]), halt)
+            let _ = ran(command_of("/bin/sh", ["$dir/close", file.clone()]), halt)
+            assert exists("$dir/disk4") && !exists("$dir/disk7") && !read("$dir/calls").contains("disk4")
+            assert ran(command_of("/bin/sh", ["$dir/unpack", file.clone(), "$dir/my apps/Blood.app.new"]), halt)
+            assert read("$dir/my apps/Blood.app.new/program") == "new" && !exists("$dir/disk7")
+        }
+    }
+}
+
+test "a package that is wrong never takes the game's place, and one that was put right does" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let h = trial_home()?
+            let _ = publish(h, "bad", false)?
+            for n in 1..3u64 { assert accept(h) == ("failed", n) && !exists(h.file) && !exists(h.note("ready")) && read(h.game) == "old" }
+            let _ = publish(h, "good", true)?
+            assert accept(h) == ("ready", 3)
+            // A download that doesn't come leaves nothing behind.
+            let cut = trial_home()?
+            let _ = publish(cut, "new", true)?
+            std.sys.Fs.remove("${folder_of(cut.game)}/rel/Blood.AppImage")?
+            assert accept(cut) == ("failed", 1) && accept(cut) == ("failed", 2) && launch(cut) == ("offered", 2) && !exists(cut.file)
+        }
+    }
+}
+
+test "a download that is stopped halfway goes, and one that is whole stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        if on_linux() {
+            let h = trial_home()?
+            let _ = publish(h, "new", true)?
+            let dir = folder_of(h.game)
+            let halt = std.sync.Atomic.new(false)
+            let .Offered { o, .. } = h.look("0.1.4", halt) else { assert false; return }
+            // Half of it comes, then the line is slow.
+            put("$dir/slow", "#!/bin/sh\nprintf ne > ${h.file}\nexec sleep 60\n")?
+            let _ = ran(command_of("chmod", ["+x", "$dir/slow"]), halt)
+            let slow = Home { curl: "$dir/slow", ..h.clone() }
+            scope {
+                let work = fork { outcome(slow, slow.update(o, halt)) }
+                for _ in 0..50 {
+                    if exists(h.file) { break }
+                    std.sys.Clock.sleep(std.time.millis(100))
+                }
+                assert read(h.file) == "ne"
+                halt.store(true, .Relaxed)
+                assert std.tasks.Task.join_ok(move work).0 == "failed"
+            }
+            assert !exists(h.file) && read(h.game) == "old"
+            // Stopped while it is checked: not taken for wrong, and not fetched again.
+            put(h.file, "new")?
+            let _ = h.update(o, halt)
+            assert read(h.file) == "new" && accept(h) == ("ready", 0)
+        }
+    }
+}
+
+test "a cancel wins over whatever the worker says after it, and a failure is said" {
+    provide { std.sys.Host } {
+        let a = load()?
+        let bench = Bench.new()
+        defer bench.release()
+        let o = Release { version: "9.0.0", full: Package { url: "", sum: SUM, size: 9 } }
+        provide { Workshop.Open(bench) } {
+            for late in [Update.Ready { o: o.clone() }, .Offered { o: o.clone(), why: WRONG }] {
+                a.popup = .Update
+                a.update = .Loading { o: o.clone(), stopping: true }
+                let _ = bench.news.try_send(late.clone())
+                a.hear_of_update()
+                assert a.popup is .None && a.update is .Offered { why, .. } && why.is_empty() && a.newer_version() == "9.0.0"
+            }
+            // The window stays open for this.
+            a.popup = .Update
+            a.update = .Loading { o: o.clone(), stopping: false }
+            let _ = bench.news.try_send(.Offered { o: o.clone(), why: CUT })
+            a.hear_of_update()
+            assert a.popup is .Update && a.update is .Offered { why, .. } && why == CUT
+            a.offer_again()
+            assert a.update is .Offered { why, .. } && why.is_empty()
+            // The late answer to a second look changes nothing.
+            a.update = .Loading { o: o.clone(), stopping: false }
+            for late in [Update.None, .Offered { o: o.clone(), why: "" }, .ByHand { version: "9.0.0", tried: false }] {
+                let _ = bench.news.try_send(late.clone())
+                a.hear_of_update()
+                assert a.update is .Loading { .. }
+            }
+            // That there is nothing newer is said to whoever asked, and to nobody else.
+            for (before, says) in [(Update.Updated, false), (.None, false), (.Looking, true)] {
+                a.notice = ""
+                a.update = before.clone()
+                let _ = bench.news.try_send(.None)
+                a.hear_of_update()
+                assert a.notice.is_empty() != says && !(a.update is .Looking)
+            }
+        }
+    }
+}
+
+test "a new try after a cancel isn't stopped by it" {
+    let bench = Bench.new()
+    defer bench.release()
+    provide { Workshop.Open(bench) } {
+        Workshop.leave_update()
+        assert bench.halt.load(.Relaxed)
+        Workshop.update(.Look)
+        assert !bench.halt.load(.Relaxed) && bench.errands.try_recv() is .Ok(_)
+    }
+}
+
+test "a small package makes the new version, and one that doesn't fit leads to the question about the whole one" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let words = "the old one, renewed"
+            // Fits, is another file than published, was made for another old version, makes something else, or can't be read.
+            for case in ["good", "wrong", "changed", "other", "noise"] {
+                let h = trial_home()?
+                let dir = folder_of(h.game)
+                put(h.game, if case == "changed" { "the odd one" } else { "the old one" })?
+                let key = publish(h, words, true)?
+                let made = if case == "other" { "the old one, removed" } else { words }
+                put_patch("$dir/rel/x.patch", "file x 20 ${hash_of(made)} .\nold 0 11 .\nnew 9\n", "${made[11..]}")?
+                if case == "noise" { put("$dir/rel/x.patch", "nothing to be read here")? }
+                let patch = read("$dir/rel/x.patch")
+                put("$dir/rel/update.txt", "${read("$dir/rel/update.txt")}linux-from 0.1.4 ${RELEASES}download/v9.0.0/x.patch ${if case == "wrong" { SUM.clone() } else { hash_of(patch) }} ${patch.len()}\n")?
+                let halt = std.sync.Atomic.new(false)
+                let .Offered { o, .. } = h.look("0.1.4", halt) else { assert false; return }
+                assert o.package().size == patch.len()
+                let n = h.update(o, halt)
+                assert outcome(h, n) == (if case == "good" { "ready" } else { "failed" }, 1) && !exists(h.note("patch")) && read(h.game).starts_with("the o")
+                if n is .Offered { o: whole, .. } {
+                    assert !exists(h.file) && whole.small is .None && whole.package().size == 20
+                    assert outcome(h, h.update(whole, halt)) == ("ready", 2)
+                }
+                assert read(h.file) == words && h.said("ready") == key
+            }
+        }
+    }
+}
+
+test "of two open games only one makes the small update, and the other one touches nothing of it" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let h = trial_home()?
+            let dir = folder_of(h.game)
+            put(h.game, "the old one")?
+            let _ = publish(h, "the old one, renewed", true)?
+            put_patch("$dir/rel/x.patch", "file x 20 ${hash_of("the old one, renewed")} .\nold 0 11 .\nnew 9\n", ", renewed")?
+            let patch = read("$dir/rel/x.patch")
+            put("$dir/rel/update.txt", "${read("$dir/rel/update.txt")}linux-from 0.1.4 ${RELEASES}download/v9.0.0/x.patch ${hash_of(patch)} ${patch.len()}\n")?
+            let halt = std.sync.Atomic.new(false)
+            let .Offered { o, .. } = h.look("0.1.4", halt) else { assert false; return }
+            put(h.note("patch"), "what the first one has")?
+            let first = take(h.note("patch")) ?? { assert false; return }
+            put(h.file, "half made")?
+            let n = h.update(o, halt)
+            assert outcome(h, n) == ("held", 0) && read(h.note("patch")) == "what the first one has" && read(h.file) == "half made"
+            let_loose(first)
+            // The offer stays the small one.
+            let .Offered { o: again, .. } = n else { assert false; return }
+            assert outcome(h, h.update(again, halt)) == ("ready", 1) && read(h.file) == "the old one, renewed" && !exists(h.note("patch"))
+        }
+    }
+}
+
+test "a disk without room for the update costs no download" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let h = trial_home()?
+            let _ = publish(h, "new", true)?
+            let halt = std.sync.Atomic.new(false)
+            let .Offered { o, .. } = h.look("0.1.4", halt) else { assert false; return }
+            for _ in 0..2 { assert outcome(h, h.update(Release { full: Package { size: 9_000_000_000_000_000_000, ..o.full.clone() }, ..o.clone() }, halt)) == ("failed", 0) && read(h.game) == "old" }
+            // With room it comes.
+            assert accept(h) == ("ready", 1)
+        }
+    }
+}
+
+test "a program that hangs is stopped when its time is up" {
+    provide { std.sys.Host } { if on_linux() { assert !ran(command_of("sleep", ["60"]), std.sync.Atomic.new(false), 300_000_000) } }
+}
+
+test "the old version goes also when it can't be removed at once" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let h = trial_home()?
+            // Held for half a second, as Windows holds a program that is just ending.
+            std.sys.Fs.make_dir_all("${h.game}.old/x")?
+            let _ = ran(command_of("chmod", ["a-w", "${h.game}.old"]), std.sync.Atomic.new(false))
+            let_go(std.sys.spawn_io(command_of("/bin/sh", ["-c", "sleep 0.5; chmod u+w \"$$1\"", "sh", "${h.game}.old"]), quiet())?)
+            h.clean("0.1.4", std.sync.Atomic.new(false))
+            assert !exists("${h.game}.old")
+        }
+    }
+}
+
+test "a folder that can't be written says so before anything is downloaded" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let h = trial_home()?
+            let _ = publish(h, "new", true)?
+            // Its folder is a file, so nothing can be beside the game. The list and curl are elsewhere.
+            let shut = Home { game: "${h.game}/game", file: "${h.game}/game.new", ..h }
+            assert launch(shut) == ("by hand", 0)
+        }
+    }
+}
+
+/// A new version for `h` as a script, ready to be put in place, and an old one that says when it starts again.
+fn staged(h: Home, script: str) -> str needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let key = "9.0.0 $SUM"
+    put(h.game, "#!/bin/sh\necho back > ${h.game}.back\n")?
+    put(h.file, "#!/bin/sh\n$script\n")?
+    let _ = ran(command_of("chmod", ["+x", h.game.clone(), h.file.clone()]), std.sync.Atomic.new(false))
+    let _ = h.say("ready", key)
+    key
+}
+
+/// Whether the old version was started again, within five seconds.
+fn came_back(h: Home) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    for _ in 0..50 {
+        if exists(h.note("back")) { return true }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    false
+}
+
+test "the old game goes when the new one has its window, and comes back when that never opens" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let good = trial_home()?
+            let key = staged(good, "rm ${good.game}.trial")?
+            assert good.say("held", key)
+            good.hand_over(key, good.hold(.ExclusiveNonBlocking), 5_000_000_000)
+            assert read(good.game).contains("rm ") && !exists(good.note("trial")) && !exists(good.note("ready")) && !exists(good.note("back"))
+            assert read("${good.game}.old").contains("back")
+            // It exits at once, or hangs, before its program runs or after. Then it isn't tried again.
+            for script in ["exit 1", "exec sleep 60", "echo 9.0.0 $SUM started > \"$$0.trial\"; exec sleep 60"] {
+                let h = trial_home()?
+                let key = staged(h, script)?
+                h.hand_over(key, -1, 1_000_000_000)
+                assert came_back(h) && read(h.game).contains("back") && h.said("trial") == key && !exists("${h.game}.old")
+                assert h.settle("0.1.4") && h.said("trial") == key && read(h.game).contains("back")
+                put("${folder_of(h.game)}/rel/update.txt", "version 9.0.0\nlinux ${RELEASES}download/v9.0.0/Blood.AppImage $SUM 9\n")?
+                assert launch(h) == ("tried", 0) && !exists("${h.game}.bad")
+            }
+        }
+    }
+}
+
+test "a change of versions that fails starts the old game, which says so once and downloads nothing again" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            let h = trial_home()?
+            let key = publish(h, "new", true)?
+            assert accept(h) == ("ready", 1)
+            put(h.game, "#!/bin/sh\necho back > ${h.game}.back\n")?
+            let _ = ran(command_of("chmod", ["+x", h.game.clone()]), std.sync.Atomic.new(false))
+            // Nothing can take the place of a folder that isn't empty and stands where the old game should go.
+            std.sys.Fs.make_dir_all("${h.game}.old/x")?
+            let _ = ran(command_of("chmod", ["a-w", "${h.game}.old"]), std.sync.Atomic.new(false))
+            assert h.say("held", key)
+            h.hand_over(key, -1, 1_000_000_000)
+            let _ = ran(command_of("chmod", ["u+w", "${h.game}.old"]), std.sync.Atomic.new(false))
+            assert came_back(h) && read(h.game).contains("back") && read(h.file) == "new" && !exists(h.note("trial"))
+            assert launch(h) == ("held", 1) && launch(h) == ("offered", 1) && accept(h) == ("ready", 1)
+        }
+    }
+}
+
+test "a change of versions that a power cut broke off is ended at the next start" {
+    provide { std.sys.Host } {
+        if on_linux() {
+            // On the one file there is here: between its two renames, before them, and in the middle of going back.
+            let h = trial_home()?
+            let _ = h.say("trial", "9.0.0 $SUM")
+            put(h.file, "new")?
+            // The new one is somehow started: it goes forward.
+            assert h.settle("9.0.0") && read(h.game) == "new" && read("${h.game}.old") == "old" && h.said("trial") == "9.0.0 $SUM started"
+            assert h.arrived("9.0.0") && !exists(h.note("trial")) && !h.arrived("9.0.0")
+            // The old one still starts while the new one opens: it runs from `.old` and changes nothing.
+            let _ = h.say("trial", "9.0.0 $SUM")
+            assert !h.settle("0.1.4") && read(h.game) == "new" && read("${h.game}.old") == "old" && h.said("trial") == "9.0.0 $SUM"
+            // Nothing had been moved yet, so nothing was tried.
+            swap_back(h.parts())
+            put(h.file, "new")?
+            assert h.settle("0.1.4") && read(h.game) == "old" && read(h.file) == "new" && !exists(h.note("trial"))
+            // Without a note there is nothing to do.
+            assert h.settle("0.1.4") && h.settle("9.0.0") && read(h.game) == "old" && read(h.file) == "new"
+        }
+    }
+}
+
+test "the parts of a game change place whole or not at all, and a change that broke off can be ended either way" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("swap")?.keep()
+        let parts: Vec<(str, str)> = [("$dir/Blood.exe", "$dir/new/Blood.exe"), ("$dir/data", "$dir/new/data")]
+        std.sys.Fs.make_dir_all("$dir/data")?
+        std.sys.Fs.make_dir_all("$dir/new")?
+        for (path, words) in [("Blood.exe", "old"), ("data/units.txt", "old"), ("new/Blood.exe", "new")] { put("$dir/$path", words)? }
+        // Half of the new one is missing.
+        assert !swap(parts) && read("$dir/Blood.exe") == "old"
+        std.sys.Fs.make_dir_all("$dir/new/data")?
+        put("$dir/new/data/units.txt", "new")?
+        // The data can't be moved, as when another program holds a file in it. The program is back, and the whole new
+        // version still waits, else it would be downloaded again.
+        std.sys.Fs.rename("$dir/data", "$dir/away")?
+        assert !swap(parts) && read("$dir/Blood.exe") == "old" && !exists("$dir/Blood.exe.old")
+        assert read("$dir/new/Blood.exe") == "new" && read("$dir/new/data/units.txt") == "new" && !exists("$dir/Blood.exe.bad")
+        std.sys.Fs.rename("$dir/away", "$dir/data")?
+        assert swap(parts) && read("$dir/Blood.exe") == "new" && read("$dir/data/units.txt") == "new"
+        swap_back(parts)
+        assert read("$dir/Blood.exe") == "old" && read("$dir/data/units.txt") == "old" && !exists("$dir/data.old") && read("$dir/data.bad/units.txt") == "new"
+        // A power cut after the program and before the data: `settle` on two parts, forwards.
+        std.sys.Fs.rename("$dir/Blood.exe", "$dir/Blood.exe.old")?
+        std.sys.Fs.rename("$dir/Blood.exe.bad", "$dir/Blood.exe")?
+        std.sys.Fs.rename("$dir/data.bad", "$dir/new/data")?
+        finish(parts)
+        assert read("$dir/Blood.exe") == "new" && read("$dir/data/units.txt") == "new" && read("$dir/data.old/units.txt") == "old"
+        // A power cut in the middle of going back: the program is back, the data not yet.
+        std.sys.Fs.rename("$dir/Blood.exe", "$dir/Blood.exe.bad")?
+        std.sys.Fs.rename("$dir/Blood.exe.old", "$dir/Blood.exe")?
+        swap_back(parts)
+        assert read("$dir/Blood.exe") == "old" && read("$dir/data/units.txt") == "old" && !exists("$dir/data.old")
+    }
+}
+
+test "every open game holds the lock, and only one that is alone gets it whole" {
+    provide { std.sys.Host } {
+        let h = trial_home()?
+        if on_linux() {
+            let (one, two) = (h.hold(.SharedNonBlocking), h.hold(.SharedNonBlocking))
+            assert one >= 0 && two >= 0 && h.hold(.ExclusiveNonBlocking) == -1
+            let_loose(one)
+            assert h.hold(.ExclusiveNonBlocking) == -1
+            let_loose(two)
+            let alone = h.hold(.ExclusiveNonBlocking)
+            assert alone >= 0 && h.hold(.SharedNonBlocking) == -1
+            let_loose(alone)
+        }
+    }
+}

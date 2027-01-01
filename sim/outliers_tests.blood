@@ -1,0 +1,102 @@
+namespace sim.outliers
+
+const UNITS: str = """
+    foot   x infantry 100 5 20 0 - light 4 foot blade 10 1-1 5 -
+    tower  x infantry 100 5 20 2 - light 4 foot blade 10 1-1 5 swim
+    pick   x infantry 100 5 20 0 - light 4 foot blade 10 1-1 5 pierce,swim
+    ogre   x infantry 90  5 20 0 - light 6 foot blade 30x2 1-1 5 -
+    runner x ranged   100 5 20 0 - light 9 foot arrow 10 2-4 9 -
+    fox    x infantry 100 5 20 0 - light 6 foot blade 10 1-1 5 nimble
+    hawk   x cavalry  100 5 20 0 - flyer 8 fly  blade 10 1-1 5 swoop
+    """
+const TABLE: str = """
+    blade 100 100 100 100 100 100 10
+    spear 100 100 200 100 100 100 10
+    arrow 100 100 100 100 100 100 0
+    siege 100 100 100 100 0 100 120
+    magic 100 100 100 100 100 100 10
+    """
+
+fn small_book() -> rules.Book fails { rules.BadData } { rules.Book { units: rules.parse_units(UNITS)?, matchups: rules.parse_matchups(TABLE)? } }
+
+fn Log.mean(l: Log, key: str) -> f64 { if l.at.lookup(key) is .Some(i) { l.rows[i].sum / l.rows[i].n.to_f64() } else { -1.0 } }
+
+test "numbers of several parts add up, and the examples of the most and the least stay" {
+    let (a, b) = (Log {}, Log {})
+    a.note("x", 3.0, Place { game: 1, round: 2 })
+    b.note("x", 7.0, Place { game: 4, round: 5 })
+    b.note("y", 1.0, Place {})
+    a.join(b)
+    assert a.text() == "x\t2\t10.0000\t58.0000\t7.0000\t4\t5\t3.0000\t1\t2\ny\t1\t1.0000\t1.0000\t1.0000\t0\t0\t1.0000\t0\t0\n"
+}
+
+test "an ability matters where taking it away changes what the order did" {
+    let book = small_book()?
+    let m = rules.Match.new(field(0)?, book, rules.Setup { goal: .Rout, armies: [[2], [1]], teams: [0, 1], seed: 1, bowl: 0 })
+    let times: u64 = 0
+    while !m.over {
+        let was = m.clone()
+        run_at(mut m)?
+        // The same order again on a copy does the same, or nothing here could be measured.
+        assert !matters(was, m, 0, rules.SWIM)
+        assert !matters(was, m, 2, rules.SWIM)
+        let blow = m.events.any({ e => e is .Hit { by, .. } && was.stats[was.squads[by].kind].has(rules.PIERCE) })
+        // The last blow may fell with it or without.
+        let mattered = matters(was, m, 2, rules.PIERCE)
+        assert blow || !mattered
+        if mattered { times += 1 }
+        m.events.clear()
+    }
+    assert times > 0
+}
+
+/// Both sides walk at each other and strike.
+fn run_at(mut m: rules.Match) fails { rules.Illegal } {
+    let me = m.turn
+    let i = m.squads.find_index({ s => s.owner == me && s.hp > 0 && !s.done }) ?? return m.end_turn()
+    let foe = m.squads.find_index({ s => s.owner != me && s.hp > 0 }) ?? return m.end_turn()
+    let known = m.known_to(m.team_of(i))
+    let best = m.squads[i].at
+    for s in stops(m, i, known) { if s.steps_to(m.squads[foe].at) < best.steps_to(m.squads[foe].at) { best = s } }
+    m.act(i, best, if m.can_attack(i, best, .Squad(foe), known) { .Some(.Squad(foe)) } else { .None })?
+}
+
+test "alone, a fast archer is never touched by one on foot, and two alike hurt each other" {
+    provide { std.sys.Host } {
+        let book = small_book()?
+        let clean = duel_alone(field(0)?, book, 4, [0], true, 3.0, 1, false)?
+        assert clean.won && !clean.touched && !clean.first
+        let even = duel_alone(field(0)?, book, 0, [0], true, 0.3, 1, false)?
+        assert even.touched
+        let ogre = duel_alone(field(0)?, book, 3, [0], true, 1.0, 1, false)?
+        assert ogre.won && ogre.first && ogre.blows == 1
+    }
+}
+
+test "the table of blows knows who fells a full, dearer squad" {
+    let log = blows(small_book()?)?
+    assert log.mean("blow/ogre/attack/foot") == 2.0
+    assert log.mean("blow/runner/attack/foot") == -1.0
+}
+
+test "whoever is nimble gets away after its blow, a swoop is 2 tiles back, and others stay" {
+    let log = blows(small_book()?)?
+    assert log.mean("away/foot") == 1.0
+    assert log.mean("away/hawk") == 3.0
+    assert log.mean("away/fox") > 3.0
+}
+
+test "a match between computers is taken down, and the same number gives the same match" {
+    provide { std.sys.Host } {
+        let book = small_book()?
+        let s = Setting { map: "open", board: field(0)?, goal: .Rout, points: 500, level: .Normal, trials: 0, seed: 1 }
+        let a = play(s, book, 0, .None)?
+        assert a.text() == play(s, book, 0, .None)?.text()
+        assert a.mean("match/all/rounds") >= 2.0
+        assert a.mean("match/all/someone never struck") >= 0.0
+        // Somebody was beaten, so somebody struck.
+        let struck = 0.0f64
+        for id in ["foot", "tower", "pick", "ogre", "runner"] { if a.mean("unit/$id/match/fell") > 0.0 { struck += 1.0 } }
+        assert struck > 0.0
+    }
+}

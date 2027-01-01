@@ -1,0 +1,59 @@
+#!/usr/bin/env python3
+"""Moves the cells of sheets close together, because four fifths of a sheet are empty: pack/tighten FILE.png...
+
+FILE.png, with 8 by 5 cells, or 8 by 6 if the unit has the skill `breath`, becomes FILE.tight.png, and its mask
+FILE.mask.png becomes FILE.tight.mask.png. The list FILE.tight.txt has the width and height of a cell, and then for each
+cell its corner in the new file, its corner in the old cell, its width and its height. The game reads all that in
+game/art.blood. Every sheet is put together again and compared before the old one goes.
+"""
+import os, sys
+import numpy as np
+from PIL import Image
+
+WIDTH = 2048
+with open(os.path.dirname(os.path.abspath(__file__)) + '/../data/units.txt') as f:
+    BREATHERS = {w[0] for w in map(str.split, f) if w and 'breath' in w[-1].split(',')}
+
+
+def cells_of(alpha, rows):
+    high, wide = alpha.shape[0] // rows, alpha.shape[1] // 8
+    cells = []
+    for n in range(8 * rows):
+        # What the game sees, from even pixels on, so that half the size stays the same.
+        y, x = np.nonzero(alpha[n // 8 * high:][:high, n % 8 * wide:][:, :wide] >= 6)
+        if not len(x): cells.append([0] * 6); continue
+        left, top = x.min() & ~1, y.min() & ~1
+        cells.append([0, 0, left, top, min((x.max() + 2) & ~1, wide) - left, min((y.max() + 2) & ~1, high) - top])
+    x = y = tall = 0
+    for c in sorted(cells, key=lambda c: -c[5]):
+        # A JPEG has blocks of 8 pixels, and none should belong to two cells.
+        w, h = -(-c[4] // 8) * 8, -(-c[5] // 8) * 8
+        if x + w > WIDTH: x, y, tall = 0, y + tall, 0
+        c[0], c[1] = x, y
+        x, tall = x + w, max(tall, h)
+    return wide, high, cells, y + tall
+
+
+def read(sheet, mask): return np.dstack([np.array(Image.open(sheet).convert('RGBA'))] + ([np.array(Image.open(mask).convert('L'))] if os.path.exists(mask) else []))
+
+
+def tighten(file):
+    base = file[:-4]
+    old, mask = read(file, base + '.mask.png'), os.path.exists(base + '.mask.png')
+    wide, high, cells, tall = cells_of(old[..., 3], 6 if os.path.basename(file).split('.')[0] in BREATHERS else 5)
+    if not cells[0][4]: return print(f'{file}: its first cell is empty, so it stays as it is', flush=True)
+    new = np.zeros((tall, WIDTH, old.shape[2]), np.uint8)
+    for n, (x, y, left, top, w, h) in enumerate(cells): new[y:y + h, x:x + w] = old[n // 8 * high + top:][:h, n % 8 * wide + left:][:, :w]
+    Image.fromarray(new[..., :4]).save(base + '.tight.png')
+    if mask: Image.fromarray(new[..., 4]).save(base + '.tight.mask.png', optimize=True)
+    with open(base + '.tight.txt', 'w') as f: f.write(f'{wide} {high}\n' + ''.join(' '.join(map(str, c)) + '\n' for c in cells))
+    # From the files alone, as the game will do it.
+    new, again = read(base + '.tight.png', base + '.tight.mask.png'), np.zeros_like(old)
+    with open(base + '.tight.txt') as f: (wide, high), *cells = [map(int, line.split()) for line in f]
+    for n, (x, y, left, top, w, h) in enumerate(cells): again[n // 8 * high + top:][:h, n % 8 * wide + left:][:, :w] = new[y:y + h, x:x + w]
+    if (old != again)[old[..., 3] >= 6].any() or (again[old[..., 3] < 6][:, 3] >= 6).any(): sys.exit(f'{file} is not the same when it is put together again')
+    os.remove(file)
+    if mask: os.remove(base + '.mask.png')
+
+
+for f in sys.argv[1:]: tighten(f)

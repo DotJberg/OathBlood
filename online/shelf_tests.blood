@@ -1,0 +1,122 @@
+namespace online
+
+fn files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [f.name.clone() for f in std.sys.Fs.list(folder)?] }
+
+test "a match leaves a log that people can read and that plays again" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let folder = std.r#test.TempDir.with_prefix("logs")?.keep()
+        let w = World.new(Game { timer: 0, ..small()? }, .Some(folder.clone()))?
+        w.wait(2)
+        w.join("Ann")?
+        // Nothing is written before a match starts.
+        assert files(folder)?.is_empty()
+        w.start()?
+        let ann = w.player(0)
+        let bots = [rules.Bot.new(w.m[0], 1, .Normal), rules.Bot.new(w.m[0], 2, .Normal)]
+        let n: u64 = 0
+        // Until someone is hurt, and no longer: such small armies are soon gone, and then Ann couldn't leave.
+        while n < 6 || w.m[0].round < 2 || w.m[0].army_left(0) + w.m[0].army_left(1) == 400 {
+            let p = if w.m[0].may_order(ann) { ann } else { w.table.me() }
+            let order = advice(w.m[0], p, mut bots[p])?
+            if p == ann {
+                w.guests[0].order(order)
+            } else {
+                assert w.order(p, order)
+            }
+            w.wait(1)
+            n += 1
+            if n == 5 {
+                w.guests[0].order(.Act { squad: 0, to: rules.Spot { x: 99, y: 0 }, target: .None, way: 0 })
+                w.wait(1)
+                w.table.seats[1].wire.shut("it was unplugged")
+                w.wait(12)
+                // The relay goes away with half the log and the host is quicker to say it all again.
+                w.table.post.close()
+                w.wait(14)
+                w.until_hosted()
+            }
+        }
+        w.guests[0].leave()
+        w.guests[0].close()
+        w.wait(5)
+        w.until_hosted()
+        assert w.m[0].over
+        let names = files(folder)?
+        assert names.len() == 1 && names[0].ends_with("-${w.table.code}.log") && names[0].len() == 27
+        let text = std.sys.Fs.read_text("$folder/${names[0]}")?
+        for want in ["MATCH t, 10x4, rout, 400 points, 2 players", "Ann (guest)", "Host (host)", " opens round 1", " begins round 2", "TIME round 1 took ", "ROUND 2: ", " to ", " hits ", "LOST Ann's connection: it was unplugged", "BACK Ann is here again after ", "REFUSED ", "SERVER hears the host, about ", "SERVER hears guest ", "SERVER let in guest ", " ms there and back", "SERVER lost the line to guest ", "SERVER has the host back after ", "RESULT Host won in round", "PAY Host ", "Ann 0 (left)", "Ann left the match"] {
+            if !text.contains(want) { dbg("$want") }
+            assert text.contains(want)
+        }
+        assert !text.contains("127.0.0.1")
+        for l in text.lines() { assert l.byte(2) == ':' && l.byte(5) == ':' && l.byte(8) == ' ' }
+        // Every order is there once, and plays again to the same end.
+        let r = read_log(text)?
+        assert r.orders == w.m[0].orders && r.script.names == w.table.names()
+        let again = r.begin(w.book, w.table.game.board)?
+        for o in r.orders { again.follow(o)? }
+        for team in 0..2u64 {
+            again.events.clear()
+            assert std.json.encode(again.view_for(team, again.board)) == std.json.encode(w.m[0].view_for(team, again.board))
+        }
+        for bad in ["", "12:00:00 MATCH", "12:00:00 @setup {}", text.replace("@3 ", "@4 ")] { assert try { let _ = read_log(bad)?; false } catch { Unusable { .. } => true } }
+        w.close()
+    }
+}
+
+test "logs can't grow without end" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        // The test runner removes it.
+        let folder = std.r#test.TempDir.with_prefix("logs")?.keep()
+        std.sys.Fs.write("$folder/20200101-000000-OLD-OLD.log", std.bytes.of_str("old"))?
+        std.sys.Fs.write("$folder/20200101-000001-NEW-NEW.log", std.bytes.of_str("written lately"))?
+        std.sys.Fs.write("$folder/notes.txt", std.bytes.of_str("not a log"))?
+        let limit = std.sys.Clock.wall().ns - 15 * 24 * 3600 * 1_000_000_000
+        let then: std.sys.FileTime = .At { value: std.time.Timestamp { ns: limit - 60_000_000_000 } }
+        std.sys.Fs.set_times("$folder/20200101-000000-OLD-OLD.log", then, then)?
+        let recent: std.sys.FileTime = .At { value: std.time.Timestamp { ns: limit + 60_000_000_000 } }
+        std.sys.Fs.set_times("$folder/20200101-000001-NEW-NEW.log", recent, recent)?
+        let s = Shelf.open(folder, 1)
+        assert files(folder)? == ["20200101-000001-NEW-NEW.log", "notes.txt"]
+
+        // One line can't harm a terminal, nor be endless.
+        let now: u64 = 100 * SECOND
+        let log = Log {}
+        s.note(mut log, "nothing to add to", now)
+        assert log.file.is_empty()
+        s.keep(mut log, "AAA-AAA", "3 \u{1b}[31mred\r\nRESULT fake é", now)
+        s.keep(mut log, "AAA-AAA", "no number", now)
+        s.keep(mut log, "AAA-AAA", "99999999999999999999 late", now)
+        let text = std.sys.Fs.read_text(log.file)?
+        assert text.lines().len() == 1 && text.contains(" ?[31mred??RESULT fake ??") && log.heard == 3
+        let long = "0 "
+        for _ in 0..2000u64 { long.push("0123456789") }
+        s.keep(mut log, "AAA-AAA", long, now)
+        assert std.sys.Fs.read_text(log.file)?.len() < 10_200
+
+        // Too fast, then slowly up to the limit for one match.
+        for _ in 0..100u64 { s.keep(mut log, "AAA-AAA", long, now) }
+        assert log.lost > 50 && log.bytes <= BURST + 100
+        for i in 1..500u64 { s.keep(mut log, "AAA-AAA", long, now + i * SECOND) }
+        let end = std.sys.Fs.read_text(log.file)?
+        assert end.contains("lines that came too fast") && end.ends_with("SERVER this log is full\n") && end.len() <= MATCH_BYTES + 100
+
+        // All the matches of a day together.
+        for m in 0..30u64 {
+            let more = Log {}
+            for i in 0..250u64 { s.keep(mut more, "BBB-BB${LETTERS[m..m + 1]}", long, now + i * SECOND) }
+        }
+        let total: u64 = 0
+        for f in files(folder)? { total += std.sys.Fs.stat("$folder/$f")?.len }
+        assert total <= DAY_BYTES && total > DAY_BYTES - 100_000
+        // The relay finds out what is used up when it starts again.
+        let next = Shelf.open(folder, 1)
+        let more = Log {}
+        next.keep(mut more, "CCC-CCC", long, now)
+        assert next.used >= total && files(folder)?.len() < 20
+        // A folder that isn't there doesn't disturb anyone.
+        let nowhere = Shelf.open("$folder/missing", 1)
+        nowhere.keep(mut more, "DDD-DDD", "0 hello", now)
+        nowhere.tidy(now + TIDY * 2)
+    }
+}

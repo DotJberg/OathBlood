@@ -1,0 +1,450 @@
+namespace game
+
+// Drawing. The interface is laid out in units: a menu always has room for 1280 by 800 of them, whatever the
+// window. `Lettering` knows how big a unit is. The board draws in points, the window's own measure.
+
+fn rgb(hex: u32) -> raylib.Color { raylib.Color { r: (hex >> 16).to_u8(), g: (hex >> 8).to_u8(), b: hex.to_u8(), a: 255 } }
+fn tint(hex: u32, alpha: u8) -> raylib.Color { raylib.Color { a: alpha, ..rgb(hex) } }
+/// A colour with an opacity from 0 to 1.
+fn glass(hex: u32, share: f32) -> raylib.Color { tint(hex, (std.f32.clamp(share, 0.0, 1.0) * 255.0).to_u8()) }
+
+const INK: u32 = 0x14110f
+const PANEL: u32 = 0x262220
+const PAPER: u32 = 0xede4cf
+const DIM: u32 = 0xc6bca9
+const GOLD: u32 = 0xe8b44a
+const GOOD: u32 = 0x9fd67c
+const BAD: u32 = 0xff7d62
+/// Writing on parchment: ink, faded ink and blood.
+const SEPIA: u32 = 0x2e1c0e
+const FADED: u32 = 0x5d4226
+const BLOOD: u32 = 0x8a1712
+/// The colours of the players. They differ in brightness too, for people who see fewer colours.
+/// Players by number. The fifth takes the place of red where somebody has an ally.
+const SIDES: [u32; 5] = [0x2f6fdc, 0xcf3a2c, 0x3fb59a, 0xe58a25, 0x8b5fb5]
+
+/// Whether nobody else at this match is a person.
+fn lone(m: rules.Match, me: u64) -> bool { m.person(me) && [p for p in 0..m.players.len() if m.person(p)].len() == 1 }
+
+/// Which of `SIDES` a place on the map has. Among several people that is its number, so all of them see the same colours.
+/// Whoever plays alone is always the first, and the place that would have been it takes theirs.
+fn side_at(m: rules.Match, place: u64, me: u64) -> u64 {
+    let mine = m.players[me].start
+    let side = if !lone(m, me) || place != mine && place != 0 { place } else if place == mine { 0 } else { mine }
+    if side == RED && allied(m) { VIOLET } else { side }
+}
+
+/// Red always means an enemy, so nobody has it where it could be a friend's. The horde is everybody's enemy.
+const RED: u64 = 1
+const VIOLET: u64 = 4
+
+fn allied(m: rules.Match) -> bool { m.players.any({ p => [o for o in m.players if o.team == p.team].len() > 1 }) }
+
+/// Which of `SIDES` a player has on the screen of `me`: that of the place they start from. The horde starts nowhere.
+fn side_of(m: rules.Match, player: u64, me: u64) -> u64 { if m.horde(player) { RED } else { side_at(m, m.players[player].start, me) } }
+
+fn Battle.side(b: Battle, player: u64) -> u64 { side_of(b.m, player, b.me) }
+fn Battle.hue(b: Battle, player: u64) -> u32 { SIDES[b.side(player)] }
+
+/// The room every menu needs, in units.
+const PAGE_W: i32 = 1280
+const PAGE_H: i32 = 720
+
+/// A rectangle on the screen, in units.
+@derive(Copy)
+pub struct Area { pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+fn Area.has(a: Area, x: i32, y: i32) -> bool { x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h }
+/// The same rectangle, smaller by `n` on every side.
+fn Area.inset(a: Area, n: i32) -> Area { Area { x: a.x + n, y: a.y + n, w: a.w - 2 * n, h: a.h - 2 * n } }
+
+fn point(x: f32, y: f32) -> raylib.Vector2 { raylib.Vector2 { x, y } }
+fn rect(x: f32, y: f32, width: f32, height: f32) -> raylib.Rectangle { raylib.Rectangle { x, y, width, height } }
+
+// ---- Round shapes ----
+
+const DISC: i32 = 128
+
+/// Makes the texture all shapes are drawn with: a white disc on the left, plain white on the right. A disc is
+/// then one square instead of forty triangles, and shapes of every kind go to the graphics card together.
+fn load_shapes() needs { raylib.RL } {
+    let pixels: Vec<u8> = Vec.filled((DISC * 2 * DISC * 4).to_u64(), 255)
+    let middle = DISC.to_f32() / 2.0
+    for y in 0..DISC {
+        for x in 0..DISC {
+            let (dx, dy) = (x.to_f32() + 0.5 - middle, y.to_f32() + 0.5 - middle)
+            let inside = std.f32.clamp(middle - 1.0 - std.f32.sqrt(dx * dx + dy * dy), 0.0, 1.0)
+            pixels[((y * DISC * 2 + x) * 4 + 3).to_u64()] = (inside * 255.0).to_u8()
+        }
+    }
+    let id = raylib.RL.rlLoadTexture(pixels, DISC * 2, DISC, raylib.R8G8B8A8, 1)
+    let t = raylib.Texture { id, width: DISC * 2, height: DISC, mipmaps: 1, format: raylib.R8G8B8A8 }
+    raylib.RL.GenTextureMipmaps(mut t)
+    raylib.RL.SetTextureFilter(t, raylib.TEXTURE_FILTER_TRILINEAR)
+    raylib.RL.SetShapesTexture(t, rect(DISC.to_f32() * 1.5, middle, 1.0, 1.0))
+}
+
+/// Where that light is on the sheet of the doors, without its edge: drawn small, it would take in what lies beside it.
+const GLOW: raylib.Rectangle = raylib.Rectangle { x: 980.0, y: 552.0, width: 448.0, height: 448.0 }
+
+/// A soft round light around a place in points. Add it with `BLEND_ADDITIVE`.
+fn glow(at: raylib.Vector2, wide: f32, color: raylib.Color) needs { raylib.RL, Lettering } {
+    raylib.RL.DrawTexturePro(Lettering.paints().doors, GLOW, rect(at.x - wide / 2.0, at.y - wide / 2.0, wide, wide), point(0.0, 0.0), 0.0, color)
+}
+
+/// A filled ellipse around a place in points. The picture's edge stays out, or the white beside it shows as a thin line.
+fn blob(at: raylib.Vector2, rx: f32, ry: f32, color: raylib.Color) needs { raylib.RL } {
+    let d = DISC.to_f32()
+    raylib.RL.DrawTexturePro(raylib.RL.GetShapesTexture(), rect(1.0, 1.0, d - 2.0, d - 2.0), rect(at.x - rx, at.y - ry, rx * 2.0, ry * 2.0), point(0.0, 0.0), 0.0, color)
+}
+
+// ---- The font and the scale ----
+
+/// The sizes of text in the game, each loaded at exactly the size it is drawn.
+const LETTERS: [i32; 6] = [16, 20, 24, 30, 40, 64]
+/// The same for the game's own capitals, which titles and big buttons use.
+const CARVED: [i32; 5] = [22, 28, 38, 60, 120]
+
+pub struct Faces { fonts: Vec<raylib.Font> = [], carved: Vec<raylib.Font> = [], scale: f32 = 0.0 }
+
+fn pixels_for(size: i32, scale: f32) -> i32 { std.num.max(std.f32.round(size.to_f32() * scale).to_i32(), 6) }
+
+/// How high text of a size is, in points. It goes by the window and not by the letters that are loaded, which can still
+/// be those of the window as it was.
+fn letters_for(size: i32, s: Sheet) -> f32 {
+    let step = LETTERS[LETTERS.len() - 1]
+    for l in LETTERS { if l >= size && l < step { step = l } }
+    pixels_for(step, s.scale * s.dots).to_f32() / s.dots
+}
+
+/// Loads the font again if a unit is no longer `scale` pixels.
+fn Faces.fit(mut f: Faces, scale: f32) needs { raylib.RL } {
+    if f.scale == scale { return }
+    f.drop()
+    f.scale = scale
+    for size in LETTERS {
+        let pixels = pixels_for(size, scale)
+        // From the space up to the accented letters.
+        let font = raylib.RL.LoadFontEx(c"data/font/IBMPlexSansCondensed-Medium.ttf", pixels, .None, 224)
+        raylib.RL.SetTextureFilter(font.texture, raylib.TEXTURE_FILTER_BILINEAR)
+        f.fonts.push(font)
+    }
+    for size in CARVED {
+        let pixels = pixels_for(size, scale)
+        let font = raylib.RL.LoadFontEx(c"data/font/Carved.ttf", pixels, .None, 95)
+        raylib.RL.SetTextureFilter(font.texture, raylib.TEXTURE_FILTER_BILINEAR)
+        f.carved.push(font)
+    }
+}
+
+fn Faces.drop(mut f: Faces) needs { raylib.RL } {
+    for font in f.fonts { raylib.RL.UnloadFont(font) }
+    for font in f.carved { raylib.RL.UnloadFont(font) }
+    f.fonts.clear()
+    f.carved.clear()
+}
+
+/// Where the interface is and how big. The board and the screens under a dialog don't take the mouse.
+@derive(Copy)
+struct Sheet {
+    /// Points in a unit, and pixels in a point.
+    scale: f32
+    dots: f32
+    /// Where unit (0, 0) is, in points.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// The room there is, in units.
+    w: i32
+    h: i32
+    awake: bool = true
+    /// The mouse was clicked so quickly that the button was never down in a frame, as trackpads do.
+    tapped: bool = false
+    /// The same with the right button.
+    tapped_right: bool = false
+}
+
+/// Added to the piece under the mouse when it is clicked.
+const CLICK: u32 = 1 << 31
+
+pub service Lettering {
+    fn sheet() -> Sheet;
+    fn face(size: i32) -> raylib.Font;
+    fn carved(size: i32) -> raylib.Font;
+    fn paints() -> Paints;
+    /// Tells which piece is under the mouse, so the main loop can make its sound.
+    fn touch(piece: u32) -> ();
+    /// Pieces outside this area don't take the mouse, because a list only shows part of them. See `clip`.
+    fn fence(a: Option<Area>) -> ();
+    fn fenced(x: i32, y: i32) -> bool;
+    /// A card lies over this area, and what is beneath it doesn't get the mouse. See `mouse`.
+    fn overlay(a: Option<Area>) -> ();
+    fn covered(x: i32, y: i32) -> bool;
+    /// Whether the robot of `robot.blood` looks on, and what it is told: something of a `SEE_` kind, where in points, and its words.
+    fn watched() -> bool;
+    fn see(kind: u64, at: raylib.Rectangle, words: str) -> ();
+}
+
+/// `eyes` is empty in an ordinary game. For the robot it holds what the frame has drawn so far, in `seen` numbers.
+pub struct Under { piece: std.sync.Atomic<u32>, fence: std.sync.Atomic<u64>, overlay: std.sync.Atomic<u64>, eyes: Vec<std.sync.Atomic<u64>> = [], seen: std.sync.Atomic<u64> = std.sync.Atomic.new(0) }
+
+/// What the drawing code tells the robot about: words, a control that takes the mouse, one under a dialog, one that is
+/// switched off, a text field, a row or list of choices (its words are the names, with `|` between), words that were
+/// cut short, something that hides what was drawn before it, the start and the end of a part that is cut off at its
+/// edges, the start and the end of the box beside the mouse, and the board (x, y, the size of a tile, its width).
+const SEE_TEXT: u64 = 1
+const SEE_CONTROL: u64 = 2
+const SEE_ASLEEP: u64 = 3
+const SEE_OFF: u64 = 4
+const SEE_FIELD: u64 = 5
+const SEE_CHOICE: u64 = 6
+const SEE_CUT: u64 = 7
+const SEE_COVER: u64 = 8
+const SEE_CLIP: u64 = 9
+const SEE_UNCLIP: u64 = 10
+const SEE_TIP: u64 = 11
+const SEE_TIP_END: u64 = 12
+const SEE_BOARD: u64 = 13
+/// The board is drawn, and what follows lies over it.
+const SEE_PANELS: u64 = 14
+
+/// Two numbers in 64ths, in one.
+fn paired(a: f32, b: f32) -> u64 { (a * 64.0).to_i32().to_u32().to_u64() << 32 | (b * 64.0).to_i32().to_u32().to_u64() }
+
+/// Writes it down for the robot: the kind and the length of the words, the place, then the words, eight letters to a number.
+fn Under.see(u: Under, kind: u64, at: raylib.Rectangle, words: str) {
+    let n = u.seen.load(.Relaxed)
+    let long = std.num.min(words.len(), 400)
+    if n + 3 + (long + 7) / 8 > u.eyes.len() { return }
+    u.eyes[n].store(kind | long << 8, .Relaxed)
+    u.eyes[n + 1].store(paired(at.x, at.y), .Relaxed)
+    u.eyes[n + 2].store(paired(at.width, at.height), .Relaxed)
+    let part: u64 = 0
+    for i in 0..long {
+        part |= words.byte(i).to_u64() << (i % 8 * 8)
+        if i % 8 == 7 || i + 1 == long {
+            u.eyes[n + 3 + i / 8].store(part, .Relaxed)
+            part = 0
+        }
+    }
+    u.seen.store(n + 3 + (long + 7) / 8, .Relaxed)
+}
+
+fn Under.set(u: Under, piece: u32) { u.piece.store(piece, .Relaxed) }
+/// The piece since the last time this was asked.
+fn Under.take(u: Under) -> u32 { u.piece.swap(0, .Relaxed) }
+
+/// An area as one number, so that it can be shared. 0 is none.
+fn packed(a: Option<Area>) -> u64 { if a is .Some(a) { a.x.to_u64() << 48 | a.y.to_u64() << 32 | a.w.to_u64() << 16 | a.h.to_u64() } else { 0 } }
+fn unpacked(n: u64) -> Area { Area { x: (n >> 48).to_i32(), y: (n >> 32 & 0xffff).to_i32(), w: (n >> 16 & 0xffff).to_i32(), h: (n & 0xffff).to_i32() } }
+
+fn Under.wall(u: Under, a: Option<Area>) { u.fence.store(packed(a), .Relaxed) }
+fn Under.cover(u: Under, a: Option<Area>) { u.overlay.store(packed(a), .Relaxed) }
+fn Under.blocks(u: Under, x: i32, y: i32) -> bool {
+    let n = u.fence.load(.Relaxed)
+    n != 0 && !unpacked(n).has(x, y)
+}
+fn Under.covers(u: Under, x: i32, y: i32) -> bool { unpacked(u.overlay.load(.Relaxed)).has(x, y) }
+
+pub layer Lettering.Loaded(faces: view Faces, move at: Sheet, under: view Under, move paints: Paints): Lettering {
+    fn sheet() -> Sheet { at }
+    fn face(size: i32) -> raylib.Font {
+        for i in 0..LETTERS.len() {
+            if LETTERS[i] >= size { return faces.fonts[i] }
+        }
+        faces.fonts[LETTERS.len() - 1]
+    }
+    fn carved(size: i32) -> raylib.Font {
+        for i in 0..CARVED.len() {
+            if CARVED[i] >= size { return faces.carved[i] }
+        }
+        faces.carved[CARVED.len() - 1]
+    }
+    fn paints() -> Paints { paints }
+    fn touch(piece: u32) -> () { under.set(piece) }
+    fn fence(a: Option<Area>) -> () { under.wall(a) }
+    fn fenced(x: i32, y: i32) -> bool { under.blocks(x, y) }
+    fn overlay(a: Option<Area>) -> () { under.cover(a) }
+    fn covered(x: i32, y: i32) -> bool { under.covers(x, y) }
+    fn watched() -> bool { !under.eyes.is_empty() }
+    fn see(kind: u64, at: raylib.Rectangle, words: str) -> () { under.see(kind, at, words) }
+}
+
+/// Draws only inside this part of the window, in points, until `unscissor`.
+fn scissor(x: i32, y: i32, w: i32, h: i32) needs { raylib.RL, Lettering } {
+    raylib.RL.BeginScissorMode(x, y, w, h)
+    if Lettering.watched() { Lettering.see(SEE_CLIP, rect(x.to_f32(), y.to_f32(), w.to_f32(), h.to_f32()), "") }
+}
+
+fn unscissor() needs { raylib.RL, Lettering } {
+    raylib.RL.EndScissorMode()
+    if Lettering.watched() { Lettering.see(SEE_UNCLIP, rect(0.0, 0.0, 0.0, 0.0), "") }
+}
+
+/// An area in points, on whole pixels.
+fn place(a: Area) -> raylib.Rectangle needs { Lettering } {
+    let s = Lettering.sheet()
+    let left = snap(s.x + a.x.to_f32() * s.scale, s.dots)
+    let top = snap(s.y + a.y.to_f32() * s.scale, s.dots)
+    let right = snap(s.x + (a.x + a.w).to_f32() * s.scale, s.dots)
+    let bottom = snap(s.y + (a.y + a.h).to_f32() * s.scale, s.dots)
+    rect(left, top, right - left, bottom - top)
+}
+
+fn snap(v: f32, dots: f32) -> f32 { std.f32.round(v * dots) / dots }
+
+/// The mouse in units, or far away while something else has it.
+fn mouse() -> (i32, i32) needs { raylib.RL, Lettering } {
+    let s = Lettering.sheet()
+    if !s.awake { return (-9999, -9999) }
+    let p = raylib.RL.GetMousePosition()
+    let (x, y) = (std.f32.floor((p.x - s.x) / s.scale).to_i32(), std.f32.floor((p.y - s.y) / s.scale).to_i32())
+    if Lettering.covered(x, y) { (-9999, -9999) } else { (x, y) }
+}
+
+fn clicked() -> bool needs { raylib.RL, Lettering } { raylib.RL.IsMouseButtonPressed(raylib.MOUSE_BUTTON_LEFT) || Lettering.sheet().tapped }
+
+/// Whether either button of the mouse went down just now.
+fn pressing() -> bool needs { raylib.RL, Lettering } { clicked() || raylib.RL.IsMouseButtonPressed(raylib.MOUSE_BUTTON_RIGHT) }
+
+fn fill(a: Area, color: raylib.Color) needs { raylib.RL, Lettering } {
+    raylib.RL.DrawRectangleRec(place(a), color)
+    if color.a > 200 && Lettering.watched() { Lettering.see(SEE_COVER, place(a), "") }
+}
+
+fn outline(a: Area, thick: i32, color: raylib.Color) needs { raylib.RL, Lettering } { raylib.RL.DrawRectangleLinesEx(place(a), thick.to_f32() * Lettering.sheet().scale, color) }
+
+fn text(s: str, x: i32, y: i32, size: i32, hex: u32) needs { raylib.RL, Lettering } {
+    let at = Lettering.sheet()
+    write(s, at.x + x.to_f32() * at.scale, at.y + y.to_f32() * at.scale, size, rgb(hex))
+}
+
+/// Text at a place in points.
+fn write(s: str, x: f32, y: f32, size: i32, color: raylib.Color) needs { raylib.RL, Lettering } {
+    if s.is_empty() { return }
+    let at = Lettering.sheet()
+    let font = Lettering.face(size)
+    if Lettering.watched() { Lettering.see(SEE_TEXT, rect(x, y, span(s, size), letters_for(size, at)), s) }
+    raylib.RL.DrawTextEx(font, ended(s), point(snap(x, at.dots), snap(y, at.dots)), letters_for(size, at), 0.0, color)
+}
+
+/// The bytes of a text and the zero C wants after them. Much quicker than an arena for every word on the screen.
+fn ended(s: str) -> Vec<u8> {
+    let out = std.bytes.of_str(s)
+    out.push(0)
+    out
+}
+
+/// Text of any height, centred on a place in points.
+fn label(s: str, x: f32, y: f32, height: f32, color: raylib.Color) needs { raylib.RL, Lettering } {
+    let size = std.f32.ceil(height / Lettering.sheet().scale).to_i32()
+    let font = Lettering.face(size)
+    let c = ended(s)
+    let room = raylib.RL.MeasureTextEx(font, c, height, 0.0)
+    if Lettering.watched() { Lettering.see(SEE_TEXT, rect(x - room.x / 2.0, y - room.y / 2.0, room.x, room.y), s) }
+    raylib.RL.DrawTextEx(font, c, point(x - room.x / 2.0, y - room.y / 2.0), height, 0.0, color)
+}
+
+/// Letters with marks, and what the game's own capitals write for them, because those have no marks.
+const MARKED: [(str, str); 19] = [("ÀÁÂÃÄÅ", "A"), ("àáâãäå", "a"), ("Ç", "C"), ("ç", "c"), ("ÈÉÊË", "E"), ("èéêë", "e"), ("ÌÍÎÏ", "I"), ("ìíîï", "i"), ("Ñ", "N"), ("ñ", "n"), ("ÒÓÔÕÖØ", "O"), ("òóôõöø", "o"), ("ÙÚÛÜ", "U"), ("ùúûü", "u"), ("Ý", "Y"), ("ýÿ", "y"), ("ß", "ss"), ("Æ", "AE"), ("æ", "ae")]
+
+/// The same words without the marks on their letters.
+fn unmarked(s: str) -> str {
+    if s.len() == [c for c in s.chars()].len() { return s.clone() }
+    let out = ""
+    for c in s.chars() {
+        let one = std.text.from_scalar(c)
+        let k = MARKED.find_index({ m => m.0.contains(one) })
+        out = "$out${if k is .Some(n) { MARKED[n].1.clone() } else { one }}"
+    }
+    out
+}
+
+test "a name with marks on its letters can be carved" {
+    assert unmarked("Ünïcode Ñame") == "Unicode Name" && unmarked("Groß") == "Gross" && unmarked("Army 2") == "Army 2"
+}
+
+/// Words in the game's own capitals, with a shadow as if cut from the page.
+fn carve(s: str, x: i32, y: i32, size: i32, hex: u32) needs { raylib.RL, Lettering } { engrave(s, x, y, size, hex, 1.0) }
+
+/// The same, as solid as `clear` says.
+fn engrave(s: str, x: i32, y: i32, size: i32, hex: u32, clear: f32) needs { raylib.RL, Lettering } {
+    let at = Lettering.sheet()
+    let font = Lettering.carved(size)
+    let c = ended(unmarked(s))
+    let height = size.to_f32() * at.scale
+    let (px, py) = (snap(at.x + x.to_f32() * at.scale, at.dots), snap(at.y + y.to_f32() * at.scale, at.dots))
+    let deep = std.f32.max(height / 22.0, 1.0)
+    if clear > 0.3 && Lettering.watched() { Lettering.see(SEE_TEXT, rect(px, py, raylib.RL.MeasureTextEx(font, c, height, 0.0).x, height), s) }
+    // Ink on parchment throws no shadow.
+    if hex != SEPIA && hex != BLOOD && hex != FADED && hex != INK { raylib.RL.DrawTextEx(font, c, point(px + deep * 0.6, py + deep), height, 0.0, glass(0x000000, clear * 0.75)) }
+    raylib.RL.DrawTextEx(font, c, point(px, py), height, 0.0, glass(hex, clear))
+}
+
+fn carved_width(s: str, size: i32) -> i32 needs { raylib.RL, Lettering } {
+    let at = Lettering.sheet()
+    std.f32.ceil(raylib.RL.MeasureTextEx(Lettering.carved(size), ended(unmarked(s)), size.to_f32() * at.scale, 0.0).x / at.scale).to_i32()
+}
+
+/// Carved words and their size for a place this wide: smaller first, down to the least size, then cut short.
+fn slim(s: str, w: i32, size: i32, least: i32) -> (str, i32) needs { raylib.RL, Lettering } {
+    let size = size
+    while size > least && carved_width(s, size) > w { size -= 1 }
+    if carved_width(s, size) <= w { return (s.clone(), size) }
+    let n = s.len()
+    while n > 0 && carved_width("${s[..n]}...", size) > w { n = s.floor_char_boundary(n - 1) }
+    ("${s[..n]}...", size)
+}
+
+fn carve_centred(s: str, x: i32, y: i32, size: i32, hex: u32) needs { raylib.RL, Lettering } { carve(s, x - carved_width(s, size) / 2, y, size, hex) }
+
+/// The width of a text in points.
+fn span(s: str, size: i32) -> f32 needs { raylib.RL, Lettering } {
+    let font = Lettering.face(size)
+    raylib.RL.MeasureTextEx(font, ended(s), letters_for(size, Lettering.sheet()), 0.0).x
+}
+
+/// The width of a text in units.
+fn width(s: str, size: i32) -> i32 needs { raylib.RL, Lettering } { std.f32.ceil(span(s, size) / Lettering.sheet().scale).to_i32() }
+
+/// Text centred on `x`.
+fn centred(s: str, x: i32, y: i32, size: i32, hex: u32) needs { raylib.RL, Lettering } { text(s, x - width(s, size) / 2, y, size, hex) }
+
+/// Text that ends at `x`.
+fn ending(s: str, x: i32, y: i32, size: i32, hex: u32) needs { raylib.RL, Lettering } { text(s, x - width(s, size), y, size, hex) }
+
+/// Breaks a text into lines of at most `w` units.
+fn wrap(s: str, w: i32, size: i32) -> Vec<str> needs { raylib.RL, Lettering } {
+    let out: Vec<str> = []
+    let line = ""
+    for word in s.split(" ") {
+        let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+        if !line.is_empty() && width(longer, size) > w {
+            out.push(line)
+            line = word.clone()
+        } else {
+            line = longer
+        }
+    }
+    if !line.is_empty() { out.push(line) }
+    out
+}
+
+/// Draws a text over as many lines as it needs and returns the height below it.
+fn paragraph(s: str, x: i32, y: i32, w: i32, size: i32, hex: u32) -> i32 needs { raylib.RL, Lettering } {
+    let below = y
+    for l in wrap(s, w, size) {
+        text(l, x, below, size, hex)
+        below += size + size / 5
+    }
+    below
+}
+
+/// How high `paragraph` writes it.
+fn high(s: str, w: i32, size: i32) -> i32 needs { raylib.RL, Lettering } { wrap(s, w, size).len().to_i32() * (size + size / 5) }
+
+fn copy(s: str) needs { raylib.RL } {
+    provide { std.mem.Arena } { raylib.RL.SetClipboardText(std.ffi.CStr.from_str(s) catch { std.Malformed { .. } => return }) }
+}
+
+/// Whether a letter was just pressed.
+fn key(letter: u8) -> bool needs { raylib.RL } { raylib.RL.IsKeyPressed(letter.to_i32()) }

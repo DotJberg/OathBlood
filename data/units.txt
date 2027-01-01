@@ -1,0 +1,346 @@
+# One unit per line. Change a number, save, and run the simulator again.
+#
+# cost      points in the draft
+# size      fighters in a full squad, 1 to 12       health    health of one fighter
+# armour    taken off every blow, though a third of it always gets through
+# shield    block:30 stops 30% of arrows. The others soak up damage before health does:
+#           ward:20 comes back every turn unless it broke, and then after a turn without a hit,
+#           tide:20 comes back at the start of a turn beside water, shell:20 never
+# class     light heavy cavalry monster flyer engine
+# moves     tiles per turn on open ground          gait      foot hoof wheel fly
+# attack    blade spear arrow siege magic. Siege flies over walls and can't move and fire in one turn.
+# damage    of one blow; 12x3 is three blows of 12 for each fighter. A blow fells one fighter at most.
+# range     nearest-farthest target                sight     how far it sees through the fog
+# abilities two at most, and at most one skill. `TRAITS` and `SKILLS` in rules/units.blood say what they do.
+#
+# A new player chooses among the first four factions. The rest come from boxes.
+#
+# id            faction  role     cost size health armour shield    class   moves gait  attack damage range sight abilities
+
+# Farmers, knights and siege crews who win by standing together.
+footmen         humans        infantry   85    5    20  2 block:30 light     4 foot  blade  11    1-1   4 shieldwall
+spearmen        humans        spears     90    5    20  1 block:20 light     4 foot  spear  10    1-1   4 brace,shieldwall
+archers         humans        ranged    160    5    18  0 -        light     4 foot  arrow  11    2-4   5 volley
+knights         humans        cavalry   215    3    53  4 -        cavalry   7 hoof  blade  25    1-1   4 charge
+catapult        humans        siege     150    3    26  0 -        engine    4 wheel siege  12x3  3-6   3 splash
+captain         humans        special   145    3    43  3 block:20 heavy     4 foot  blade  20    1-1   5 leader,rally
+militia         humans        infantry   90    8    12  0 -        light     4 foot  blade  7     1-1   4 swarm
+shortbows       humans        ranged    125    5    15  0 -        light     5 foot  arrow  9     1-3   5 skirmish
+greatblades     humans        infantry  115    4    25  3 -        heavy     4 foot  blade  18    1-1   4 pierce
+halberdiers     humans        spears    135    5    19  3 -        heavy     4 foot  spear  12    1-1   4 brace,pierce
+pavisiers       humans        ranged    130    4    19  2 block:50 light     3 foot  arrow  14    2-4   4 steady
+rangers         humans        ranged    175    4    16  0 -        light     5 foot  arrow  12    2-4   6 stealth,aim
+outriders       humans        cavalry   135    4    28  1 -        cavalry   9 hoof  blade  14    1-1   7 skirmish
+ballista        humans        siege     200    2    30  0 -        engine    3 wheel arrow  26x2  3-6   4 pierce
+surgeons        humans        special   105    3    32  0 -        light     4 foot  blade  15    1-1   4 mend,surge
+engineers       humans        special    70    4    24  2 -        light     4 foot  blade  11    1-1   4 sapper,fortify
+
+# Hunters of the old forest, hard to see and hard to catch among trees.
+thorn-guard     wood-elves    infantry   95    4    24  3 -        heavy     4 foot  blade  11    1-1   4 thorns,shieldwall
+great-eagle     wood-elves    special   185    1   170  0 -        flyer     8 fly   blade  16x4  1-1   7 leap
+glade-runners   wood-elves    ranged    100    4    16  0 -        light     6 foot  arrow  10    1-3   6 skirmish,nimble
+blade-dancers   wood-elves    infantry   95    4    19  0 -        light     5 foot  blade  9x2   1-1   5 nimble,flurry
+oakwalkers      wood-elves    special   155    3    72  3 -        monster   4 foot  blade  21    1-1   4 regrow,forestwalk
+stag-riders     wood-elves    cavalry   145    3    49  1 -        cavalry   8 hoof  blade  22    1-1   5 charge,forestwalk
+unicorns        wood-elves    cavalry   145    3    46  0 ward:15  cavalry   7 hoof  magic  17    1-1   5 mend,charge
+longbows        wood-elves    ranged    230    4    22  0 -        light     5 foot  arrow  13    2-5   6 forestwalk,deadeye
+glade-spears    wood-elves    spears    100    5    18  1 -        light     5 foot  spear  10    1-1   5 brace,forestwalk
+thornthrower    wood-elves    siege     150    3    24  0 -        engine    4 wheel siege  14x3  3-6   4 snare
+night-archers   wood-elves    ranged    165    4    16  0 -        light     5 foot  arrow  12    2-4   6 stealth,pierce
+wood-wolves     wood-elves    cavalry   105    6    16  0 -        light     7 hoof  blade  8     1-1   6 swarm,forestwalk
+leaf-wardens    wood-elves    infantry   95    5    17  0 -        light     5 foot  blade  10    1-1   5 stealth,forestwalk
+seed-slinger    wood-elves    siege     105    3    24  0 -        engine    4 wheel siege  14x3  2-5   4 venom,splash
+druids          wood-elves    special    95    3    22  0 -        light     4 foot  magic  13    2-3   5 surge,forestwalk
+old-oak         wood-elves    special   235    1   285  4 -        monster   3 foot  blade  26x4  1-1   5 regrow,snare
+
+# They hit first, hit hard and get angrier as they fall.
+raiders         orcs          infantry   90    6    18  0 -        light     4 foot  blade  10    1-1   4 frenzy
+boar-pikes      orcs          spears     90    5    21  1 -        light     4 foot  spear  11    1-1   4 brace,thorns
+axe-throwers    orcs          ranged    120    5    20  0 -        light     4 foot  arrow  11    1-2   4 pierce
+boar-riders     orcs          cavalry   160    3    50  2 -        cavalry   6 hoof  blade  22    1-1   4 charge,frenzy
+rock-lobber     orcs          siege     125    3    28  0 -        engine    4 wheel siege  15x3  2-5   3 splash
+troll           orcs          special   200    1   245  2 -        monster   4 foot  blade  20x4  1-1   4 regrow
+goblin-bows     orcs          ranged    130    8     9  0 -        light     4 foot  arrow  6     2-3   4 venom
+wolf-riders     orcs          cavalry   135    5    28  0 -        cavalry   8 hoof  blade  13    1-1   6 skirmish
+berserkers      orcs          infantry  110    4    24  0 -        light     5 foot  blade  9x2   1-1   4 frenzy,flurry
+brutes          orcs          infantry  140    3    52  2 -        heavy     4 foot  blade  25    1-1   4 shove
+goblins         orcs          infantry  100   10     9  0 -        light     4 foot  blade  5     1-1   4 swarm
+pitch-throwers  orcs          ranged     85    4    19  0 -        light     4 foot  magic  13    1-2   4 burn,splash
+battering-ram   orcs          siege     135    1   160  5 -        engine    5 wheel blade  20x4  1-1   3 sapper,charge
+war-drummers    orcs          special    90    3    38  1 -        light     4 foot  blade  16    1-1   4 leader,warcry
+bog-shaman      orcs          special    95    2    34  0 -        light     4 foot  magic  18    2-4   5 dread,hex
+giant           orcs          special   300    1   360  1 -        monster   4 foot  blade  31x4  1-1   5 splash,sapper
+chained-dragon  orcs          special   585    1   370  4 -        monster   5 foot  magic  32x4  1-1   5 breath,burn
+
+# Slow, armoured and loud. Best kept shoulder to shoulder.
+clansmen        dwarves       infantry   85    5    23  2 -        light     4 foot  blade  11    1-1   4 -
+handgunners     dwarves       ranged    160    4    24  2 -        light     4 foot  arrow  17    1-3   4 volley
+sappers         dwarves       special    85    4    30  2 -        light     4 foot  blade  14    1-1   4 sapper,tunnel
+crossbows       dwarves       ranged    180    4    26  2 -        light     4 foot  arrow  15    2-4   5 pierce
+axe-guard       dwarves       infantry  115    4    30  4 -        heavy     4 foot  blade  15    1-1   4 steady
+ram-riders      dwarves       cavalry   165    3    52  3 -        cavalry   7 hoof  blade  20    1-1   4 charge,shove
+bombard         dwarves       siege     180    3    30  1 -        engine    3 wheel siege  14x3  3-7   3 splash
+flame-cannon    dwarves       siege      95    3    30  2 -        engine    3 wheel magic  12x3  1-2   3 burn,splash
+gatewardens     dwarves       spears    115    4    25  4 block:40 heavy     4 foot  spear  11    1-1   4 brace,bulwark
+shieldbearers   dwarves       infantry   90    4    32  5 block:50 heavy     3 foot  blade  8     1-1   4 shieldwall,bulwark
+hammerers       dwarves       infantry  165    4    30  4 -        heavy     4 foot  blade  19    1-1   4 pierce,shove
+long-pikes      dwarves       spears    165    5    23  3 -        heavy     4 foot  spear  10    1-2   4 brace,steady
+bear-riders     dwarves       cavalry   250    2    93  3 -        cavalry   6 hoof  blade  17x2  1-1   4 charge,dread
+rune-smiths     dwarves       special   155    2    40  3 ward:15  heavy     4 foot  magic  18    1-3   4 barrier
+iron-golem      dwarves       special   210    1   210  7 -        monster   3 foot  blade  23x4  1-1   4 steady
+thane           dwarves       special   175    3    40  5 block:30 heavy     4 foot  blade  21    1-1   5 leader,bulwark
+
+# River and lake people whose tide shields fill again beside water.
+river-guard     water-elves   infantry  100    5    22  2 tide:20  light     4 foot  blade  11    1-1   4 shieldwall
+tide-spears     water-elves   spears     95    5    18  1 tide:20  light     4 foot  spear  10    1-1   4 brace,swim
+ice-bows        water-elves   ranged    125    4    18  0 -        light     4 foot  arrow  11    2-4   5 chill
+kelpie-riders   water-elves   cavalry   145    3    47  1 -        cavalry   7 hoof  blade  21    1-1   5 charge,swim
+spout-cannon    water-elves   siege     160    3    25  0 -        engine    4 wheel siege  13x3  3-6   3 splash
+tide-singers    water-elves   special   110    3    22  0 tide:15  light     4 foot  magic  12    1-3   5 mend,rally
+wave-dancers    water-elves   infantry  105    4    22  0 -        light     5 foot  blade  9x2   1-1   5 swim,nimble
+harpooners      water-elves   ranged    125    4    20  1 -        light     4 foot  arrow  14    1-3   4 snare
+pearl-knights   water-elves   infantry  140    3    39  4 tide:20  heavy     4 foot  blade  20    1-1   4 steady
+trident-guard   water-elves   spears    110    4    24  3 -        heavy     4 foot  spear  14    1-1   4 brace,shove
+reed-archers    water-elves   ranged    145    4    17  0 -        light     5 foot  arrow  11    2-4   6 stealth,swim
+heron-riders    water-elves   cavalry   190    3    51  0 -        flyer     8 fly   spear  21    1-1   7 swoop
+frost-engine    water-elves   siege     130    3    24  0 -        engine    4 wheel siege  14x3  2-5   3 chill,splash
+mist-weavers    water-elves   special   110    3    21  0 -        light     5 foot  magic  14    2-3   5 stealth,smoke
+storm-caller    water-elves   special   100    2    29  0 tide:15  light     4 foot  magic  17    2-4   5 splash,hex
+sea-drake       water-elves   special   595    1   365  3 tide:25  monster   5 foot  magic  31x4  1-1   5 breath,swim
+
+# At home on cliffs and in the air, deadly from high ground.
+cliff-guard     mountain-elves infantry  105    4    24  3 block:20 heavy     4 foot  blade  13    1-1   4 climb,steady
+stone-spears    mountain-elves spears    105    5    19  2 -        light     4 foot  spear  12    1-1   4 brace,climb
+high-archers    mountain-elves ranged    150    4    17  0 -        light     4 foot  arrow  12    2-5   6 climb,aim
+goat-riders     mountain-elves cavalry   115    3    35  1 -        cavalry   6 hoof  blade  18    1-1   4 charge,climb
+avalanche       mountain-elves siege     150    3    26  0 -        engine    3 wheel siege  15x3  3-6   4 splash,shove
+horn-bearers    mountain-elves special    90    3    27  1 -        light     4 foot  blade  13    1-1   5 leader,gate
+peak-runners    mountain-elves infantry  100    4    23  0 -        light     6 foot  blade  14    1-1   5 climb,charge
+wind-archers    mountain-elves ranged    110    5    15  0 -        light     5 foot  arrow  8     1-3   5 skirmish,climb
+wind-blades     mountain-elves infantry   90    3    25  0 -        light     5 foot  blade  11x2  1-1   5 nimble,leap
+summit-pikes    mountain-elves spears    125    4    22  3 -        heavy     4 foot  spear  12    1-2   4 brace,steady
+far-shots       mountain-elves ranged    210    2    28  0 -        light     4 foot  arrow  29    3-7   8 aim,deadeye
+griffon-riders  mountain-elves cavalry   250    2    97  2 -        flyer     7 fly   blade  19x2  1-1   6 charge
+sky-bolt        mountain-elves siege     170    2    28  0 -        engine    3 wheel arrow  15x2  3-6   5 aim,pierce
+snow-leopards   mountain-elves special   105    4    22  0 -        light     6 foot  blade  13    1-1   5 stealth,climb
+wind-speakers   mountain-elves special   115    3    21  0 -        light     4 foot  magic  17    2-3   5 overwatch,shove
+stone-giant     mountain-elves special   215    1   260  5 -        monster   3 foot  blade  25x4  1-1   4 sapper,bulwark
+frost-dragon    mountain-elves special   550    1   300  2 -        flyer     7 fly   magic  28x4  1-1   7 breath,chill
+
+# A world of its own: people who build with magic the way others build with iron.
+wardblades      ryole         infantry  120    5    19  1 ward:25  light     5 foot  blade  13    1-1   4 -
+glyph-spears    ryole         spears    130    4    20  1 ward:20  light     5 foot  spear  12    1-1   4 brace,barrier
+bolt-casters    ryole         ranged    145    3    26  0 -        light     4 foot  magic  15    2-4   5 pierce,firestorm
+blink-riders    ryole         cavalry   125    3    43  1 -        cavalry   6 hoof  magic  19    1-1   5 blink
+star-cannon     ryole         siege     130    3    26  0 ward:12  engine    4 wheel magic  19    3-5   4 splash
+menders         ryole         special   100    3    28  0 -        light     4 foot  magic  11    1-2   4 mend,surge
+apprentices     ryole         infantry   80    7    11  0 -        light     4 foot  magic  6     1-2   4 swarm
+lumen-archers   ryole         ranged    130    4    17  0 ward:12  light     4 foot  arrow  12    2-4   5 aim
+aether-guard    ryole         infantry  180    3    45  4 ward:30  heavy     5 foot  blade  21    1-1   4 steady
+phase-blades    ryole         infantry  100    4    18  0 -        light     5 foot  blade  14    1-1   5 blink,flurry
+storm-mages     ryole         ranged    105    3    24  0 -        light     4 foot  magic  13    2-4   5 chill,hex
+sky-skiff       ryole         cavalry   190    1   105  1 ward:16  flyer     8 fly   magic  11x3  1-2   7 skirmish
+prism-engine    ryole         siege     205    2    28  0 ward:12  engine    3 wheel magic  16x3  3-6   4 pierce
+gate-mages      ryole         special    85    3    21  0 -        light     4 foot  magic  13    2-3   5 blink,gate
+ward-keepers    ryole         special   120    3    27  1 ward:28  light     5 foot  magic  10    1-2   4 bulwark,barrier
+rune-walker     ryole         special   260    1   205  5 ward:32  monster   4 foot  magic  15x4  1-2   5 steady
+
+# Half human, half animal, with magic in the blood.
+wolfkin         ryole-beasts  infantry   80    5    19  0 -        light     5 foot  blade  10    1-1   5 drain
+stagkin         ryole-beasts  spears     90    4    26  1 -        light     5 foot  spear  12    1-1   4 brace,regrow
+ravenkin        ryole-beasts  ranged    115    4    19  0 -        light     4 foot  magic  11    2-4   6 hex
+centaurs        ryole-beasts  cavalry   155    3    50  1 -        cavalry   7 hoof  spear  19    1-1   5 charge,forestwalk
+earthcallers    ryole-beasts  siege     125    3    37  2 -        heavy     4 foot  siege  12x2  2-4   3 snare
+catkin          ryole-beasts  special   105    4    22  0 -        light     5 foot  blade  17    1-1   5 stealth,ambush
+hogkin          ryole-beasts  infantry   85    4    26  2 -        light     4 foot  blade  12    1-1   4 charge,thorns
+harekin         ryole-beasts  ranged    135    5    17  0 -        light     6 foot  arrow  8     1-3   6 skirmish,nimble,keen-ears
+bearkin         ryole-beasts  infantry  125    3    48  2 -        heavy     4 foot  blade  22    1-1   4 frenzy
+badgerkin       ryole-beasts  infantry  100    4    32  3 -        light     4 foot  blade  13    1-1   4 steady,tunnel
+ramkin          ryole-beasts  spears     95    4    24  2 -        light     5 foot  spear  12    1-1   4 brace,climb
+owlkin          ryole-beasts  ranged    185    3    26  0 -        light     4 foot  magic  16    2-5   8 aim,overwatch
+hawkkin         ryole-beasts  cavalry   175    4    35  0 -        flyer     8 fly   blade  18    1-1   7 charge
+stonebacks      ryole-beasts  siege     195    2    62  5 shell:20 heavy     3 foot  siege  18x2  3-6   3 splash
+foxkin          ryole-beasts  special   125    4    18  0 -        light     5 foot  magic  11    1-3   5 stealth,smoke
+bullkin         ryole-beasts  special   180    2    91  2 -        monster   5 foot  blade  17x2  1-1   4 charge,shove
+
+# The people of the sea. They fight best where others drown.
+reef-guard      tidefolk      infantry  110    4    27  3 tide:20  heavy     4 foot  blade  13    1-1   4 swim,shieldwall
+coral-spears    tidefolk      spears    100    5    18  1 tide:20  light     4 foot  spear  10    1-1   4 brace,swim
+spitters        tidefolk      ranged    120    4    19  0 -        light     4 foot  arrow  10    2-4   5 swim,venom
+seahorse-riders tidefolk      cavalry   145    3    41  1 tide:15  cavalry   7 hoof  spear  18    1-1   5 swim,skirmish
+geyser-shell    tidefolk      siege     150    3    28  2 -        engine    3 wheel siege  14x3  3-6   3 chill,splash
+conch-bearers   tidefolk      special   110    3    27  1 tide:15  light     4 foot  blade  13    1-1   5 leader,barrier
+shoalings       tidefolk      infantry  110   10    10  0 -        light     5 foot  blade  5     1-1   4 swim,swarm
+pearl-slingers  tidefolk      ranged    115    5    16  0 -        light     5 foot  arrow  8     1-3   5 swim,skirmish
+drowners        tidefolk      infantry   90    5    22  0 -        light     4 foot  blade  13    1-1   4 swim,drain
+crab-knights    tidefolk      infantry  110    3    30  6 shell:20 heavy     3 foot  blade  17    1-1   4 swim,snare
+urchin-guard    tidefolk      spears    105    4    27  2 -        heavy     4 foot  spear  13    1-1   4 brace,thorns
+lantern-witches tidefolk      ranged    115    3    20  0 -        light     4 foot  magic  15    2-4   5 stealth,hex
+ray-gliders     tidefolk      cavalry   210    2    62  0 -        flyer     8 fly   blade  17x2  1-1   6 stealth,venom
+turtle-mortar   tidefolk      siege     130    1   155  5 shell:30 heavy     3 foot  siege  14x3  2-5   3 swim,splash
+eel-priests     tidefolk      special    95    3    23  0 -        light     4 foot  magic  7x2   1-2   4 chill,surge
+kraken-spawn    tidefolk      special   230    1   245  1 tide:25  monster   4 foot  blade  13x6  1-1   5 swim,snare
+
+# Slightly human. Weak alone, and never alone.
+gutter-mob      gnawers       infantry  115   12     7  0 -        light     5 foot  blade  4     1-1   4 swarm
+long-tails      gnawers       spears    105    9    11  0 -        light     5 foot  spear  6     1-1   4 brace,swarm
+pebble-slingers gnawers       ranged    140    8    11  0 -        light     5 foot  arrow  5     1-3   5 skirmish
+dog-riders      gnawers       cavalry   110    5    23  0 -        cavalry   8 hoof  blade  11    1-1   5 swarm
+stink-thrower   gnawers       siege     130    4    18  0 -        engine    4 wheel siege  8x3   3-6   3 venom,splash
+pipers          gnawers       special    70    4    18  0 -        light     5 foot  blade  9     1-1   5 leader,smoke
+sewer-guard     gnawers       infantry   95    7    16  1 block:30 light     4 foot  blade  8     1-1   4 shieldwall
+cutpurses       gnawers       infantry  120    6    13  0 -        light     6 foot  blade  9     1-1   5 stealth,ambush
+plague-walkers  gnawers       infantry   95    6    18  0 -        light     4 foot  blade  9     1-1   4 venom,burst
+dart-blowers    gnawers       ranged    175    6    11  0 -        light     5 foot  arrow  7     2-4   5 stealth,venom
+barrel-gunners  gnawers       ranged    180    3    22  0 -        light     4 foot  arrow  24    2-5   5 pierce
+cellar-beasts   gnawers       cavalry   145    4    39  0 -        monster   7 foot  blade  15    1-1   4 frenzy,drain
+scrap-rocket    gnawers       siege     155    2    24  0 -        engine    3 wheel siege  19x2  4-8   3 burn,splash
+powder-runners  gnawers       special    85    6    10  0 -        light     6 foot  blade  6     1-1   4 burst,sapper
+tunnelers       gnawers       special    90    6    16  1 -        light     5 foot  blade  9     1-1   4 drain,tunnel
+rat-king        gnawers       special   165    1   225  0 -        monster   4 foot  blade  9x8   1-1   4 regrow,dread
+
+# Cold-blooded marsh people and the great beasts they raise.
+scale-guard     saurians      infantry  110    4    29  3 shell:20 heavy     4 foot  blade  13    1-1   4 swim
+fang-spears     saurians      spears     85    5    21  2 shell:15 light     4 foot  spear  10    1-1   4 brace
+sun-javelins    saurians      ranged    150    4    20  1 -        light     5 foot  arrow  13    1-3   5 overwatch
+raptor-riders   saurians      cavalry   135    3    51  1 -        cavalry   8 hoof  blade  22    1-1   5 leap
+spitter-beast   saurians      siege     130    1   145  3 -        monster   3 foot  siege  19x3  2-5   3 venom,splash
+sun-priests     saurians      special   115    3    24  0 -        light     4 foot  magic  14    2-3   5 leader,firestorm
+swamp-runners   saurians      infantry   95    6    14  0 -        light     6 foot  blade  8     1-1   5 swim,nimble
+blowpipes       saurians      ranged    115    5    13  0 -        light     5 foot  arrow  8     1-3   5 skirmish,venom
+temple-blades   saurians      infantry  110    3    34  3 -        heavy     4 foot  blade  22    1-1   4 frenzy
+mudlurkers      saurians      infantry  105    4    26  1 -        light     4 foot  blade  17    1-1   4 stealth,swim
+frill-guard     saurians      spears     85    4    25  2 -        light     4 foot  spear  12    1-1   4 brace,dread
+chameleons      saurians      ranged    145    3    17  0 -        light     5 foot  arrow  16    2-4   6 stealth,deadeye
+wing-riders     saurians      cavalry   225    2    82  0 -        flyer     8 fly   spear  20x2  1-1   7 swoop
+sun-mirror      saurians      siege     210    1   135  1 -        monster   3 foot  magic  14x4  3-5   5 burn,aim
+three-horn      saurians      special   355    1   300  5 -        monster   5 foot  blade  23x4  1-1   4 charge,shove
+thunder-jaw     saurians      special   365    1   275  3 -        monster   5 foot  blade  29x4  1-1   5 dread,drain
+sun-serpent     saurians      special   580    1   300  2 -        flyer     8 fly   magic  28x4  1-1   7 breath,pierce
+
+# Shells, stings and numbers.
+drones          hive          infantry  100   12     8  0 -        light     4 foot  blade  4     1-1   4 swarm
+long-stingers   hive          spears     95    8    12  1 -        light     4 foot  spear  7     1-1   4 brace,venom
+acid-ants       hive          ranged    130    7    12  0 -        light     4 foot  magic  6     1-3   4 pierce
+leapers         hive          cavalry   115    5    22  0 -        cavalry   7 foot  blade  12    1-1   5 leap
+bombardiers     hive          siege     125    3    32  3 shell:15 heavy     3 foot  siege  12x2  2-5   3 burn,splash
+brood-mother    hive          special   195    1   235  2 -        monster   3 foot  magic  12x4  1-2   5 leader,mend
+soldier-ants    hive          infantry  100    8    13  2 -        light     4 foot  blade  7     1-1   4 shieldwall
+web-spinners    hive          ranged    115    4    19  0 -        light     4 foot  arrow  10    2-4   5 climb,snare
+mantises        hive          infantry  125    3    29  0 -        light     5 foot  blade  11x2  1-1   5 stealth,flurry
+stag-beetles    hive          infantry  140    2    64  6 shell:25 heavy     3 foot  blade  14x2  1-1   4 shove
+needle-wasps    hive          ranged    220    8    12  0 -        flyer     7 fly   arrow  5     1-2   6 skirmish,venom
+locusts         hive          cavalry   150   12     8  0 -        flyer     8 fly   blade  4     1-1   5 swarm
+boulder-rollers hive          siege     120    2    46  4 -        heavy     5 foot  blade  28    1-1   3 charge,sapper
+lamp-flies      hive          special   145    8    13  0 -        flyer     7 fly   magic  7     1-1   6 burn,burst
+antlions        hive          special   150    3    44  3 -        heavy     4 foot  blade  20    1-1   4 venom,tunnel
+centipede       hive          special   325    1   230  4 -        monster   6 foot  blade  11x6  1-1   4 climb,venom
+
+# The old dead, still in step. Slow and cheap, and those who fall can be raised.
+bone-soldiers   undead        infantry   85    7    13  1 block:20 light     3 foot  blade  9     1-1   4 hollow,shieldwall
+shamblers       undead        infantry   90    8    20  0 -        light     3 foot  blade  9     1-1   3 swarm
+barrow-guard    undead        infantry  130    4    33  4 block:30 heavy     3 foot  blade  19    1-1   4 hollow,steady
+ghouls          undead        infantry   90    5    22  0 -        light     6 foot  blade  10    1-1   5 drain,nimble
+grave-pikes     undead        spears    105    6    18  1 -        light     3 foot  spear  12    1-1   4 brace,hollow
+bone-archers    undead        ranged    120    6    10  0 -        light     3 foot  arrow  9     2-4   4 hollow,volley
+corpse-lights   undead        ranged    130    4    15  0 -        light     5 foot  magic  11    2-4   5 blink,burn
+banshees        undead        ranged    105    3    22  0 -        light     5 foot  magic  15    1-3   5 dread,warcry
+dead-riders     undead        cavalry   160    3    47  2 -        cavalry   7 hoof  blade  22    1-1   4 charge,hollow
+barrow-hounds   undead        cavalry   110    5    22  0 -        cavalry   7 hoof  blade  11    1-1   5 swarm,hollow
+skull-thrower   undead        siege     135    3    24  0 -        engine    3 wheel siege  13x3  3-6   3 splash
+dirge-bell      undead        siege     110    1    80  1 -        engine    3 wheel magic  16x4  2-4   4 dread,hex
+gravediggers    undead        special   140    3    25  0 -        light     4 foot  blade  13    1-1   4 sapper,raise
+corpse-cart     undead        special    75    2    69  0 -        light     4 foot  blade  17    1-1   4 hollow,mend
+bone-colossus   undead        special   200    1   245  3 -        monster   3 foot  blade  28x4  1-1   4 hollow,regrow
+grave-king      undead        special   290    1   105  2 ward:20  heavy     4 foot  magic  16x3  1-3   5 leader,raise
+bone-dragon     undead        special   505    1   330  2 -        flyer     5 fly   magic  28x4  1-1   5 breath,dread
+
+# Old houses of the night. Few and dear, they heal from the wounds they cause.
+blood-knights   vampires      cavalry   225    3    52  5 -        cavalry   7 hoof  blade  23    1-1   5 charge,drain
+courtiers       vampires      infantry  170    4    39  1 -        light     6 foot  blade  20    1-1   6 drain,nimble
+thralls         vampires      infantry   80    7    14  0 -        light     4 foot  blade  7     1-1   4 bloodscent
+coffin-bearers  vampires      infantry  115    4    35  4 -        heavy     3 foot  blade  13    1-1   4 bulwark,steady
+mist-walkers    vampires      infantry  115    4    30  0 -        light     5 foot  blade  17    1-1   5 blink,ambush
+stake-bearers   vampires      spears    155    5    31  2 -        light     4 foot  spear  18    1-1   5 brace,drain
+night-hunters   vampires      ranged    195    4    19  0 -        light     5 foot  arrow  14    2-4   6 bloodscent,stealth
+blood-singers   vampires      ranged    175    4    23  0 -        light     4 foot  magic  15    2-4   5 drain,hex
+cup-bearers     vampires      ranged    140    4    24  0 -        light     4 foot  magic  13    1-3   5 drain,surge
+dire-wolves     vampires      cavalry   105    4    26  0 -        cavalry   8 hoof  blade  13    1-1   6 bloodscent,swarm
+night-organ     vampires      siege     140    1    85  0 -        engine    3 wheel siege  20x5  3-6   4 splash,dread
+chandelier      vampires      siege     180    2    34  0 -        engine    4 wheel magic  24x2  2-5   4 burn
+bat-cloud       vampires      special   145    9     6  0 -        flyer     7 fly   blade  6     1-1   6 swarm,drain,keen-ears
+gargoyles       vampires      special   185    3    55  4 -        flyer     6 fly   blade  21    1-1   5 steady,swoop
+black-coach     vampires      special   125    1   140  2 -        cavalry   7 hoof  blade  29    1-1   5 gate
+countess        vampires      special   230    1   150  1 ward:20  light     5 foot  magic  15x3  1-2   6 drain,leader
+
+# The last big people. A handful of them is an army, and walls are something they step through.
+hill-giant      giants        infantry  185    1   180  1 -        monster   4 foot  blade  26x4  1-1   5 trample
+young-giants    giants        infantry  155    3    57  0 -        monster   5 foot  blade  27    1-1   5 frenzy,trample
+cliff-giant     giants        infantry  210    1   200  6 -        monster   3 foot  blade  29x4  1-1   4 steady,trample
+hill-sleeper    giants        infantry  195    1   150  3 -        monster   3 foot  blade  26x4  1-1   4 stealth,ambush
+pine-pikes      giants        spears    170    2    72  1 -        monster   4 foot  spear  23x2  1-1   5 brace,trample
+rock-throwers   giants        ranged    265    2    70  0 -        monster   4 foot  arrow  26x2  2-4   5 splash
+one-eye         giants        ranged    325    1   140  1 -        monster   4 foot  arrow  45x2  2-5   6 aim,deadeye
+storm-giant     giants        ranged    270    1   130  0 -        monster   4 foot  magic  26x3  2-4   5 chill,volley
+mammoth-riders  giants        cavalry   235    1   170  2 -        cavalry   6 hoof  blade  26x3  1-1   5 charge,trample
+giant-hounds    giants        cavalry   240    2    87  0 -        cavalry   8 hoof  blade  26x2  1-1   6 swarm,bloodscent
+hill-slinger    giants        siege     195    1   130  0 -        monster   3 foot  siege  24x5  3-6   5 splash
+gate-crasher    giants        siege     175    1   170  2 -        monster   4 foot  blade  30x3  1-1   4 sapper,charge
+two-heads       giants        special   230    1   255  1 -        monster   4 foot  blade  22x4  1-1   6 trample,flurry
+old-mother      giants        special   165    1   160  1 -        monster   4 foot  blade  20x3  1-1   5 mend,surge
+horn-blower     giants        special   150    1   150  1 -        monster   4 foot  blade  22x3  1-1   5 leader,rally
+mountain-king   giants        special   345    1   395  4 -        monster   3 foot  blade  34x5  1-1   5 trample,warcry
+
+# They grew overnight. Where their spores lie, they heal and stand firm.
+sprouts         sporelings    infantry   95   10     8  0 -        light     4 foot  blade  5     1-1   4 swarm,sporing
+cap-guard       sporelings    infantry  105    4    25  3 block:30 heavy     4 foot  blade  13    1-1   4 rooted,shieldwall
+puffballs       sporelings    infantry   95    5    22  0 -        light     4 foot  blade  12    1-1   4 burst,sporing
+bark-shelves    sporelings    infantry  125    3    44  4 -        heavy     3 foot  blade  20    1-1   4 rooted,fortify
+stalk-pikes     sporelings    spears    105    5    23  1 -        light     4 foot  spear  13    1-1   4 brace,rooted
+inkcaps         sporelings    ranged    135    4    19  0 -        light     4 foot  arrow  11    2-4   5 venom,sporing
+glowcaps        sporelings    ranged    135    3    23  0 -        light     4 foot  magic  17    2-4   6 rooted,surge
+needle-caps     sporelings    ranged    130    5    17  0 -        light     5 foot  arrow  9     1-3   5 skirmish,rooted
+snail-riders    sporelings    cavalry   140    3    51  4 -        cavalry   5 hoof  blade  18    1-1   4 climb,rooted
+toad-riders     sporelings    cavalry   100    3    40  0 -        cavalry   7 hoof  blade  17    1-1   5 rooted,leap
+spore-mortar    sporelings    siege     150    3    38  0 -        engine    3 wheel siege  17x2  4-6   4 venom,sporing
+log-roller      sporelings    siege     160    2    68  1 -        engine    4 wheel siege  19x4  2-5   4 rooted,splash
+drifters        sporelings    special    80    6    11  0 -        flyer     5 fly   magic  8     1-1   5 chill,sporing
+ring-elder      sporelings    special    90    3    28  1 -        light     4 foot  magic  14    1-2   5 leader,bloom
+spore-mother    sporelings    special   235    1   255  2 -        monster   3 foot  magic  27x3  2-3   5 sporing,bloom
+mould-hulk      sporelings    special   210    1   270  2 -        monster   3 foot  blade  30x4  1-1   4 rooted,regrow
+
+# Engineers and the machines they love. The clockwork is strong, as long as someone is near to wind it.
+tin-soldiers    clockmakers   infantry  100    6    16  2 -        light     5 foot  blade  10    1-1   4 clockwork,shieldwall
+pendulum-men    clockmakers   infantry  185    2    66  3 -        heavy     5 foot  blade  30x2  1-1   4 clockwork,pierce
+tick-tocks      clockmakers   infantry   75    4    20  0 -        light     6 foot  blade  12    1-1   4 clockwork,burst
+lock-breakers   clockmakers   infantry   90    4    26  2 -        light     4 foot  blade  14    1-1   4 sapper,keeper
+brass-pikes     clockmakers   spears    130    5    21  3 -        heavy     5 foot  spear  13    1-1   4 clockwork,brace
+pistoleers      clockmakers   ranged    140    5    18  0 -        light     4 foot  arrow  10    1-3   5 skirmish,keeper
+repeaters       clockmakers   ranged    205    3    31  2 -        light     5 foot  arrow  7x3   2-4   5 clockwork,overwatch
+burning-glass   clockmakers   ranged    165    1    75  0 -        engine    4 wheel magic  24x3  2-5   6 clockwork,deadeye
+windup-knights  clockmakers   cavalry   235    3    59  5 -        cavalry   8 hoof  blade  25    1-1   4 clockwork,charge
+penny-farthings clockmakers   cavalry   150    4    32  0 -        cavalry   9 hoof  blade  16    1-1   6 skirmish,keeper
+hour-hammer     clockmakers   siege     165    3    26  1 -        engine    5 wheel siege  14x3  3-6   4 clockwork,splash
+drill-mole      clockmakers   siege     100    1   135  4 -        engine    4 wheel blade  29x4  1-1   4 sapper,tunnel
+key-keepers     clockmakers   special   110    4    35  0 -        light     5 foot  blade  12    1-1   5 keeper,wind
+cuckoo-flight   clockmakers   special   155    4    30  1 -        flyer     7 fly   blade  16    1-1   6 clockwork,swoop
+clock-tower     clockmakers   special   350    1   300  6 -        monster   4 foot  blade  33x5  1-1   5 clockwork,bulwark
+guild-master    clockmakers   special   160    3    42  1 -        light     4 foot  arrow  18    1-3   5 leader,keeper
+
+# Avians, the people of the high nests. They see far, strike fast and break easily.
+cockerels       avians        infantry   90    5    19  1 -        light     5 foot  blade  11    1-1   5 frenzy
+magpies         avians        infantry   90    4    16  0 -        light     6 foot  blade  13    1-1   6 stealth,ambush
+penguins        avians        infantry   95    5    23  3 -        heavy     3 foot  blade  11    1-1   4 shieldwall,swim
+woodpeckers     avians        infantry   95    4    22  1 -        light     5 foot  blade  15    1-1   5 sapper,pierce
+crane-dancers   avians        spears     85    4    19  0 -        light     6 foot  spear  13    1-1   6 brace,nimble
+owl-archers     avians        ranged    180    4    19  0 -        light     5 foot  arrow  13    2-4   8 aim,overwatch
+wind-callers    avians        ranged    110    3    19  0 -        light     5 foot  magic  15    2-4   7 chill,shove
+kingfishers     avians        ranged    110    4    15  0 -        light     6 foot  arrow  10    1-3   6 skirmish,swim
+ostrich-riders  avians        cavalry   125    3    38  0 -        cavalry   9 hoof  blade  17    1-1   7 charge
+terror-birds    avians        cavalry   180    2    69  1 -        cavalry   7 hoof  blade  24x2  1-1   6 bloodscent,leap
+egg-thrower     avians        siege     145    3    21  0 -        engine    4 wheel siege  14x3  3-6   5 splash,burn
+nest-tower      avians        siege     195    2    37  0 -        engine    3 wheel arrow  18x3  2-4   8 overwatch
+hawk-lancers    avians        special   195    3    56  0 -        flyer     9 fly   blade  26    1-1   8 charge,swoop
+crow-mob        avians        special   120    8     8  0 -        flyer     7 fly   blade  6     1-1   7 swarm,drain
+storks          avians        special   120    3    37  0 -        flyer     7 fly   blade  11    1-1   7 mend,gate
+great-roc       avians        special   305    1   220  1 -        flyer     7 fly   blade  27x3  1-1   8 dread,charge

@@ -1,0 +1,54 @@
+namespace game
+
+// How units are described in words.
+
+/// "glade-spears" reads better as "Glade spears". One faction's name has an article where it stands alone,
+/// and two were renamed after their ids were in saves, logs and art. Nothing stays nothing.
+fn title(id: str) -> str {
+    if id.is_empty() { return "" }
+    if id == "hive" { return "The Hive" }
+    if id == "vampires" { return "Bloodsworn" }
+    if id == "clockmakers" { return "Cogs" }
+    let s = id.replace("-", " ")
+    "${std.text.upper(s[..1])}${s[1..]}"
+}
+
+fn range_text(r: (i32, i32)) -> str { if r.0 == r.1 { "${r.0}" } else { "${r.0} to ${r.1}" } }
+
+fn summary(s: rules.Stats) -> str {
+    let reach = if s.far == 1 { "melee" } else { "range ${s.near}-${s.far}" }
+    "${title(rules.CLASSES[s.class])}, ${rules.ATTACKS[s.attack]} $reach"
+}
+
+/// The classes a unit hits hardest, or those it hits least, from the match-up table.
+fn against(book: rules.Book, s: rules.Stats, good: bool) -> str {
+    let all: Vec<str> = []
+    for c in 0..rules.FOES.len() {
+        let n = rules.matchup(book.matchups, s.attack, c)
+        if if good { n > 105 } else { n < 95 } { all.push("${rules.FOES[c]}${if n == 0 { " (never hits them)" } else { "" }}") }
+    }
+    let out = ""
+    for i in 0..all.len() { out.push("${if i == 0 { "" } else if i + 1 == all.len() { " and " } else { ", " }}${all[i]}") }
+    if out.is_empty() { "nothing in particular" } else { out }
+}
+
+/// The same as a list for a card: "cavalry, flyers". Empty when there is none.
+fn kinds(book: rules.Book, s: rules.Stats, good: bool) -> str {
+    let all: Vec<str> = []
+    for c in 0..rules.FOES.len() {
+        let n = rules.matchup(book.matchups, s.attack, c)
+        if if good { n > 105 } else { n < 95 } { all.push("${rules.FOES[c]}${if n == 0 { " (can't hit)" } else { "" }}") }
+    }
+    let out = ""
+    for i in 0..all.len() { out.push("${if i == 0 { "" } else { ", " }}${all[i]}") }
+    out
+}
+
+/// Flyers and engines win no match for shrines or bases alone, and nothing about them says so.
+const CANT_HOLD: str = "Can't take shrines, bases or keeps."
+
+/// How many squads of a unit an army may have.
+fn most_text(s: rules.Stats) -> str { if s.dragon() { "Only one dragon in an army." } else if s.most() == 1 { "Only one of these in an army." } else { "Only ${s.most()} of a kind in an army." } }
+
+/// A unit without a picture, on the board.
+fn emblem(u: rules.UnitType, x: f32, y: f32, radius: f32, color: raylib.Color) needs { raylib.RL, Lettering } { standard(u, x, y, radius * 1.15, color) }

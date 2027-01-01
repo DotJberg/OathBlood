@@ -1,0 +1,111 @@
+X:1
+T:The Oath
+C:Blood Game
+%use title screen and menus, the main theme
+% The main theme of the game. Its first two bars, a leap of a fifth and a walk back down, come back in the other tracks.
+% Form: A 8 (horn), A 8 (recorder, strings), B 8 (lifts to F), A 8 (all, fiddle on top), call 4.
+%mix 1 1.5 2 1.45 7 0.75 8 0.6 3 0.9
+%tone -2 6
+%%MIDI beat 88 78 70 4
+M:4/4
+L:1/8
+Q:1/4=88
+K:Ddor
+%def dm D,A,DF AFDA,
+%def c C,G,CE GECG,
+%def am A,,E,A,C ECA,E,
+%def f F,CFA cAFC
+%def g G,,D,G,B, DB,G,D,
+%def bb _B,,F,_B,D FD_B,F,
+%def gm G,,D,G,_B, D_B,G,D,
+%def gc G,,D,G,B, C,G,CE
+%def drone [D,,D,A,]8
+%def beat C4 F2 FF
+%def march C2 zF C2 FF
+%def full C2 DC FC DD
+V:1 name="Recorder"
+%%MIDI channel 1
+Z8 |
+!f! d4 a3 g | f3 e d2 A2 | c4 g3 f | e3 d c2 A2 |
+d4 a3 b | c'3 d' c'2 a2 | b2 g2 e2 c2 | d6 z2 |
+!mf! f4 c'3 a | g4 e3 g | g4 d'3 b | a6 f2 |
+f4 d'3 c' | c'3 a f2 a2 | g2 _b2 a2 g2 | a4 e2 ^c2 |
+!f! d4 a3 g | f3 e d2 A2 | c4 g3 f | e3 d c2 A2 |
+d4 a3 b | c'3 d' c'2 a2 | b2 g2 e2 c2 | d8 |
+!mf! z4 d2 a2 | g6 e2 | d8 | z8 |
+V:2 name="Horn"
+%%MIDI channel 2
+!f! D4 A3 G | F3 E D2 A,2 | C4 G3 F | E3 D C2 A,2 |
+D4 A3 B | c3 B A2 F2 | G2 A2 B2 G2 | A6 z2 |
+!mf! D8 | A,4 D4 | E8 | C4 E4 |
+F4 D4 | A4 F4 | G4 E4 | D6 z2 |
+!mf! A4 F4 | E4 G4 | B4 G4 | F4 A4 |
+B4 F4 | A4 c4 | _B4 G4 | E4 A4 |
+!f! D4 A3 G | F3 E D2 A,2 | C4 G3 F | E3 D C2 A,2 |
+D4 A3 B | c3 d c2 A2 | B2 G2 E2 C2 | D8 |
+!mf! D8 | E4 C4 | A,4 D4 | E4 A,4 |
+V:3 name="Strings"
+%%MIDI channel 3
+!p! [A,DF]8 | [A,DF]8 | [G,CE]8 | [A,CE]8 |
+[A,DF]8 | [A,CF]8 | [G,B,D]8 | [A,DF]8 |
+!mf! [A,DF]8 | [DFA]8 | [CEG]8 | [CEA]8 |
+[DFA]8 | [CFA]8 | [B,DG]4 [CEG]4 | [A,DF]8 |
+!mf! [CFA]8 | [CEG]8 | [DGB]8 | [DFA]8 |
+[DF_B]8 | [CFA]8 | [DG_B]8 | [^CEA]8 |
+!f! [DFA]4 [DFd]4 | [DFA]8 | [CEG]4 [CGc]4 | [CEA]8 |
+[DFA]4 [DAd]4 | [CFA]4 [Fac]4 | [DGB]4 [CEG]4 | [DFA]8 |
+!mf! [A,DF]8 | [G,CE]8 | [A,DF]8 | [A,CE]4 [A,^CE]4 |
+V:5 name="Bass"
+%%MIDI channel 5
+!mf! D,,6 A,,2 | D,,6 A,,2 | C,,8 | A,,6 G,,2 |
+D,,8 | F,,6 C,2 | G,,6 B,,2 | D,8 |
+!mf! D,,6 A,,2 | F,,4 D,,4 | C,,6 G,,2 | A,,4 G,,4 |
+D,,6 A,,2 | F,,6 F,,2 | G,,4 C,4 | D,6 C,2 |
+F,,6 C,2 | E,,6 C,2 | G,,6 D,2 | F,,6 D,2 |
+_B,,6 F,,2 | A,,6 F,,2 | G,,4 G,,4 | A,,8 |
+!f! D,,4 D,,2 A,,2 | F,,4 D,,4 | C,,4 C,,2 G,,2 | A,,4 G,,4 |
+D,,4 D,,2 A,,2 | F,,4 F,,2 C,2 | G,,4 C,4 | D,,8 |
+!mf! D,,6 A,,2 | C,,6 G,,2 | D,,6 A,,2 | A,,4 A,,2 C,2 |
+V:7 name="Harp"
+%%MIDI channel 7
+!mf! $dm*2 | $c | $am | $dm | $f | $g | $dm |
+!mf! $dm*2 | $c | $am | $dm | $f | $gc | $dm |
+!mf! $f | $c | $g | $dm | $bb | $f | $gm | A,,E,A,^C EAe^c |
+!f! $dm*2 | $c | $am | $dm | $f | $gc | $dm |
+!mf! $dm | $c | $dm | A,,E,A,C EA^ce |
+V:8 name="Hurdy-gurdy"
+%%MIDI channel 8
+!mp! $drone*2 | [C,,C,G,]8 | [A,,A,E]8 | $drone | [F,,F,C]8 | [G,,G,D]8 | $drone |
+Z8 | Z8 |
+!mp! [D,A,]8 | [D,A,]8 | [C,G,]8 | [A,,E,]8 | [D,A,]8 | [F,C]8 | [G,D]4 [C,G,]4 | [D,A,]8 |
+!mp! $drone | [C,,C,G,]8 | $drone | [A,,A,E]8 |
+V:9 name="Choir"
+%%MIDI channel 9
+Z8 |
+!p! [DA]8 | [FA]8 | [EG]8 | [EA]8 | [FA]8 | [Fc]8 | [GB]4 [Gc]4 | [Fd]8 |
+!mp! [FAc]8 | [EGc]8 | [GBd]8 | [FAd]8 | [F_Bd]8 | [FAc]8 | [G_Bd]8 | [EA^c]8 |
+!f! [Ad]4 [Af]4 | [Ad]8 | [Gc]4 [Ge]4 | [Ae]8 | [Ad]4 [df]4 | [cf]8 | [Bd]4 [Gc]4 | [FAd]8 |
+!mp! [FAd]8 | [EGc]8 | [FAd]8 | [EA^c]8 |
+V:11 name="Bell"
+%%MIDI channel 11
+!f! D8 | Z7 | !mp! d8 | Z7 | !mf! f8 | z8 | g8 | z8 | _b8 | z8 | g8 | a8 |
+!f! d8 | z8 | c8 | z8 | d8 | f8 | g4 c4 | d8 |
+!mf! d8 | c8 | d8 | a8 |
+V:12 name="War drums"
+%%MIDI channel 12
+!mf! C4 z2 FF | C8 | C4 z2 FF | C8 | C4 z2 FF | C8 | C4 z2 FF | C2 F2 FFFF |
+!mf! $beat*7 | C2 F2 FFFF |
+!mf! $march*7 | C2 FF F/F/F/F/ F/F/F/F/ |
+!f! $full*3 | C2 DC FF F/F/F/F/ | $full*3 | C4 z2 FF |
+!mf! C4 z2 FF | C4 F2 FF | C4 z2 FF | C2 F2 F/F/F/F/ F/F/F/F/ |
+V:13 name="Fiddle"
+%%MIDI channel 13
+Z8 | Z8 |
+!mp! z4 F2 A2 | G6 E2 | z4 G2 B2 | A6 F2 | z4 F2 _B2 | A6 c2 | _B4 G4 | A8 |
+!f! d4 a3 g | f3 e d2 A2 | c4 g3 f | e3 d c2 A2 | d4 a3 b | c'3 d' c'2 a2 | b2 g2 e2 c2 | d8 |
+Z4 |
+V:14 name="Low brass"
+%%MIDI channel 14
+Z8 | Z8 | Z8 |
+!mf! [D,A,]6 A,2 | [F,A,]4 D,4 | [C,G,]6 G,2 | [A,,E,]4 G,4 | [D,A,]6 A,2 | [F,C]4 F,4 | [G,D]4 [C,G,]4 | [D,A,]8 |
+Z4 |

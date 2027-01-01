@@ -1,0 +1,375 @@
+namespace game
+
+// The settings screen. It lies over whatever screen was open, and every change takes effect at once.
+
+@derive(Copy, Eq)
+enum Tab { Picture, Sound, Play }
+
+/// What the screens share: the pictures, the sounds and the settings.
+pub struct Kit {
+    art: Art
+    audio: Audio
+    settings: Settings
+    /// The settings screen is open, on this page.
+    open: bool = false
+    /// The size of the monitor.
+    screen: (i32, i32)
+    /// The size of the window while it doesn't fill the screen, or when it last didn't.
+    window: (i32, i32)
+    tab: Tab = .Picture
+    notice: str = ""
+    /// The help pages are open.
+    help: bool = false
+    page: u64 = 0
+    /// The oath that is explained there.
+    oath: u64 = 0
+    /// The menu of a battle is open, perhaps with its question about leaving. The answer was yes.
+    paused: bool = false
+    asking: bool = false
+    parted: bool = false
+    /// The player leaves, and the match waits.
+    later: bool = false
+    /// Esc was pressed and nobody has gone back yet.
+    back: bool = false
+    /// What the Picture page of the settings keeps between frames.
+    form: PictureForm = PictureForm {}
+    /// The seconds each frame of a match counts for, whatever it took, or 0 for as long as it took. Only `Trial` sets it.
+    tick: f32 = 0.0
+}
+
+const SPEED_NAMES: [str; 3] = ["Normal", "Fast", "Instant"]
+
+fn Kit.options(mut k: Kit) needs { raylib.RL, Lettering } {
+    curtain()
+    let a = Area { x: (PAGE_W - 760) / 2, y: (PAGE_H - 700) / 2, w: 760, h: 700 }
+    panel(a)
+    carve("Settings", a.x + 32, a.y + 20, 38, PAPER)
+    let tabs: [(Tab, str); 3] = [(.Picture, "Picture"), (.Sound, "Sound"), (.Play, "Game and controls")]
+    for i in 0..tabs.len() {
+        if tab(Area { x: a.x + 32 + i.to_i32() * 232, y: a.y + 80, w: 232, h: 40 }, tabs[i].1, k.tab == tabs[i].0) { k.tab = tabs[i].0 }
+    }
+    let s = k.settings
+    match k.tab {
+        .Picture => s.picture(a.x + 32, a.y + 146, k.screen, k.window, mut k.form)
+        .Sound => s.sound(a.x + 32, a.y + 146)
+        .Play => s.playing(a.x + 32, a.y + 146)
+    }
+    if k.tab != .Picture { k.form = PictureForm {} }
+    k.settings = s
+    text(k.notice, a.x + 32, a.y + a.h - 46, 16, BAD)
+    if button(Area { x: a.x + a.w - 212, y: a.y + a.h - 64, w: 180, h: 44 }, "Done", false, true) { k.open = false }
+}
+
+/// The menu of a battle. Giving up is in here and asks first, so no stray click can do it.
+/// `kept` says that the match has a file, and one alone can wait in it.
+fn Kit.pause(mut k: Kit, b: Battle, line: Line, kept: bool) needs { raylib.RL, Lettering } {
+    curtain()
+    let over = b.m.over || line.lost() is .Some(_)
+    let alone = !line.table.is_empty() && !line.table[0].has_guests()
+    let waits = alone && kept && !over
+    let h = if waits { 540 } else { 484 }
+    if k.asking && !over { return k.ask_parting(b, line, h) }
+    let a = Area { x: (PAGE_W - 400) / 2, y: (PAGE_H - h) / 2, w: 400, h }
+    panel(a)
+    let middle = a.x + a.w / 2
+    let timed = !line.table.is_empty() && line.table[0].game.timer > 0
+    carve_centred(if alone && !timed { "Paused" } else { "Menu" }, middle, a.y + 24, 38, PAPER)
+    centred(if !alone { "The match goes on while this is open." } else if timed { "The clock for your turn keeps running." } else { "The computer waits." }, middle, a.y + 72, 16, DIM)
+    let x = a.x + 50
+    if big_button(Area { x, y: a.y + 108, w: 300, h: 62 }, "Back to battle", "", true, 0.0) { k.paused = false }
+    if icon_button(Area { x, y: a.y + 186, w: 300, h: 48 }, I_GEAR, "Settings", false, true) { k.open = true }
+    if icon_button(Area { x, y: a.y + 242, w: 300, h: 48 }, I_BOOK, "Rules", false, true) { k.help = true }
+    if icon_button(Area { x, y: a.y + 298, w: 300, h: 48 }, I_LENS, "Controls", false, true) {
+        k.tab = .Play
+        k.open = true
+    }
+    if over { return }
+    if waits && button(Area { x, y: a.y + 354, w: 300, h: 48 }, "Leave and continue later", false, true) {
+        k.later = true
+        k.paused = false
+    }
+    fill(Area { x, y: a.y + h - 116, w: 300, h: 1 }, rgb(EDGE))
+    if button(Area { x, y: a.y + h - 94, w: 300, h: 48 }, "${b.parting(line).2}...", false, true) { k.asking = true }
+}
+
+fn Kit.ask_parting(mut k: Kit, b: Battle, line: Line, h: i32) needs { raylib.RL, Lettering } {
+    let a = Area { x: (PAGE_W - 560) / 2, y: (PAGE_H - h) / 2, w: 560, h }
+    parchment(a)
+    let (title, words, go) = b.parting(line)
+    let middle = a.x + a.w / 2
+    carve_centred(title, middle, a.y + 56, 38, SEPIA)
+    let _ = paragraph(words, a.x + 60, a.y + 122, a.w - 120, 20, SEPIA)
+    if button(Area { x: middle - 110, y: a.y + 226, w: 220, h: 44 }, go, false, true) {
+        k.asking = false
+        k.paused = false
+        k.parted = true
+    }
+    // Where the button before was, so that a second click by mistake stays.
+    if big_button(Area { x: middle - 150, y: a.y + h - 102, w: 300, h: 62 }, "Keep playing", "", true, 0.0) {
+        k.asking = false
+        k.paused = false
+    }
+}
+
+/// Where the choices of every row begin, right of its name and what it does.
+const CHOICES: i32 = 300
+
+/// A row of the settings screen: the name on the left, the choices on the right.
+fn row(name: str, about: str, x: i32, y: i32, names: Vec<str>, now: u64) -> u64 needs { raylib.RL, Lettering } {
+    caption(name, about, x, y, false)
+    choices(Area { x: x + CHOICES, y, w: 396, h: 38 }, names, now)
+}
+
+/// A switch.
+fn on_off(name: str, about: str, x: i32, y: i32, now: bool, lit: bool) -> bool needs { raylib.RL, Lettering } {
+    caption(name, about, x, y, lit)
+    choices(Area { x: x + CHOICES, y, w: 154, h: 38 }, ["On", "Off"], if now { 0 } else { 1 }) == 0
+}
+
+/// Fullscreen starts at the monitor's own size, and an ordinary window is smaller than that.
+/// It gets back the size it had, `window`.
+fn Settings.fit_screen(mut s: Settings, screen: (i32, i32), window: (i32, i32)) {
+    let (w, h): (i32, i32) = if s.mode == FULLSCREEN { screen } else if window.0 < screen.0 { window } else { (1280, 720) }
+    s.width = w
+    s.height = h
+}
+
+test "after fullscreen the window has its old size again" {
+    let s = Settings { mode: WINDOWED, width: 1280, height: 800 }
+    for mode in [FULLSCREEN, WINDOWED, BORDERLESS, WINDOWED] {
+        s.mode = mode
+        s.fit_screen((1920, 1080), (1280, 800))
+        assert (s.width, s.height) == (if mode == FULLSCREEN { (1920, 1080) } else { (1280, 800) })
+    }
+    s.fit_screen((1920, 1080), (1920, 1080))
+    assert (s.width, s.height) == (1280, 720)
+}
+
+/// What the Picture page keeps between frames: the row the keys are on and whether they are in use, the list that
+/// is open and the line the keys are on there, and the number being typed as the FPS limit.
+struct PictureForm { row: i32 = 0, keys: bool = false, open: i32 = -1, line: u64 = 0, typing: bool = false, typed: str = "", drag: bool = false }
+
+/// A key that was just pressed, or is held and repeats.
+fn struck(k: i32) -> bool needs { raylib.RL } { raylib.RL.IsKeyPressed(k) || raylib.RL.IsKeyPressedRepeat(k) }
+
+/// The name of a row, and under it what it does. A bar marks the one the keys are on.
+fn caption(name: str, about: str, x: i32, y: i32, lit: bool) needs { raylib.RL, Lettering } {
+    if lit { fill(Area { x: x - 14, y: y + 3, w: 4, h: 34 }, rgb(GOLD)) }
+    text(name, x, y + if about.is_empty() { 8 } else { 0 }, 20, PAPER)
+    text(about, x, y + 23, 16, DIM)
+}
+
+/// How far down a row of the Picture page is. The FPS limit has numbers under its bar.
+fn row_top(r: i32) -> i32 { r * 50 + if r > 3 { 16 } else { 0 } }
+
+/// Takes the typed number as the FPS limit, if there is one.
+fn PictureForm.commit(mut f: PictureForm, mut s: Settings) {
+    if !std.mem.take(mut f.typing) || f.typed.is_empty() { return }
+    s.limit = typed_limit(f.typed)
+}
+
+/// The sizes a window or a picture can have on a screen this large.
+fn sizes_on(w: i32, h: i32) -> Vec<(i32, i32)> {
+    let fit = [p for p in FORMATS if p.0 <= w && p.1 <= h]
+    if FORMATS.find_index({ p => p == (w, h) }) is .None { fit.push((w, h)) }
+    fit
+}
+
+test "only the smallest screen leaves no choice of a size" {
+    assert sizes_on(1280, 720) == [(1280, 720)]
+    for (w, h) in [(1280i32, 800i32), (1366, 768), (1920, 1080)] { assert sizes_on(w, h).len() > 1 && sizes_on(w, h).contains((w, h)) }
+}
+
+/// Window, size and interface size are lists to open, the FPS limit is a bar with stops and a box to type in, the
+/// quality three choices, the rest are switches. Up, Down and Tab walk through the rows, Left and Right change one, Enter opens a list.
+fn Settings.picture(mut s: Settings, x: i32, y: i32, screen: (i32, i32), window: (i32, i32), mut f: PictureForm) needs { raylib.RL, Lettering } {
+    let (w, h) = screen
+    let fit = sizes_on(w, h)
+    let nearest: u64 = 0
+    for i in 0..SCALES.len() {
+        if (SCALES[i] - s.scale).abs() < (SCALES[nearest] - s.scale).abs() { nearest = i }
+    }
+    let lists: Vec<Vec<str>> = [modes(), ["${p.0} x ${p.1}" for p in fit], ["$n%" for n in SCALES]]
+    let size = fit.find_index({ p => p.0 == s.width && p.1 == s.height })
+    let now: [u64; 3] = [s.mode.to_u64(), size ?? fit.len(), nearest]
+    let was_open = f.open
+    let whole = s.mode == BORDERLESS
+    // One size is no choice, so there is no list for it.
+    let fixed = whole || fit.len() == 1
+    // The keys first. A list that is open takes them all.
+    let back = raylib.RL.IsKeyDown(raylib.KEY_LEFT_SHIFT) || raylib.RL.IsKeyDown(raylib.KEY_RIGHT_SHIFT)
+    let tabbed = struck(raylib.KEY_TAB)
+    let step: i32 = if struck(raylib.KEY_DOWN) || tabbed && !back { 1 } else if struck(raylib.KEY_UP) || tabbed && back { -1 } else { 0 }
+    let turn: i32 = if struck(raylib.KEY_RIGHT) { 1 } else if struck(raylib.KEY_LEFT) { -1 } else { 0 }
+    let enter = entered() || raylib.RL.IsKeyPressed(raylib.KEY_SPACE)
+    let pick: Option<(i32, u64)> = .None
+    if step != 0 || turn != 0 || enter { f.keys = true }
+    if was_open >= 0 {
+        let lines = lists[was_open.to_u64()].len().to_i32()
+        f.line = std.num.clamp(f.line.to_i32() + step, 0, lines - 1).to_u64()
+        if enter {
+            pick = .Some((was_open, f.line))
+            f.open = -1
+        }
+    } else if f.typing && enter {
+        f.commit(mut s)
+    } else if f.keys {
+        if step != 0 {
+            f.commit(mut s)
+            f.row = (f.row + step + 9) % 9
+            if fixed && f.row == 1 { f.row += step }
+        }
+        if f.row < 3 {
+            let r = f.row.to_u64()
+            if enter {
+                f.open = f.row
+                f.line = std.num.min(now[r], lists[r].len() - 1)
+            } else if turn != 0 && !(now[r] == 0 && turn < 0) {
+                pick = .Some((f.row, std.num.min((now[r].to_i32() + turn).to_u64(), lists[r].len() - 1)))
+            }
+        } else if f.row == 3 {
+            if turn != 0 { s.limit = next_stop(s.limit, turn > 0) }
+        } else if f.row == 4 {
+            if turn != 0 { s.quality = std.num.clamp(s.quality + turn, UNSET, HIGH) }
+        } else if turn != 0 || enter {
+            match f.row {
+                5 => s.vsync = !s.vsync
+                6 => s.saving = !s.saving
+                7 => s.smooth = !s.smooth
+                _ => s.counter = !s.counter
+            }
+        }
+    }
+    // Under an open list nothing else takes the mouse.
+    if was_open >= 0 { Lettering.fence(.Some(Area { x: 0, y: 0, w: 1, h: 1 })) }
+    let lit = if f.keys { f.row } else { -1 }
+    let names: [str; 3] = ["Window", "Size", "Interface size"]
+    for r in 0..3i32 {
+        let at = Area { x: x + CHOICES, y: y + row_top(r), w: 250, h: 38 }
+        caption(names[r.to_u64()], if r == 2 { "Limited in a small window." } else { "" }, x, at.y, lit == r)
+        if r == 1 && fixed {
+            text(if whole { "Always the whole screen, $w x $h." } else { "$w x $h, the only size for this screen." }, at.x, at.y + 8, 20, PAPER)
+            continue
+        }
+        let label = if r == 1 && size is .None { "${s.width} x ${s.height}" } else { lists[r.to_u64()][now[r.to_u64()]].clone() }
+        if drop_button(at, label, f.open == r) {
+            f.open = r
+            f.row = r
+            f.keys = false
+            f.line = std.num.min(now[r.to_u64()], lists[r.to_u64()].len() - 1)
+        }
+    }
+    // The FPS limit: a bar that snaps to its stops, the last of them no limit, and a box for any other number.
+    let top = y + row_top(3)
+    caption("FPS limit", "Counts in a match. Menus have 60 at most.", x, top, lit == 3)
+    let bar = Area { x: x + CHOICES + 12, y: top + 4, w: 280, h: 22 }
+    let (mx, my) = mouse()
+    let (over, _) = touched(Area { x: bar.x - 12, y: bar.y - 6, w: bar.w + 24, h: bar.h + 12 })
+    // Only a press on the bar itself moves it, not one that closed a list above it.
+    if !raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT) { f.drag = false } else if over && raylib.RL.IsMouseButtonPressed(raylib.MOUSE_BUTTON_LEFT) { f.drag = true }
+    if f.drag {
+        s.limit = STOPS[std.num.clamp(((mx - bar.x) * 10 + bar.w) / (2 * bar.w), 0, 5).to_u64()]
+        f.typing = false
+        f.keys = false
+    }
+    let middle = bar.y + bar.h / 2
+    let knob = bar.x + (limit_place(s.limit) * bar.w.to_f32() / 5.0).to_i32()
+    fill(Area { x: bar.x, y: middle - 3, w: bar.w, h: 6 }, tint(0x000000, 150))
+    fill(Area { x: bar.x, y: middle - 3, w: knob - bar.x, h: 6 }, rgb(GOLD))
+    for i in 0..6i32 {
+        let at = bar.x + i * bar.w / 5
+        let here = s.limit == STOPS[i.to_u64()]
+        fill(Area { x: at - 1, y: middle - 8, w: 2, h: 16 }, rgb(if at <= knob { GOLD } else { 0x8a7a62 }))
+        centred(if i == 5 { "Unlocked" } else { "${STOPS[i.to_u64()]}" }, at, top + 31, 16, if here { PAPER } else { DIM })
+    }
+    slab(if over { WAX_OVER } else { WAX }, Area { x: knob - 9, y: middle - 13, w: 18, h: 26 })
+    let box = Area { x: x + 636, y: top + 2, w: 60, h: 34 }
+    let (in_box, hit) = touched(box)
+    if hit {
+        f.typing = true
+        f.typed = ""
+        f.row = 3
+    } else if clicked() && !box.has(mx, my) {
+        f.commit(mut s)
+    }
+    loop {
+        let c = raylib.RL.GetCharPressed()
+        if c <= 0 { break }
+        if c < 48 || c > 57 || !(f.typing || f.keys && f.row == 3) || was_open >= 0 { continue }
+        if !f.typing {
+            f.typing = true
+            f.typed = ""
+        }
+        if f.typed.len() < 3 { f.typed.push(std.text.from_scalar(c.to_u32())) }
+    }
+    if f.typing && !f.typed.is_empty() && struck(raylib.KEY_BACKSPACE) { f.typed = "${f.typed[..f.typed.len() - 1]}" }
+    well(box)
+    outline(box, 2, rgb(if f.typing || in_box { GOLD } else { EDGE }))
+    let caret = if raylib.RL.GetTime().to_i64() % 2 == 0 { "|" } else { "" }
+    centred(if f.typing { "${f.typed}$caret" } else if s.limit == 0 { "-" } else { "${s.limit}" }, box.x + box.w / 2, box.y + 7, 20, if f.typing || s.limit > 0 { PAPER } else { DIM })
+    if in_box && !f.typing { tooltip("FPS limit\nClick and type a number from $SLOWEST to $FASTEST.", 0, Lettering.sheet().w) }
+    caption("Quality", if s.quality == UNSET { "Light and shadow. Your next match picks it." } else { "Light and shadow, on every map." }, x, y + row_top(4), lit == 4)
+    s.quality = choices(Area { x: x + CHOICES, y: y + row_top(4), w: 396, h: 38 }, ["Automatic", "Low", "Medium", "High"], (s.quality - UNSET).to_u64()).to_i32() + UNSET
+    s.vsync = on_off("Vsync", "Never more frames than the screen shows.", x, y + row_top(5), s.vsync, lit == 5)
+    s.saving = on_off("Power saver", "30 frames while nothing happens.", x, y + row_top(6), s.saving, lit == 6)
+    s.smooth = on_off("Smooth edges", "Takes effect after a restart.", x, y + row_top(7), s.smooth, lit == 7)
+    s.counter = on_off("Show frame rate", "In the corner, with the slowest frame.", x, y + row_top(8), s.counter, lit == 8)
+    // The open list lies over everything, and a click beside it closes it.
+    if was_open >= 0 {
+        Lettering.fence(.None)
+        let r = was_open.to_u64()
+        if f.open == was_open {
+            if drop_list(Area { x: x + CHOICES, y: y + row_top(was_open), w: 250, h: 38 }, lists[r], now[r], f.line) is .Some(i) {
+                pick = .Some((was_open, i))
+                f.open = -1
+            } else if clicked() {
+                f.open = -1
+            }
+        }
+    }
+    let .Some((row, i)) = pick else { return }
+    match row {
+        0 => {
+            let was = s.mode
+            s.mode = i.to_i32()
+            if s.mode != was { s.fit_screen(screen, window) }
+        }
+        1 => {
+            s.width = fit[i].0
+            s.height = fit[i].1
+        }
+        _ => s.scale = SCALES[i]
+    }
+}
+
+fn Settings.sound(mut s: Settings, x: i32, y: i32) needs { raylib.RL, Lettering } {
+    s.master = volume("Everything", x, y, s.master)
+    s.music = volume("Music", x, y + 56, s.music)
+    s.effects = volume("Sounds", x, y + 112, s.effects)
+    s.hush = on_off("Mute in background", "Silent while another window is in front.", x, y + 168, s.hush, false)
+}
+
+fn volume(name: str, x: i32, y: i32, now: i32) -> i32 needs { raylib.RL, Lettering } {
+    caption(name, "", x, y, false)
+    ending("$now%", x + 696, y + 8, 20, PAPER)
+    slider(Area { x: x + CHOICES, y: y + 8, w: 330, h: 22 }, now, 100)
+}
+
+fn Settings.playing(mut s: Settings, x: i32, y: i32) needs { raylib.RL, Lettering } {
+    s.speed = row("Animations", "How fast squads move and fight.", x, y, [n.clone() for n in SPEED_NAMES], s.speed.to_u64()).to_i32()
+    s.onward = on_off("Pick next squad", "After a squad has acted, the next one is picked.", x, y + 48, s.onward, false)
+    s.tips = on_off("Tips", "A few short tips when a match starts.", x, y + 96, s.tips, false)
+    s.updates = on_off("Updates", "Asks about new versions at launch.", x, y + 144, s.updates, false)
+    let keys: [(str, str); 18] = [
+        ("Tab", "next squad that can act"), ("Q", "use the squad's skill"), ("O", "keep your blood oath"), ("F", "target structures")
+        ("Space, Enter", "end the turn, or stay"), ("R", "what happened since your last turn"), ("Z", "take a move back"), ("Esc, right click", "undo a choice, or open the menu")
+        ("Hold T", "where enemies you see could attack"), ("Hold N", "the names of all squads"), ("Hold E", "show your team a place")
+        ("1, 2, 3", "floors of the building you point at"), ("Wheel", "zoom"), ("U", "take the stairs up or down"), ("Arrows, W A S D", "move the map, like right drag")
+        ("Home", "the whole map, and back"), ("F1", "the rules"), ("F11, Alt Enter", "window or whole screen")
+    ]
+    for i in 0..keys.len() {
+        let (left, top) = (x + i.to_i32() / 10 * 366, y + 196 + i.to_i32() % 10 * 31)
+        text(keys[i].0, left, top, 20, GOLD)
+        text(keys[i].1, left + 118, top, 20, PAPER)
+    }
+}

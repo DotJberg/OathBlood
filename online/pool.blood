@@ -1,0 +1,142 @@
+namespace online
+
+// A match where nobody uses their collection: everyone builds from the same units, drawn by chance.
+
+/// How many kinds of units are drawn, and the most from one people, so there are always at least three.
+const KINDS: u64 = 20
+const MOST_KIN: u64 = 7
+
+/// What every army needs: someone to hold ground, a shooter, something against flyers and something against walls.
+const NEEDS: u64 = 4
+fn meets(book: rules.Book, u: rules.UnitType, need: u64) -> bool {
+    match need {
+        0 => u.role == "infantry" || u.role == "spears"
+        1 => u.role == "ranged"
+        2 => rules.matchup(book.matchups.view_of(), u.stats.attack, rules.FLYER) >= 100
+        _ => u.stats.attack == rules.SIEGE || u.stats.has(rules.SAPPER)
+    }
+}
+
+/// The copies of each unit that `number` draws for armies of this size: two or three, or as many as an army may have.
+pub fn pool(book: rules.Book, number: u64, points: i32) -> Vec<u64> {
+    let rng = std.rand.seeded(number)
+    // All are shuffled before the dear ones go, so another army size hardly changes what is drawn.
+    let order = [u for u in 0..book.units.len()]
+    rng.shuffle(mut order)
+    order = [u for u in order if book.units[u].stats.cost <= rules.heaviest(points)]
+    let chosen: Vec<u64> = []
+    for need in 0..NEEDS {
+        if chosen.find_index({ u => meets(book, book.units[u], need) }) is .Some(_) { continue }
+        if order.find_index({ u => meets(book, book.units[u], need) }) is .Some(i) { chosen.push(order[i]) }
+    }
+    for u in order {
+        let kin = [c for c in chosen if book.units[c].faction == book.units[u].faction].len()
+        if chosen.len() < KINDS && kin < MOST_KIN && !chosen.contains(u) { chosen.push(u) }
+    }
+    let copies: Vec<u64> = Vec.filled(book.units.len(), 0)
+    for u in chosen { copies[u] = std.num.min(2 + rng.below(2), book.units[u].stats.most()) }
+    copies
+}
+
+/// The copies of each unit everyone may use, if this match has the same for all and they are drawn.
+pub fn Game.pool(g: Game, book: rules.Book) -> Option<Vec<u64>> {
+    if g.same && g.draw is .Some(number) { .Some(pool(book, number, g.points)) } else { .None }
+}
+
+/// Whether an army that may play here may have these extras.
+pub fn Game.equips(g: Game, book: rules.Book, army: Vec<u64>, extras: u32) -> bool { rules.extras_wrong(book, army, extras, g.points) is .None }
+
+/// Whether an army may play in this match.
+pub fn Game.takes(g: Game, book: rules.Book, army: Vec<u64>) -> bool {
+    if !affordable(book, army, g.points) { return false }
+    if !g.same { return true }
+    let left = g.pool(book) ?? return false
+    for u in army {
+        if left[u] == 0 { return false }
+        left[u] -= 1
+    }
+    true
+}
+
+/// How the units are drawn before anyone picks: the host promises a text, everyone else answers with one of their
+/// own, and the number is mixed from all of them. So nobody can choose it, and every guest can check it.
+@derive(std.Json)
+pub struct Lot {
+    pub pledge: str
+    /// Empty until the draw.
+    pub secret: str = ""
+    /// By seat.
+    pub mixes: Vec<str> = []
+}
+
+pub fn Table.set_same(mut t: Table, on: bool) {
+    if on == t.game.same { return }
+    t.game.same = on
+    for s in mut t.seats { s.ready = false }
+    t.announce()
+}
+
+/// Draws once no place is open. When somebody new sits down, who had no say in it, all is open again, and also when
+/// somebody goes who had a part in it: whoever answers last could have chosen the draw for a friend and left.
+fn Table.draw_lots(mut t: Table) needs { std.sys.Random } {
+    if !(t.phase is .Gathering) { return }
+    let silent = t.seats.find_index({ s => s.taken && s.mix.is_empty() }) is .Some(_)
+    if t.game.draw is .Some(_) {
+        let gone = [i for i in 0..t.mixes.len() if !t.mixes[i].is_empty() && (i >= t.seats.len() || t.seats[i].mix != t.mixes[i])]
+        // An open seat beyond the map can only go once the draw is off, see `fit`.
+        let spare = t.seats.len() > t.game.board.starts.len() && t.chairs().any({ c => c.free })
+        if !silent && !spare && gone.is_empty() { return }
+        // Without a new secret the host would know what comes. If there is none to be had, the old draw stands.
+        t.lot = random_text() catch { std.os.Errno { .. } => return }
+        t.game.draw = .None
+        t.redrawn = true
+        for s in mut t.seats {
+            s.mix = ""
+            s.asked = t.now
+            // Without the same units for all nobody chose from the draw.
+            if t.game.same { s.ready = false }
+        }
+        t.announce()
+    } else if !t.game.same {
+        return
+    } else if silent {
+        // One who never answers may not keep the others waiting. Whoever still reads the result of the last match answers
+        // when they are back in the room.
+        for s in mut t.seats { if s.taken && !s.reading && s.mix.is_empty() && t.now > s.asked + MANNERS { s.wire.shut(NO_PART) } }
+    } else if t.chairs().find_index({ c => c.free }) is .None {
+        // Kept apart, because someone may leave their seat after the draw.
+        t.mixes = [s.mix.clone() for s in t.seats]
+        t.game.draw = .Some(seed_of(t.lot, t.mixes))
+        t.announce()
+    }
+}
+
+/// What a lobby says while the units aren't drawn yet.
+pub fn draw_note(again: bool) -> str { if again { "Someone came or left. The units are drawn again once no place is open: close the empty ones or wait for friends" } else { "The units are drawn once no place is open: close the empty ones or wait for friends" } }
+
+fn Table.lots(t: Table) -> Lot {
+    if t.game.draw is .None { return Lot { pledge: hex(t.lot) } }
+    Lot { pledge: hex(t.lot), secret: t.lot.clone(), mixes: t.mixes.clone() }
+}
+
+/// Answers the host's promise, and checks the draw against it. False if something is wrong.
+fn Guest.see_lots(mut g: Guest, game: Game, seat: u64, move lot: Lot) -> bool {
+    if lot.pledge != g.pledged {
+        // A draw that never came may not be swapped for another one.
+        if !g.pledged.is_empty() && !g.opened || game.draw is .Some(_) { return false }
+        g.pledged = lot.pledge.clone()
+        g.redrawn = g.redrawn || g.opened
+        g.opened = false
+        g.ask(.Mix { pledge: lot.pledge.clone(), mix: g.mix() })
+    }
+    let .Some(number) = game.draw else { return !g.opened }
+    g.opened = true
+    hex(lot.secret) == g.pledged && seat < lot.mixes.len() && lot.mixes[seat] == g.mix() && number == seed_of(lot.secret, lot.mixes)
+}
+
+/// This guest's part in the draw. A new one for every promise.
+fn Guest.mix(g: Guest) -> str { hex("${g.chance}/${g.pledged}") }
+
+/// This guest's part in the luck under a new promise of the host. Never what `mix` gives for any promise about the
+/// draw: the host hears that one at once, and could try promises until the luck suits them.
+fn Guest.luck(g: Guest, pledge: str) -> str { hex("luck/${g.chance}/$pledge") }

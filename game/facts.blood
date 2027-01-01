@@ -1,0 +1,75 @@
+namespace game
+
+// A unit's numbers as symbols, for the squad panel and the cards, and the words that come when the mouse rests on one.
+
+/// The symbol of each number, the same on every screen.
+const S_DAMAGE: i32 = I_SWORD
+const S_MOVES: i32 = I_BOOT
+const S_RANGE: i32 = I_BOW
+const S_SIGHT: i32 = I_EYE
+const S_ARMOUR: i32 = I_CUIRASS
+const S_HEALTH: i32 = I_DROP
+const S_SOLDIERS: i32 = I_PERSON
+
+/// Seconds the mouse rests on a thing before its words come.
+const DWELL: f64 = 0.5
+
+/// What the mouse rests on, and since when. A screen keeps one.
+@derive(Copy)
+pub struct Dwell { on: u32 = 0, since: f64 = 0.0, seen: bool = false }
+
+/// Tell it each frame what is under the mouse, by a number of its own. True once the mouse has rested there.
+fn Dwell.rests(mut d: Dwell, id: u32, now: f64) -> bool {
+    d.seen = true
+    if d.on != id {
+        d.on = id
+        d.since = now
+    }
+    now - d.since >= DWELL
+}
+
+/// Once a frame, after everything is drawn: forgets what the mouse has left.
+fn Dwell.close(mut d: Dwell) { if !std.mem.take(mut d.seen) { d.on = 0 } }
+
+/// A symbol, its number, and what both mean: a name, a line break, and a sentence.
+struct Stat { sign: i32, value: str, words: str, color: u32 = 0xf5eedc }
+
+/// "1" beside it, "2-5" from afar.
+fn reach_text(u: rules.Stats) -> str { if u.far == u.near { "${u.far}" } else { "${u.near}-${u.far}" } }
+
+/// The numbers of a unit as it comes: damage, moves, range, sight, armour, and the health of one soldier.
+fn unit_stats(u: rules.Stats) -> Vec<Stat> {
+    [
+        Stat { sign: S_DAMAGE, value: "${squad_damage(u)}", words: damage_words(u) }
+        Stat { sign: S_MOVES, value: "${u.moves}", words: "Moves\nHow far it moves in a turn, in tiles of open ground." }
+        Stat { sign: S_RANGE, value: reach_text(u), words: "Range\n${if u.far == 1 { "It attacks the tile next to it." } else { "It attacks from ${u.near} to ${u.far} tiles away." }}" }
+        Stat { sign: S_SIGHT, value: "${u.sight}", words: "Sight\nHow many tiles it sees." }
+        Stat { sign: S_ARMOUR, value: "${u.armour}", words: "Armour\nTaken off every blow that hits it." }
+        Stat { sign: S_HEALTH, value: "${u.hp}", words: if u.size == 1 { "Health\n${u.hp} health." } else { "Health\n${u.hp} health in total, ${u.health} each." } }
+    ]
+}
+
+/// Draws one at a place `w` units wide. True while the mouse is on it.
+fn stat(f: Stat, x: i32, y: i32, w: i32) -> bool needs { raylib.RL, Lettering } {
+    icon(f.sign, x, y, 22, 0xd8d1c5)
+    text(f.value, x + 28, y + 1, 20, f.color)
+    let (mx, my) = mouse()
+    (Area { x, y, w, h: 24 }).has(mx, my)
+}
+
+test "the mouse has to rest before words come, and starts again on the next thing" {
+    let d = Dwell {}
+    assert !d.rests(7, 1.0) && !d.rests(7, 1.4) && d.rests(7, 1.5)
+    assert !d.rests(8, 1.6)
+    d.close()
+    assert d.rests(8, 2.2)
+    d.close()
+    d.close()
+    assert !d.rests(8, 3.0)
+}
+
+test "a unit's facts are numbers, and its range is no sentence" {
+    let u = rules.Stats { cost: 1, size: 4, health: 10, hp: 40, armour: 2, guard: 0, shield: 0, class: 0, moves: 4, gait: 0, attack: 0, damage: 5, blows: 2, near: 1, far: 1, sight: 6, traits: 0, skill: 0 }
+    assert [f.value.clone() for f in unit_stats(u)] == ["40", "4", "1", "6", "2", "40"]
+    assert reach_text(rules.Stats { near: 2, far: 5, ..u }) == "2-5"
+}

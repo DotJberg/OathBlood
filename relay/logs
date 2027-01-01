@@ -1,0 +1,65 @@
+#!/bin/sh
+# Reads the logs of the matches played through the server on this computer.
+#   logs              all matches, newest first, one line each
+#   logs live         follow the newest match, and the next one when it starts
+#   logs CODE         a match by its lobby code, such as ABC-DEF
+#   logs 3            the third match in the list
+# The lines for build/replay, which start with @, are left out. BLOOD_GAME_LOGS names another folder.
+set -eu
+dir=${BLOOD_GAME_LOGS:-/var/lib/private/blood-game-relay}
+# Only root may look into the server's folder.
+[ -r "$dir" ] || [ "$(id -u)" = 0 ] || exec sudo env BLOOD_GAME_LOGS="$dir" sh "$0" "$@"
+newest() { find "$dir" -maxdepth 1 -name '*.log' | sort -r; }
+clean() { grep --line-buffered -v '^..:..:.. @'; }
+
+case ${1:-list} in
+list)
+    n=0
+    newest | while read -r f; do
+        n=$((n + 1))
+        # The host's words stay in one line, and the last result counts.
+        cat "$f" | awk -v n="$n" -v file="$(basename "$f" .log)" '
+            $2 == "MATCH" { sub(/^[^ ]* MATCH /, ""); split($0, m, ", "); map = m[1]; points = m[4]; names = "" }
+            $2 == "PLAYER" { who = $0; sub(/^[^ ]* PLAYER [0-9]* /, "", who); sub(/ \(.*/, "", who); names = names (names == "" ? "" : ", ") who }
+            $2 == "RESULT" { result = $0; sub(/^[^ ]* RESULT /, "", result) }
+            END {
+                split(file, d, "-")
+                day = substr(d[1], 1, 4) "-" substr(d[1], 5, 2) "-" substr(d[1], 7, 2) " " substr(d[2], 1, 2) ":" substr(d[2], 3, 2)
+                printf "%3d  %s  %s-%s  %s, %s: %s (%s)\n", n, day, d[3], d[4], map, points, names, result == "" ? "not finished" : result
+            }'
+    done
+    ;;
+live)
+    f=
+    n=1
+    echo "Waiting for a match. Ctrl+C stops." >&2
+    while :; do
+        # What is left of the old match comes before the next one.
+        new=$(newest | head -n 1)
+        if [ -n "$f" ]; then
+            text=$(tail -n "+$n" "$f")
+            if [ -n "$text" ]; then
+                printf '%s\n' "$text" | clean || :
+                n=$((n + $(printf '%s\n' "$text" | wc -l)))
+            fi
+        fi
+        if [ "$new" != "$f" ]; then
+            f=$new
+            n=1
+            echo "$f" >&2
+        else
+            sleep 1
+        fi
+    done
+    ;;
+-h | --help) sed -n '2,7s/^# \{0,1\}//p' "$0" ;;
+*)
+    case $1 in
+    *[!0-9]*) f=$(newest | grep -iF -- "-$1.log" | head -n 1) ;;
+    *) f=$(newest | sed -n "$1p") ;;
+    esac
+    [ -n "$f" ] || { echo "There is no log for $1." >&2; exit 1; }
+    echo "$f" >&2
+    if [ -t 1 ]; then cat "$f" | clean | LESSSECURE=1 less; else cat "$f" | clean; fi
+    ;;
+esac

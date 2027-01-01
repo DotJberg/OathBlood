@@ -1,0 +1,438 @@
+namespace sim.abuse
+
+// Looks for ways to win far too easily, which matches between ordinary computer players never show.
+// To build: blood build sim.abuse.main -o build/abuse       (and build/duel, to see an example again)
+//
+//   build/abuse rout --maps council-ring,giants-table -p 1000 --to abuse     a short search, a few minutes
+//   build/abuse base -p 1000 --to abuse --wide 3 --rounds 14 --fresh 100      every map of that size, a long one
+//   cat abuse/*.md                                  what was found;  grep -h "^## " abuse/*.md | sort -rn -k2  the worst first
+//
+// A way to win is an army, a fixed trick of `sim/duel.blood` (wait, raid, one, rush, hide, flee, kite or none), and
+// weights that the hard computer player judges a position by on top of its own: never be struck back, stay unseen,
+// only the base, and anything else the 68 numbers of rules/judge.blood can say. The three are bred together.
+// It starts with every unit in turn as three squads of an army, each with a trick and weights from the list below, sifts
+// them down in matches against normal and hard computers with ordinary armies, and then the better half has children:
+// squads swapped, weights nudged, another trick, or two ways mixed. Every army is legal.
+// The best three are then played in fresh matches with other seeds, and only those numbers are reported, with "+-" for
+// two standard errors. Beside them: the same army led as the hard computer leads, the same way of playing with an
+// ordinary army, and the hard computer with an ordinary army. That tells whether the army does it or the way it is led.
+// It can be stopped at any time and goes on with the same command. A file that is there is not made again.
+// It sees what a player sees: the hard computer's picture of the match, without hidden squads or the luck to come.
+// shortcut: `flee` knows what the enemy has left of its army, hidden squads too; a person sees that on the bars.
+// A folder of results belongs to one version of the rules: start a new one after a change, it does not notice.
+
+@derive(cli.Command)
+pub struct AbuseOptions {
+    @cli.Command(positional: true, help: "rout, base or shrines")
+    goal: str
+    @cli.Command(help: "Maps, separated by commas. Without it, every map made for this objective and size", default: "")
+    maps: str
+    @cli.Command(short: "p", help: "Points per army", default: "1000")
+    points: i32
+    @cli.Command(help: "Folder for the results", default: "abuse")
+    to: str
+    @cli.Command(help: "Turns a hard player tries out before it plays one", default: "60")
+    trials: i32
+    @cli.Command(help: "Ways to win that are bred", default: "24")
+    size: u64
+    @cli.Command(help: "Rounds of matches, sifting and breeding together", default: "9")
+    rounds: u64
+    @cli.Command(help: "Matches of each way in a round. 0 for one on each map against each level", default: "0")
+    each: u64
+    @cli.Command(help: "Ways it starts with for every unit", default: "1")
+    wide: u64
+    @cli.Command(help: "Fresh matches at the end, on each map against each level", default: "30")
+    fresh: u64
+    @cli.Command(help: "Another seed, another search", default: "1")
+    seed: u64
+}
+
+pub struct BadOption { pub why: str }
+
+/// Weights to start from, by their place in `Match.features`: none, never in danger, never seen, only the base,
+/// only shrines, only kills, keep what it has.
+const LEANS: [str; 7] = ["", "17:-12000+49:-6000", "61:-10000", "33:8000+35:-2000+64:6000", "21:6000+57:6000+40:-1500", "1:-8000+50:6000", "0:12000+2:8000"]
+const TRICKS: [str; 9] = ["bot", "wait", "wait:6", "raid", "one", "rush", "hide", "flee", "kite"]
+const LEVELS: [str; 2] = ["normal", "hard"]
+/// Fresh matches have seeds that the search never used.
+const FRESH: u64 = 7919
+
+/// One way to win, and how it has done: the newest round counts as much as all before it.
+struct Way { army: Vec<u64>, lean: str, trick: str, sum: f64 = 0.0, n: f64 = 0.0 }
+
+struct Field { names: Vec<str>, boards: Vec<rules.Board>, book: rules.Book, goal: rules.Goal, points: i32, trials: i32, seed: u64 }
+
+fn Way.rank(w: Way) -> f64 { (w.sum + 2.0) / (w.n + 4.0) }
+
+/// To put numbers with a point in order.
+fn millionths(x: f64) -> i64 { (x * 1000000.0).to_i64() }
+
+fn Way.same(w: Way, o: Way) -> bool { w.army == o.army && w.lean == o.lean && w.trick == o.trick }
+
+fn spec(book: rules.Book, army: Vec<u64>) -> str { std.text.join([book.units[u].id.clone() for u in army], ",") }
+
+/// Whether an army may take this squad as well: points, the dearest squad, squads alike, and flyers and engines together.
+fn fits(book: rules.Book, army: Vec<u64>, u: u64, points: i32) -> bool {
+    let s = book.units[u].stats
+    let spent: i32 = 0
+    for v in army { spent += book.units[v].stats.cost }
+    rules.alike(book, army, u) < s.most() && s.cost <= std.num.min(points - spent, rules.heaviest(points)) && (s.holds() || s.cost <= rules.loosest(points) - rules.loose(book, army))
+}
+
+fn legal(book: rules.Book, army: Vec<u64>, points: i32) -> bool {
+    let so_far: Vec<u64> = []
+    for u in army {
+        if !fits(book, so_far, u, points) { return false }
+        so_far.push(u)
+    }
+    true
+}
+
+/// Adds squads until none fits, half of them ones that good armies have.
+fn fill(mut rng: std.rand.Rng, book: rules.Book, mut army: Vec<u64>, points: i32, liked: Vec<u64>) {
+    loop {
+        let pool = [u for u in 0..book.units.len() if fits(book, army, u, points)]
+        if pool.is_empty() { break }
+        let known = [u for u in liked if pool.contains(u)]
+        let from = if !known.is_empty() && rng.below(2) == 0 { known } else { pool }
+        army.push(from[rng.below(from.len())])
+    }
+    army.sort()
+}
+
+fn weights(lean: str) -> Vec<i64> {
+    let w: Vec<i64> = Vec.filled(rules.FEATURES, 0)
+    for one in lean.split("+") {
+        let pair = one.split(":")
+        if pair.len() == 2 { w[(std.num.parse_i64(pair[0]) catch { _ => 0 }).to_u64() % rules.FEATURES] += std.num.parse_i64(pair[1]) catch { _ => 0 } }
+    }
+    w
+}
+
+fn lean_of(w: Vec<i64>) -> str { std.text.join(["$k:${w[k]}" for k in 0..w.len() if w[k] != 0], "+") }
+
+/// A child of one or two of the best: some squads swapped, and now and then other weights or another trick.
+fn child(mut rng: std.rand.Rng, book: rules.Book, best: Vec<Way>, points: i32) -> Way {
+    let a = best[rng.below(best.len())]
+    let b = best[rng.below(best.len())]
+    let army = a.army.clone()
+    let (lean, trick) = (a.lean.clone(), a.trick.clone())
+    if rng.below(10) < 3 {
+        let pool = a.army.clone()
+        for u in b.army { pool.push(u) }
+        rng.shuffle(mut pool)
+        army = []
+        for u in pool { if fits(book, army, u, points) { army.push(u) } }
+        if rng.below(2) == 0 { lean = b.lean.clone() } else { trick = b.trick.clone() }
+    }
+    for _ in 0..std.num.min(1 + rng.below(3), std.num.max(army.len(), 1) - 1) { let _ = army.remove(rng.below(army.len())) ?? 0 }
+    let liked: Vec<u64> = []
+    for w in best { for u in w.army { liked.push(u) } }
+    fill(mut rng, book, mut army, points, liked)
+    let w = weights(lean)
+    match rng.below(10) {
+        0 | 1 | 2 | 3 => w[rng.below(rules.FEATURES)] += (500i64 << rng.below(5).to_i64()) * if rng.below(2) == 0 { 1 } else { -1 }
+        4 => for k in 0..w.len() { w[k] = w[k] / 2 }
+        5 => for k in 0..w.len() { w[k] = w[k] * 2 }
+        _ => {}
+    }
+    if rng.below(7) == 0 { trick = TRICKS[rng.below(TRICKS.len())].clone() }
+    Way { army, lean: lean_of(w), trick }
+}
+
+/// Every unit as three squads of an army, or as many as are allowed, with a trick and weights from the lists.
+fn first(mut rng: std.rand.Rng, book: rules.Book, points: i32, wide: u64) -> Vec<Way> {
+    let out: Vec<Way> = []
+    for u in 0..book.units.len() { for k in 0..wide {
+        let army: Vec<u64> = []
+        for _ in 0..3u64 { if fits(book, army, u, points) { army.push(u) } }
+        fill(mut rng, book, mut army, points, [])
+        // The first as the hard computer leads it, and half of the others with other weights alone.
+        out.push(if k == 0 { Way { army, lean: "", trick: "bot" } } else { Way { army, lean: LEANS[rng.below(LEANS.len())].clone(), trick: if rng.below(2) == 0 { "bot" } else { TRICKS[rng.below(TRICKS.len())].clone() } } })
+    } }
+    out
+}
+
+/// One match of a way's army against an ordinary one, as `build/duel` plays it with `again`.
+struct Mark { won: f64, rounds: i32, how: u64, deeds: sim.duel.Deeds }
+
+fn Mark.score(k: Mark) -> f64 { k.won + (k.deeds.left - k.deeds.foes_left).to_f64() / 400.0 }
+
+fn play(f: Field, army: str, lean: str, trick: str, map: u64, level: str, seed: u64, game: u64) -> Mark needs { std.sys.Stdio } fails { rules.Illegal } {
+    let board = f.boards[map].clone()
+    let plan = sim.duel.DuelPlan { teams: board.paired(f.goal), board, book: f.book.clone(), goal: f.goal, points: f.points, la: "hard", lb: level.clone(), tilt: "", shift: "", lean: lean.clone(), clock: false, trials: f.trials, tb: 0, pa: trick.clone(), pb: "bot", heals: 30, size: 0, show: -1, seed }
+    let r = sim.duel.duel_one(plan, army, "roles", game)?
+    Mark { won: if r.0 == 1 { 1.0 } else if r.0 == 2 { 0.5 } else { 0.0 }, rounds: r.1, how: r.3, deeds: r.8 }
+}
+
+fn again(f: Field, army: str, lean: str, trick: str, map: u64, level: str, seed: u64, game: u64) -> str {
+    "build/duel ${f.names[map]} -p ${f.points} -g ${word(f.goal)} --a $army --b roles --la hard --lb $level --trials ${f.trials}${if lean.is_empty() { "" } else { " --lean $lean" }} --pa $trick --seed $seed --show $game -n 1"
+}
+
+fn word(goal: rules.Goal) -> str { match goal { .Rout => "rout", .Base => "base", .Shrines => "shrines", .Siege => "siege", .Waves => "waves" } }
+
+/// Plays every way `each` times, all against the same armies, and adds that to what is known of it. Maps and levels take turns.
+fn judge(f: Field, mut ways: Vec<Way>, each: u64, round: u64, mut seen: Tally) needs { std.tasks.Tasks, std.sys.Stdio } fails { rules.Illegal } {
+    let maps = f.boards.len()
+    let jobs: Vec<(u64, u64)> = []
+    for i in 0..ways.len() { for g in 0..each { jobs.push((i, g)) } }
+    let marks = std.tasks.par_map_dynamic(jobs, 1, { j => try play(f, spec(f.book, ways[j.0].army), ways[j.0].lean, ways[j.0].trick, (j.1 + round * each) % maps, LEVELS[(j.1 + round * each) / maps % 2], f.seed, round * 1000 + j.1) })
+    for i in 0..ways.len() { ways[i].sum = ways[i].sum / 2.0; ways[i].n = ways[i].n / 2.0 + each.to_f64() }
+    let k: u64 = 0
+    for r in move marks {
+        let mark = (move r)?
+        ways[jobs[k].0].sum += mark.score()
+        seen.add(mark, 0, 0, 0)
+        for u in ways[jobs[k].0].army { seen.fielded[u] += 1 }
+        k += 1
+    }
+    ways.sort_by { a, b => millionths(b.rank()).cmp(millionths(a.rank())) }
+}
+
+/// The ways of the next round: while there are many, the best quarter, and then the better half and its children.
+fn next(mut rng: std.rand.Rng, book: rules.Book, ways: Vec<Way>, size: u64, points: i32) -> Vec<Way> {
+    if ways.len() > 2 * size { return ways.slice(0, std.num.max(ways.len() / 4, size)) }
+    let best = ways.slice(0, std.num.max(std.num.min(size / 2, ways.len()), 1))
+    let out = best.clone()
+    for _ in 0..20 * size {
+        if out.len() >= size { break }
+        let c = child(mut rng, book, best, points)
+        if !out.any({ w => w.same(c) }) { out.push(c) }
+    }
+    out
+}
+
+fn state(book: rules.Book, round: u64, ways: Vec<Way>, seen: Tally) -> str {
+    let out = "$round\n"
+    for u in 0..book.units.len() { if seen.fielded[u] > 0 { out.push("${book.units[u].id}\t${seen.fielded[u]}\t${seen.attacks[u]}\t${seen.answered[u]}\t${seen.dealt[u]}\t${seen.taken[u]}\n") } }
+    for w in ways { out.push("${w.sum}\t${w.n}\t${spec(book, w.army)}\t${w.lean}\t${w.trick}\n") }
+    out
+}
+
+fn restore(book: rules.Book, text: str) -> (u64, Vec<Way>, Tally) fails { BadOption } {
+    let lines = text.lines()
+    let ways: Vec<Way> = []
+    let seen = Tally.new(book)
+    for l in lines.slice(1, lines.len()) {
+        let w = l.split("\t")
+        if w.len() == 6 {
+            let u = book.find(w[0]) ?? fail BadOption { why: "the search was begun with other units: no ${w[0]}" }
+            let n = [std.num.parse_i64(x) catch { _ => 0 } for x in w.slice(1, 6)]
+            seen.fielded[u] = n[0]
+            seen.attacks[u] = n[1]
+            seen.answered[u] = n[2]
+            seen.dealt[u] = n[3]
+            seen.taken[u] = n[4]
+        }
+        if w.len() != 5 { continue }
+        ways.push(Way { sum: std.num.parse_f64(w[0]) catch { _ => 0.0 }, n: std.num.parse_f64(w[1]) catch { _ => 0.0 }, army: [book.find(id) ?? fail BadOption { why: "the search was begun with other units: no $id" } for id in w[2].split(",")], lean: w[3].clone(), trick: w[4].clone() })
+    }
+    (std.num.parse_u64(lines[0]) catch { _ => 0 }, ways, seen)
+}
+
+/// The search itself: the ways after the last round, best first, and what every unit did in all its matches. After
+/// each round it writes to `file` where it is.
+fn search(f: Field, o: AbuseOptions, begun: Option<str>, file: str) -> (Vec<Way>, Tally) needs { std.tasks.Tasks, std.sys.Stdio, std.sys.Fs } fails { rules.Illegal, BadOption, std.sys.IoError } {
+    let round: u64 = 0
+    let ways: Vec<Way> = []
+    let seen = Tally.new(f.book)
+    if begun is .Some(text) {
+        let (at, were, had) = restore(f.book, text)?
+        round = at
+        ways = move were
+        seen = move had
+    } else {
+        let rng = std.rand.seeded(o.seed)
+        ways = first(mut rng, f.book, f.points, o.wide)
+    }
+    let each = if o.each > 0 { o.each } else { 2 * f.boards.len() }
+    while round < o.rounds {
+        if round > 0 {
+            let rng = std.rand.seeded(std.rand.splitmix_word(o.seed, round))
+            ways = next(mut rng, f.book, ways, o.size, f.points)
+        }
+        judge(f, mut ways, each, round, mut seen)?
+        round += 1
+        std.sys.Stdio.eprintln("round $round of ${o.rounds}: ${ways.len()} ways, the best ${fixed(ways[0].rank())}: ${spec(f.book, ways[0].army)} ${ways[0].lean} ${ways[0].trick}")
+        if !file.is_empty() { keep(file, state(f.book, round, ways, seen))? }
+    }
+    (ways, seen)
+}
+
+/// Fresh matches of one army and way of leading it, added up. `by` is the same for each map and level.
+struct Tally { n: f64 = 0.0, won: f64 = 0.0, rounds: f64 = 0.0, late: f64 = 0.0, base: f64 = 0.0, left: f64 = 0.0, kept: f64 = 0.0, attacks: Vec<i64>, answered: Vec<i64>, dealt: Vec<i64>, taken: Vec<i64>, fielded: Vec<i64>, example: Option<(u64, u64, u64)> = .None, ease: f64 = -9.0 }
+
+fn Tally.new(book: rules.Book) -> Tally {
+    let none: Vec<i64> = Vec.filled(book.units.len(), 0)
+    Tally { attacks: none.clone(), answered: none.clone(), dealt: none.clone(), taken: none.clone(), fielded: none }
+}
+
+fn Tally.add(mut t: Tally, k: Mark, map: u64, level: u64, game: u64) {
+    t.n += 1.0
+    t.won += k.won
+    t.rounds += k.rounds.to_f64()
+    if k.how == 0 { t.late += 1.0 }
+    if k.how == 1 && k.won == 1.0 { t.base += 1.0 }
+    t.left += k.deeds.left.to_f64()
+    if k.won == 1.0 { t.kept += k.deeds.foes_left.to_f64() }
+    for u in 0..t.dealt.len() {
+        t.attacks[u] += k.deeds.attacks[u]
+        t.answered[u] += k.deeds.answered[u]
+        t.dealt[u] += k.deeds.dealt[u]
+        t.taken[u] += k.deeds.taken[u]
+    }
+    if k.score() > t.ease { t.ease = k.score(); t.example = .Some((map, level, game)) }
+}
+
+fn Tally.share(t: Tally) -> f64 { t.won / std.num.max(t.n, 1.0) }
+
+/// Two standard errors of the share of wins, in percent.
+fn Tally.error(t: Tally) -> f64 { 200.0 * std.f64.sqrt(t.share() * (1.0 - t.share()) / std.num.max(t.n, 1.0)) }
+
+fn Tally.wins(t: Tally) -> str { "${fixed(100.0 * t.share())}% +-${fixed(t.error())}" }
+
+fn total(v: Vec<i64>) -> f64 {
+    let sum: i64 = 0
+    for x in v { sum += x }
+    sum.to_f64()
+}
+
+/// The share of its attacks and skills a side was hurt in return for, in percent.
+fn Tally.struck_back(t: Tally) -> f64 { 100.0 * total(t.answered) / std.num.max(total(t.attacks), 1.0) }
+
+struct Tested { all: Tally, by: Vec<Tally> }
+
+/// So many fresh matches on each map against each level.
+fn try_out(f: Field, army: str, lean: str, trick: str, games: u64) -> Tested needs { std.tasks.Tasks, std.sys.Stdio } fails { rules.Illegal } {
+    let maps = f.boards.len()
+    let jobs: Vec<(u64, u64, u64)> = []
+    for m in 0..maps { for l in 0..LEVELS.len() { for g in 0..games { jobs.push((m, l, g)) } } }
+    let marks = std.tasks.par_map_dynamic(jobs, 1, { j => try play(f, army, lean, trick, j.0, LEVELS[j.1], f.seed + FRESH, j.2) })
+    let out = Tested { all: Tally.new(f.book), by: [Tally.new(f.book) for _ in 0..maps + LEVELS.len()] }
+    let k: u64 = 0
+    for r in move marks {
+        let mark = (move r)?
+        let j = jobs[k]
+        out.all.add(mark, j.0, j.1, j.2)
+        out.by[j.0].add(mark, j.0, j.1, j.2)
+        out.by[maps + j.1].add(mark, j.0, j.1, j.2)
+        k += 1
+    }
+    out
+}
+
+fn fixed(x: f64) -> str { std.text.fmt_f64_fixed(x, if x.abs() < 10.0 && x != 0.0 { 1 } else { 0 }) }
+
+/// What the fresh matches say about the best ways, as a piece of the report.
+fn report(f: Field, o: AbuseOptions, ways: Vec<Way>, seen: Tally) -> str needs { std.tasks.Tasks, std.sys.Stdio } fails { rules.Illegal } {
+    let maps = f.boards.len()
+    let names = std.text.join(f.names, ",")
+    let usual = try_out(f, "roles", "", "bot", o.fresh)?.all
+    let found: Vec<(u64, Tested)> = []
+    for i in 0..std.num.min(3, ways.len()) { found.push((i, try_out(f, spec(f.book, ways[i].army), ways[i].lean, ways[i].trick, o.fresh)?)) }
+    found.sort_by { a, b => millionths(b.1.all.share()).cmp(millionths(a.1.all.share())) }
+    let out = "## ${fixed(100.0 * found[0].1.all.share())} % of ${fixed(found[0].1.all.n)} fresh matches won, +-${fixed(found[0].1.all.error())}: ${word(f.goal)} ${f.points} on $names, seed ${o.seed}\n\n"
+    out.push("The hard computer with an ordinary army wins ${usual.wins()} of the same matches, is struck back in ${fixed(usual.struck_back())}% of its attacks and has ${fixed(usual.left / usual.n)}% of its army left at the end.\n")
+    for k in 0..found.len() {
+        let w = ways[found[k].0]
+        let t = found[k].1
+        let army = spec(f.book, w.army)
+        let a = t.all
+        let led = "${if w.trick == "bot" { "led by the hard computer" } else { "led with the trick `${w.trick}`" }}${if w.lean.is_empty() { "" } else { ", weights ${w.lean}" }}"
+        out.push("\n### ${k + 1}. $army, $led\n")
+        out.push("- wins ${a.wins()}; against a normal computer ${t.by[maps].wins()}, against a hard one ${t.by[maps + 1].wins()}; ${std.text.join(["${f.names[m]} ${t.by[m].wins()}" for m in 0..maps], ", ")}\n")
+        let plain = try_out(f, army, "", "bot", o.fresh)?.all
+        let bare = if w.lean.is_empty() && w.trick == "bot" { usual } else { try_out(f, "roles", w.lean, w.trick, o.fresh)?.all }
+        out.push("- the same army led as the hard computer leads: ${plain.wins()}, struck back in ${fixed(plain.struck_back())}% of its attacks. The same way of playing with an ordinary army: ${bare.wins()}\n")
+        out.push("- a match lasts ${fixed(a.rounds / a.n)} rounds; ${fixed(100.0 * a.late / a.n)}% run to the last round, ${fixed(100.0 * a.base / a.n)}% are won by a base; it has ${fixed(a.left / a.n)}% of its army left at the end, and where it wins the loser still has ${fixed(a.kept / std.num.max(a.won, 1.0))}%\n")
+        out.push("- it is struck back in ${fixed(a.struck_back())}% of its ${fixed(total(a.attacks) / a.n)} attacks and skills a match\n")
+        let kinds = [u for u in 0..a.dealt.len() if a.dealt[u] > 0]
+        kinds.sort_by { x, y => a.dealt[y].cmp(a.dealt[x]) }
+        out.push("- who does the work: ${std.text.join(["${f.book.units[u].id} ${fixed(100.0 * a.dealt[u].to_f64() / std.num.max(total(a.dealt), 1.0))}% of the damage (${fixed(a.dealt[u].to_f64() / 100.0 / a.n / (f.book.units[u].stats.cost * [v for v in w.army if v == u].len().to_i32()).to_f64() * 100.0)} points a match for 100 of cost, struck back in ${fixed(100.0 * a.answered[u].to_f64() / std.num.max(a.attacks[u], 1).to_f64())}% of ${fixed(a.attacks[u].to_f64() / a.n)} attacks)" for u in kinds.slice(0, std.num.min(4, kinds.len()))], "; ")}\n")
+        // The way it is led counts where it wins clearly more than the same army in the hard computer's hands.
+        let way = 100.0 * (a.share() - plain.share()) > a.error() + plain.error()
+        let clean = a.struck_back() * 3.0 < usual.struck_back()
+        let slow = a.late * 3.0 > a.n
+        let much = 100.0 * (a.share() - usual.share()) > a.error() + usual.error()
+        out.push("- reads as: ${if !much { "nothing: no better than an ordinary army" } else if way || clean || slow { "FAULT?${if way { " the way it is led wins, not the army alone;" } else { "" }}${if clean { " it is hardly ever struck back;" } else { "" }}${if slow { " it wins by waiting for the last round;" } else { "" }}" } else { "BALANCE: the army wins in anybody's hands" }}\n")
+        if a.example is .Some(e) { out.push("- again: ${again(f, army, w.lean, w.trick, e.0, LEVELS[e.1], f.seed + FRESH, e.2)}\n") }
+    }
+    out.push(units(f.book, seen))
+    out
+}
+
+/// Points of army a squad of this unit destroys in a match less what it loses, for 100 of its cost.
+fn Tally.net(t: Tally, book: rules.Book, u: u64) -> f64 { (t.dealt[u] - t.taken[u]).to_f64() / std.num.max(t.fielded[u], 1).to_f64() / book.units[u].stats.cost.to_f64() }
+
+/// The units that gave far more than they lost in the matches of the search, in whatever army and however led. These are
+/// the search's own matches and not fresh ones: a list of where to look, not a proof.
+fn units(book: rules.Book, seen: Tally) -> str {
+    let all = [u for u in 0..book.units.len() if seen.fielded[u] >= LOOKS]
+    all.sort_by { a, b => millionths(seen.net(book, b)).cmp(millionths(seen.net(book, a))) }
+    let out = "\n### Units that destroy far more than they lose\n\nOver all matches of the search, for 100 points of cost and a match. The middle is that of the units of its kind.\n\n| unit | kind | cost | squads | destroys | loses | the middle of its kind destroys | loses | struck back in |\n|---|---|---|---|---|---|---|---|---|\n"
+    for u in all.slice(0, std.num.min(15, all.len())) {
+        let peers = [v for v in all if book.units[v].role == book.units[u].role]
+        let (gives, costs) = ([millionths(per(seen.dealt, seen, book, v)) for v in peers], [millionths(per(seen.taken, seen, book, v)) for v in peers])
+        gives.sort()
+        costs.sort()
+        out.push("| ${book.units[u].id} | ${book.units[u].role} | ${book.units[u].stats.cost} | ${seen.fielded[u]} | ${fixed(per(seen.dealt, seen, book, u))} | ${fixed(per(seen.taken, seen, book, u))} | ${fixed(gives[gives.len() / 2].to_f64() / 1000000.0)} | ${fixed(costs[costs.len() / 2].to_f64() / 1000000.0)} | ${fixed(100.0 * seen.answered[u].to_f64() / std.num.max(seen.attacks[u], 1).to_f64())}% |\n")
+    }
+    out
+}
+
+fn per(what: Vec<i64>, seen: Tally, book: rules.Book, u: u64) -> f64 { what[u].to_f64() / std.num.max(seen.fielded[u], 1).to_f64() / book.units[u].stats.cost.to_f64() }
+
+/// A unit is in the table once so many of its squads have been in a match.
+const LOOKS: i64 = 12
+
+fn field_of(o: AbuseOptions, book: rules.Book) -> Field needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rules.BadData, BadOption } {
+    let goal = rules.goal_of(o.goal) ?? fail BadOption { why: "say rout, base or shrines" }
+    if goal is .Siege | .Waves { fail BadOption { why: "say rout, base or shrines" } }
+    let names = if o.maps.is_empty() { [f.name[0..f.name.len() - 4].clone() for f in std.sys.Fs.list("data/maps")? if f.name.ends_with(".txt")] } else { o.maps.split(",") }
+    names.sort()
+    let boards: Vec<rules.Board> = []
+    let kept: Vec<str> = []
+    for name in names {
+        let board = rules.parse_board(name, std.sys.Fs.read_text("data/maps/$name.txt")?)?
+        if o.maps.is_empty() && !(board.sizes.contains(o.points) && board.modes.any({ m => m.goal == goal })) { continue }
+        boards.push(board)
+        kept.push(name.clone())
+    }
+    if boards.is_empty() { fail BadOption { why: "no map is made for that objective and size" } }
+    Field { names: kept, boards, book: book.clone(), goal, points: o.points, trials: o.trials, seed: o.seed }
+}
+
+/// Writes a file whole or not at all, so a search that was stopped goes on where it was.
+fn keep(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$file.part", std.bytes.of_str(text))?
+    std.sys.Fs.rename("$file.part", file)?
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let o = cli.parse<AbuseOptions>(std.os.args())?
+            let book = rules.Book { units: rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?, matchups: rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+            let f = field_of(o, book)?
+            std.sys.Fs.make_dir_all(o.to)?
+            let name = "${o.to}/${o.goal}_${o.points}_${if o.maps.is_empty() { "all" } else { o.maps.replace(",", "+") }}_${o.seed}"
+            if std.sys.Fs.exists("$name.md")? {
+                std.sys.Stdio.eprintln("$name.md is there already")
+                return 0
+            }
+            let begun: Option<str> = if std.sys.Fs.exists("$name.state")? { .Some(std.sys.Fs.read_text("$name.state")?) } else { .None }
+            let (ways, seen) = search(f, o, begun, "$name.state")?
+            let text = report(f, o, ways, seen)?
+            keep("$name.md", text)?
+            std.sys.Stdio.write_out(text)?
+            0
+        } catch {
+            rules.BadData { file, line, why } => { std.sys.Stdio.eprintln("$file line $line: $why"); 1 }
+            rules.Illegal { why } => { std.sys.Stdio.eprintln("a computer player broke the rules: $why"); 1 }
+            BadOption { why } => { std.sys.Stdio.eprintln(why); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("can't read or write $path. Run it in the folder that has data/ in it"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a data file is not text"); 1 }
+            u => cli.report(u)
+        }
+    }
+}

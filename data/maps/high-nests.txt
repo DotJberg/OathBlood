@@ -1,0 +1,36 @@
+# 2 players. The second half is a turned copy of the first, with other plants and walls.
+# mood: sky .38 .47 .62 sun .71 .62 .46 long .70 clouds .12
+name: The High Nests
+points: 2000 1500
+mode: shrines
+mode: rout
+land: avians
+start: 3 1 6 11 1 6
+start: 22 13 6 11 29 18
+story: From up here the avians see every war three days before it starts. They always send word to both sides. Both sides have always taken it for a threat.
+map:
+....^^^^^...ooo...^^^^^^..TTT..
+....^^^^^.ooo~....^^^^^^..TTT..
+..f...^^..oo~~...f^^^^^^..TTT..
+.==...^^.oo~~...ff..c..^^^^....
+..==..^^.oo~~.......p..^^^^TTT.
+...==.cc.oo~~..w.S.......^^TTT.
+....==....~~.....w.........TTT.
+.f...==...BB====.....ooo.......
+.f^^^.====BBoo.==..f.ooo..w....
+..^^^^^^..~~oo..==.ff......w...
+..^^^^^^..~~oo...=......3......
+..^^^^..S..~~oow.==...w....^^..
+..^^^^.....BBB.S.BBB.....^^^^..
+..^^....w...==.woo~~..S..^^^^..
+......3......=...oo~~..^^^^^^..
+...w......ff.==..oo~~..^^^^^^..
+....w..ooo.f..==.ooBB====.^^^f.
+.......ooo.....====BB...==...f.
+.TTT.........w.....~~....==....
+.TTT^^.......S.w..~~oo.cc.==...
+.TTT^^^^..p.......~~oo.^^..==..
+....^^^^..c..ff...~~oo.^^...==.
+..TTT..^^^^^^f...~~oo..^^...f..
+..TTT..^^^^^^....~ooo.^^^^^....
+..TTT..^^^^^^...ooo...^^^^^....

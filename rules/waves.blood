@@ -1,0 +1,120 @@
+namespace rules
+
+// Friends hold the last shrine together. The horde is a player of its own that no person plays: it moves last, and
+// its squads come in waves. All of them are in `Match.squads` from the start, but nobody lives before their wave.
+
+/// What everyone calls the horde.
+pub const HORDE: str = "The Broken Pact"
+/// The rounds from one wave to the next. The first one comes in this round.
+pub const WAVE_EVERY: i32 = 2
+/// The rounds left to beat the last wave.
+const LAST_STAND: i32 = 4
+/// Where a wave can come from.
+pub const SIDE_NAMES: [str; 4] = ["north", "east", "south", "west"]
+const MOST_WAVES: i32 = 8
+/// Even a small wave may bring a squad this dear.
+const COMMON: i32 = 130
+
+/// The points of all waves together, in percent of what the friends bring. Easy was measured with Normal friends: the shrine holds 85% of the time.
+pub fn horde_size(level: Level) -> i32 { match level { .Easy => 150, .Normal => 175, .Hard => 200 } }
+
+pub fn Board.waves(b: Board) -> i32 { if b.mode(.Waves) is .Some(m) { m.rounds } else { 0 } }
+
+/// The rounds the last shrine must hold.
+pub fn Board.wave_rounds(b: Board) -> i32 { b.waves() * WAVE_EVERY + LAST_STAND }
+
+/// The most players of a match on this map, with the horde.
+pub fn Board.sides(b: Board, goal: Goal) -> u64 { b.starts.len() + if goal is .Waves { 1 } else { 0 } }
+
+/// Waves that have come so far.
+pub fn Match.wave(m: Match) -> i32 { std.num.min(m.round / WAVE_EVERY, m.board.waves()) }
+
+/// Whether this player is the horde.
+pub fn Match.horde(m: Match, player: u64) -> bool { m.goal is .Waves && player + 1 == m.players.len() }
+
+/// The squads of all waves, one wave after the other, and how many each has. Every wave is one people and larger than
+/// the one before. The last one brings the dearest squad of its people. `points` is for all of them together. The horde
+/// may have as many squads of a unit as an army.
+pub fn horde(mut rng: std.rand.Rng, book: Book, waves: i32, points: i32) -> (Vec<u64>, Vec<u64>) {
+    let names = factions(book)
+    rng.shuffle(mut names)
+    let all: i32 = 0
+    for n in 1..waves + 1 { all += n + 2 }
+    let army: Vec<u64> = []
+    let sizes: Vec<u64> = []
+    for n in 1..waves + 1 {
+        let left = points * (n + 2) / all
+        let most = std.num.max(heaviest(left), COMMON)
+        let loose = loosest(left)
+        let own = [u for u in 0..book.units.len() if book.units[u].faction == names[(n - 1).to_u64() % names.len()]]
+        let had = army.len()
+        if n == waves {
+            let champion: Option<u64> = .None
+            for u in own {
+                let cost = book.units[u].stats.cost
+                if cost * 3 <= left * 2 && (champion is .None || champion is .Some(c) && cost > book.units[c].stats.cost) { champion = .Some(u) }
+            }
+            if champion is .Some(u) {
+                army.push(u)
+                left -= book.units[u].stats.cost
+            }
+        }
+        loop {
+            let pool = [u for u in own if alike(book, army, u) < book.units[u].stats.most() && book.units[u].stats.cost <= std.num.min(left, most) && (book.units[u].stats.holds() || book.units[u].stats.cost <= loose)]
+            if pool.is_empty() {
+                // Nobody of the giants is cheap enough for a small wave, so one comes anyway.
+                if army.len() == had {
+                    own.sort_by { a, b => book.units[a].stats.cost.cmp(book.units[b].stats.cost) }
+                    army.push(own[0])
+                }
+                break
+            }
+            let u = pool[rng.below(pool.len())]
+            left -= book.units[u].stats.cost
+            if !book.units[u].stats.holds() { loose -= book.units[u].stats.cost }
+            army.push(u)
+        }
+        sizes.push(army.len() - had)
+    }
+    (army, sizes)
+}
+
+/// Brings the wave of this round, if there is one, to an edge of the map. The last one comes from all sides.
+fn Match.arrive(mut m: Match) {
+    let n = m.round / WAVE_EVERY
+    if m.round % WAVE_EVERY != 0 || n > m.waves.len().to_i32() { return }
+    let last = n == m.waves.len().to_i32()
+    let i = m.squads.len()
+    for k in (n - 1).to_u64()..m.waves.len() { i -= m.waves[k] }
+    let side = m.rng.below(4)
+    let ways: Vec<Vec<Spot>> = [m.road_from(s) for s in 0..4u64]
+    for k in 0..m.waves[(n - 1).to_u64()] {
+        let s = m.squads[i + k]
+        let .Some(at) = m.first_free(ways[if last { (side + k) % 4 } else { side }], s.kind) else { continue }
+        let u = m.stats[s.kind]
+        m.squads[i + k] = Squad { at, hp: u.hp, shield: u.soak(), ..s }
+        m.set_at(at, (i + k).to_i32())
+        m.look(i + k)
+    }
+    m.events.push(.Came { wave: n, side: if last { .None } else { .Some(side) } })
+}
+
+/// All ground but the shrine, nearest first from a place on one side of the map: north, east, south or west.
+fn Match.road_from(mut m: Match, side: u64) -> Vec<Spot> {
+    let (w, h) = (m.board.w, m.board.h)
+    let x = w / 4 + m.rng.below((w / 2).to_u64()).to_i32()
+    let y = h / 4 + m.rng.below((h / 2).to_u64()).to_i32()
+    let gate = match side { 0 => Spot { x, y: 0 }, 1 => Spot { x: w - 1, y }, 2 => Spot { x, y: h - 1 }, _ => Spot { x: 0, y } }
+    let out = [m.board.spot(t * FLOORS.to_u64()) for t in 0..m.board.tiles.len() if m.board.spot(t * FLOORS.to_u64()) != m.keep()]
+    out.sort_by { a, b => a.steps_to(gate).cmp(b.steps_to(gate)) }
+    out
+}
+
+/// The points of the waves that have come, as far as everyone knows: how many and how strong all of them are together.
+fn Match.come(m: Match) -> i32 {
+    let (now, all) = (m.wave(), m.board.waves())
+    m.players[m.players.len() - 1].brought * (now * (now + 5)) / (all * (all + 5))
+}
+
+/// Whether the horde still has a wave to send.
+fn Match.more_waves(m: Match) -> bool { m.waves.len().to_i32() * WAVE_EVERY > m.round }

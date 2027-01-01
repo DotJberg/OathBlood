@@ -1,0 +1,1144 @@
+namespace rules
+
+// How the computer player weighs an order, in points of army value.
+/// Friends this close share the danger.
+const COMPANY: i32 = 3
+const FAR_AWAY: i32 = 999
+/// In a duel, one squad in this many guards the base, and never more than this many squads. With more players one does, or nobody would ever attack.
+const GUARDED: u64 = 4
+/// Whoever comes out of the ground among enemies does so alone and can't strike yet, so danger counts for more.
+const TUNNEL_CARE: i32 = 50
+
+/// How well a computer player plays. An easy one misjudges orders badly, forgets about danger and stays out of others' fights. A normal one plays every
+/// squad well, but each for itself. A hard one thinks whole turns through, see `planner.blood`.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Level { Easy, Normal, Hard }
+
+/// What a computer player cares about, in points or percent.
+@derive(Copy)
+struct Mind {
+    /// For each tile nearer to the goal, for a squad with 4 moves.
+    progress: i32
+    /// How much danger counts.
+    danger: i32
+    shrine: i32
+    base: i32
+    /// For finishing off a squad.
+    kill: i32
+    /// More for hitting a squad that everyone together can finish this turn.
+    focus: i32
+    /// How far it misjudges a place, in points.
+    noise: i32 = 0
+}
+
+const EASY_MIND: Mind = Mind { progress: 5, danger: 0, shrine: 30, base: 80, kill: 20, focus: 0, noise: EASY_NOISE }
+const NORMAL_MIND: Mind = Mind { danger: 30, noise: 0, ..EASY_MIND }
+/// Found by letting thousands of hard players meet normal ones. Caution wins a rout and loses a race.
+const HARD_ROUT: Mind = Mind { progress: 3, danger: 80, shrine: 30, base: 80, kill: 20, focus: 40 }
+/// With more than two sides a rout is a race, and what counts is what it destroys itself.
+const HARD_HUNT: Mind = Mind { progress: 5, danger: 50, shrine: 30, base: 80, kill: 30, focus: 40 }
+const HARD_SHRINES: Mind = Mind { progress: 5, danger: 40, shrine: 45, base: 80, kill: 30, focus: 40 }
+const HARD_BASE: Mind = Mind { progress: 7, danger: 35, shrine: 30, base: 120, kill: 20, focus: 40 }
+
+fn Level.mind(level: Level, m: Match) -> Mind {
+    match level { .Easy => EASY_MIND, .Normal => NORMAL_MIND, .Hard => if m.hunts() { HARD_HUNT } else { match m.goal { .Rout => HARD_ROUT, .Shrines => HARD_SHRINES, .Base | .Siege | .Waves => HARD_BASE } } }
+}
+
+/// Defenders of a keep go anywhere this near to it.
+const INSIDE: i32 = 5
+
+/// How far an easy player misjudges an order, in points. With 30 it beat people in their first matches; with 90 an army that just runs at it wins its fair share.
+const EASY_NOISE: i32 = 90
+
+/// A computer player. It only uses what its team can see, and remembers when it last saw each tile.
+pub struct Bot {
+    priv last_seen: Vec<i32>
+    priv rng: std.rand.Rng
+    priv level: Level
+    priv mind: Mind
+    /// How many ways to go on it tries out before it plays one. 0 for one that takes each order as it comes.
+    pub trials: i32 = 0
+    /// Added to the weights it judges a position by, to find better ones. See `sim/tune.py`.
+    pub tilt: Vec<i64> = []
+    /// What it last knew of each squad, and in which round. Never seen is round 0.
+    priv memory: Vec<Squad> = []
+    priv noted: Vec<i32> = []
+    /// How far everything is from where it is going, as long as that stays the same.
+    priv ways: Vec<Ways> = []
+    /// The rest of the round it means to play, and what it is still trying out.
+    priv plan: Vec<Step> = []
+    /// What each of its squads would do, by what it has around it, so that a go thinks again only about those for whom
+    /// something has changed. And the round that is for.
+    priv ideas: Map<u64, Idea> = Map.new()
+    priv ideas_in: i32 = 0
+    /// The ones that came with the last order, for a saved match.
+    priv latest: Vec<Kept> = []
+    priv search: Vec<Search> = []
+    /// What is in sight from where, as long as the ground stays the same.
+    priv views: Views = Views {}
+    /// What it knows about houses and hiding: `WALLS` and the others. 0 plays as it did before it knew any of that, to measure what each is worth.
+    /// A normal one knows all of it. A hard one knows none yet: with it, it won 53% of 408 shrine matches and 46% of 272 routs against itself
+    /// without, which is no clear gain. Its trials already play out what walls and stairs do.
+    pub knows: u32 = 0
+}
+
+/// Someone in a house is struck only through its doors, windows and holes, or from inside.
+pub const WALLS: u32 = 1
+/// Archers like it upstairs.
+pub const HIGH: u32 = 2
+/// Whoever hides counts on striking harder, and on not being struck where nobody finds it.
+pub const SLY: u32 = 4
+pub const KNOWS_ALL: u32 = 7
+
+pub fn Bot.new(m: Match, seed: u64, level: Level) -> Bot {
+    Bot { last_seen: Vec.filled(m.board.tiles.len(), 0), rng: std.rand.seeded(seed), level, mind: level.mind(m), trials: if level is .Hard { TRIALS } else { 0 }, knows: if level is .Normal { KNOWS_ALL } else { 0 } }
+}
+
+/// What a computer player has in mind that nobody can work out again from the match.
+@derive(std.Json)
+pub struct Keepsake { luck: u64, plan: Vec<Step>, latest: Vec<Kept> = [], ideas_in: i32 = 0 }
+
+pub fn Bot.keepsake(b: Bot) -> Keepsake { Keepsake { luck: b.rng.state, plan: b.plan.clone(), latest: b.latest.clone(), ideas_in: b.ideas_in } }
+
+/// Takes up what it had in mind. False if that can't be from this match.
+pub fn Bot.recall(mut b: Bot, m: Match, k: Keepsake) -> bool {
+    if !k.plan.all({ s => s.squad < m.squads.len() && m.board.holds(s.to) }) || !k.latest.all({ i => m.board.holds(i.idea.to) }) { return false }
+    b.rng = std.rand.Rng { state: k.luck }
+    b.plan = k.plan.clone()
+    if b.ideas_in != k.ideas_in { b.ideas.clear() }
+    b.ideas_in = k.ideas_in
+    for i in k.latest { b.ideas.insert(i.sign, i.idea) }
+    true
+}
+
+/// Sees what it saw when it gave this order. Call it before the match follows the order.
+pub fn Bot.look_again(mut b: Bot, m: Match, order: Order) {
+    let team = m.players[m.turn].team
+    b.look_round(m, team)
+    // An oath comes before it takes note of anyone.
+    if b.trials > 0 && !(order is .Swear { .. }) { b.note(m, team) }
+}
+
+/// The same after the match has followed it.
+pub fn Bot.look_back(mut b: Bot, m: Match, player: u64) { if b.trials > 0 { b.note(m, m.players[player].team) } }
+
+/// An order the bot could give, and what it thinks it is worth. `rest` is where the squad goes after its attack.
+@derive(Copy, std.Json)
+struct Idea { to: Spot, target: Option<Target>, value: i32, rest: Option<Spot> = .None }
+
+/// An idea by what the squad had around it.
+@derive(Copy, std.Json)
+struct Kept { sign: u64, idea: Idea }
+
+fn Idea.better(mut idea: Idea, value: i32, to: Spot, target: Option<Target>) {
+    if value > idea.value { idea = Idea { to, target, value } }
+}
+
+/// Remembers when it saw each tile.
+fn Bot.look_round(mut b: Bot, m: Match, team: u64) {
+    if b.last_seen.is_empty() { return }
+    for y in 0..m.board.h {
+        for x in 0..m.board.w {
+            if m.sees_tile(team, x, y) { b.last_seen[m.board.tile_index(x, y)] = m.round }
+        }
+    }
+}
+
+/// Keeps the player's oath if it is time for that, before its first squad of a round or its last, and if it is worth it.
+fn Bot.swears(mut b: Bot, mut m: Match) -> bool {
+    if !m.brims(m.turn) || m.chosen is .Some(_) { return false }
+    let acted = [s.acted() for s in m.squads if s.owner == m.turn && s.hp > 0]
+    if acted.contains(true) && m.goes_left(m.turn) > 1 { return false }
+    let team = m.players[m.turn].team
+    let known = m.known_to(team)
+    b.look_round(m, team)
+    let goals = b.goals(m, team, known)
+    m.keep_oath(known, goals, m.distances(goals, .None, false))
+}
+
+/// Gives the best single order for the player whose go it is: chooses a squad, goes on with it, or ends its go.
+fn Bot.snap(mut b: Bot, mut m: Match) fails { Illegal } {
+    let team = m.players[m.turn].team
+    let known = m.known_to(team)
+    b.look_round(m, team)
+    let goals = b.goals(m, team, known)
+    let guards = m.guards_of(m.turn)
+    // Most orders change neither where everyone is going nor the ground.
+    if b.ways.is_empty() || b.ways[0].terrain != m.terrain || b.ways[0].goals != goals {
+        b.ways = [Ways { walk: m.distances(goals, .None, false), goals, guards: [], terrain: m.terrain, keys: [], fields: [] }]
+    }
+    b.ways[0].guards = guards
+    let ways = std.mem.take(mut b.ways)
+    b.weigh(mut m, team, known, mut ways[0])?
+    b.ways = move ways
+}
+
+/// Weighs the orders of whoever is next, and gives the best.
+fn Bot.weigh(mut b: Bot, mut m: Match, team: u64, known: Vec<bool>, mut ways: Ways) fails { Illegal } {
+    let walk = ways.walk.clone()
+    b.latest.clear()
+    if b.ideas_in != m.round {
+        b.ideas_in = m.round
+        b.ideas.clear()
+    }
+    let o = Outlook { mind: b.mind, doomed: m.doomed(known, b.mind), prize: [if b.level is .Easy || !known[e] { 0 } else { m.prize(e, b.mind) } for e in 0..known.len()], areas: [], prey: [], walk, knows: b.knows }
+    // The squad of this go goes on while that is worth anything.
+    if m.chosen is .Some(i) {
+        let idea = m.best_order(mut b.rng, i, known, ways.field_for(m, i), b.level, o)
+        if idea.target is .Some(_) || idea.to != m.squads[i].at { return m.act(i, idea.to, idea.target)? }
+        return m.end_turn()
+    }
+    // Whoever has the most to win by going now goes. Staying where it is ends a squad's go as well.
+    let best: Option<(i32, u64, Idea)> = .None
+    for i in 0..m.squads.len() {
+        let s = m.squads[i]
+        if s.owner != m.turn || s.hp == 0 || s.done { continue }
+        let field = ways.field_for(m, i)
+        let sign = m.surroundings(i, known)
+        // Its luck goes with what it has around it, so thinking again there comes to the same.
+        let rng = std.rand.seeded(std.rand.splitmix_word(b.rng.state, sign))
+        let idea = if b.ideas.lookup(sign) is .Some(old) { old } else { m.best_order(mut rng, i, known, field, b.level, o) }
+        if b.ideas.lookup(sign) is .None { b.latest.push(Kept { sign, idea }) }
+        b.ideas.insert(sign, idea)
+        let urge = m.urge(i, idea, known, field, o)
+        if best is .None || best is .Some(t) && urge > t.0 { best = .Some((urge, i, idea)) }
+    }
+    let .Some((_, i, idea)) = best else { return m.end_turn() }
+    if try { m.act(i, idea.to, idea.target)?; true } catch { Illegal { .. } => false } { return }
+    // Something far off has changed what it can do, so it thinks again.
+    b.ideas_in = 0
+    let fresh = m.best_order(mut b.rng, i, known, ways.field_for(m, i), b.level, o)
+    m.act(i, fresh.to, fresh.target)?
+}
+
+/// How much a squad has to win by going now, to choose who goes next. Whoever can strike, or is about to be hit and
+/// has somewhere better to be, goes first, by what that is worth. Those with nobody near march after them, the front
+/// first, so it makes room. Whoever is near an enemy with nothing to do yet waits for what the enemy does, and
+/// whoever is best off as it is waits longest.
+fn Match.urge(m: Match, i: u64, idea: Idea, known: Vec<bool>, field: Vec<i32>, o: Outlook) -> i32 {
+    let s = m.squads[i]
+    let u = m.stats[s.kind]
+    let order = field[m.board.tile_index(s.at.x, s.at.y)] + u.far * 100
+    if idea.target is .None && idea.to == s.at { return -30_000 - order }
+    let foes = m.threats(i, known)
+    if idea.target is .Some(_) || foes.any({ f => f.reaches(s.at) }) { return idea.value - m.place_value(i, s.at, foes, field, o) }
+    let near = foes.any({ f => s.at.steps_to(f.at) <= u.moves + std.num.max(u.far + 1, f.far) })
+    (if near { -20_000 } else { -10_000 }) - order
+}
+
+/// Maps of how far every tile is from where the army is going, one for each way of moving.
+struct Ways {
+    goals: Vec<Spot>
+    /// How far every tile is on foot.
+    walk: Vec<i32>
+    /// The state of the ground they were made for.
+    terrain: i32
+    /// The squad that stays at home.
+    guards: Vec<u64>
+    keys: Vec<u64>
+    fields: Vec<Vec<i32>>
+}
+
+fn Ways.field_for(mut w: Ways, m: Match, i: u64) -> Vec<i32> {
+    let u = m.stats[m.squads[i].kind]
+    let base = m.board.starts[m.players[m.squads[i].owner].start].base
+    let home = w.guards.contains(i)
+    let key = u.stepping() + if home { AT_BASE } else { 0 }
+    let goals: Vec<Spot> = if home { [base] } else { w.goals.clone() }
+    let here = m.board.tile_index(m.squads[i].at.x, m.squads[i].at.y)
+    let field = w.kept(m, key, goals, .Some(u), false)
+    if field[here] < FAR_AWAY { return field }
+    // Wheels can't always get there. Then they go as near as someone on foot would.
+    if !home && w.walk[here] < FAR_AWAY { return w.walk.clone() }
+    let through = w.kept(m, key + SHUT_IN, goals, .Some(u), true)
+    if through[here] < FAR_AWAY { return through }
+    w.kept(m, SHUT_IN + if home { AT_BASE } else { 0 }, goals, .None, true)
+}
+
+/// The same number for everyone who walks alike, by what each kind of ground costs them.
+fn Stats.stepping(u: Stats) -> u64 {
+    let n: u64 = 0
+    for ground in GROUNDS { n = n * 5 + std.num.min(u.step(Tile { ground }), 5).to_u64() - 1 }
+    n + 1
+}
+
+/// A map of ways, made only once.
+fn Ways.kept(mut w: Ways, m: Match, key: u64, goals: Vec<Spot>, walker: Option<Stats>, through: bool) -> Vec<i32> {
+    if w.keys.find_index({ k => k == key }) is .Some(n) { return w.fields[n].clone() }
+    let field = m.distances(goals, walker, through)
+    w.keys.push(key)
+    w.fields.push(field.clone())
+    field
+}
+
+/// Set apart from the keys of maps that go around every wall.
+const SHUT_IN: u64 = 1 << 62
+const AT_BASE: u64 = 1 << 61
+/// Getting through a whole wall takes about as long as walking this many tiles.
+const BREACH: i32 = 12
+
+/// What a tile costs for whoever breaks the walls in their way.
+fn breach(t: Tile, step: i32) -> i32 { if t.ground is .Wall && step >= NO_WAY { 1 + BREACH * t.hp / WALL_HP } else { step } }
+
+/// The first wall on the way of a squad that can only get where it is going by breaking one.
+fn Match.gate(m: Match, i: u64, field: Vec<i32>) -> Option<Spot> {
+    let u = m.stats[m.squads[i].kind]
+    let at = Spot { floor: 0, ..m.squads[i].at }
+    loop {
+        let next = at
+        for side in SIDES {
+            let to = Spot { x: at.x + side.0, y: at.y + side.1 }
+            if !m.board.has(to.x, to.y) { continue }
+            // The way goes on where the next tile and what it costs to enter make up the distance from here.
+            let t = m.board.tile_index(to.x, to.y)
+            if side.0 != 0 && side.1 != 0 && !m.board.corner(u, at, to) { continue }
+            if field[t] + breach(m.board.tiles[t], u.step(m.board.tiles[t])) + if u.ignores_walls() { 0 } else { m.board.hurdle(at, to) } == field[m.board.tile_index(at.x, at.y)] { next = to }
+        }
+        if next == at { return .None }
+        at = next
+        let t = m.board.tile(at.x, at.y)
+        if t.ground is .Wall && u.step(t) >= NO_WAY { return .Some(at) }
+    }
+}
+
+/// In a fight for bases, the squads that stay behind: near home, slow and cheap ones. A small army needs everyone.
+fn Match.guards_of(m: Match, player: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !(m.goal is .Base) { return out }
+    let base = m.board.starts[m.players[player].start].base
+    let standing = [i for i in 0..m.squads.len() if m.squads[i].owner == player && m.squads[i].hp > 0]
+    let able: Vec<(i32, u64)> = []
+    for i in standing {
+        let u = m.stats[m.squads[i].kind]
+        if m.holds_ground(i) { able.push((m.squads[i].at.steps_to(base) * 10 + u.moves * 5 + u.cost / 10, i)) }
+    }
+    able.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let n: u64 = if standing.len() < 3 { 0 } else if m.players.len() > 2 { 1 } else { std.num.clamp(standing.len() / GUARDED, 1, GUARDED) }
+    for k in 0..std.num.min(n, able.len()) { out.push(able[k].1) }
+    out
+}
+
+/// The tiles worth heading for.
+fn Bot.goals(b: Bot, m: Match, team: u64, known: Vec<bool>) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    match m.goal {
+        .Shrines => {
+            // With more than two sides a normal player takes the shrines nobody stands on first, and leaves the crowd to the others. Between two sides that loses (measured: 45 of 100). An easy one walks into every crowd, and a hard one thinks for itself.
+            let held: Vec<Spot> = []
+            for s in m.shrines {
+                if s.team == .Some(team) { continue }
+                if b.level is .Normal && m.score.len() > 2 && m.squad_at(s.at) is .Some(e) && known[e] && m.team_of(e) != team && m.holds_ground(e) { held.push(s.at) } else { out.push(s.at) }
+            }
+            if out.is_empty() { out = held }
+        }
+        .Base => {
+            for p in m.players {
+                let base = m.board.starts[p.start].base
+                if p.playing && p.team != team { out.push(base) }
+                if p.playing && p.team == team {
+                    for i in 0..known.len() {
+                        if known[i] && m.team_of(i) != team && m.squads[i].at.steps_to(base) <= 6 { out.push(m.squads[i].at) }
+                    }
+                }
+            }
+        }
+        .Siege | .Waves => {
+            let keep = m.keep()
+            // Once the last wave is there, it goes after whoever is left.
+            let near = if m.goal is .Waves && m.wave() == m.board.waves() { FAR_AWAY } else { 6 }
+            out.push(keep)
+            if team == DEFENDERS {
+                for i in 0..known.len() {
+                    if known[i] && m.team_of(i) != team && m.squads[i].at.steps_to(keep) <= near { out.push(m.squads[i].at) }
+                }
+            }
+        }
+        .Rout => for s in m.shrines { if s.team != .Some(team) { out.push(s.at) } }
+    }
+    if !out.is_empty() && !(m.goal is .Rout) { return out }
+    for i in 0..known.len() {
+        if known[i] && m.team_of(i) != team { out.push(m.squads[i].at) }
+    }
+    // It goes and looks where it heard a fight, until it has the place in sight.
+    for r in m.rumours { if r.team == team && r.round >= m.round - 1 && !m.sees_tile(team, r.at.x, r.at.y) && !out.contains(r.at) { out.push(r.at) } }
+    if !out.is_empty() { return out }
+    // Nobody in sight: look where the enemy started, then wherever nobody has looked for longest.
+    for p in m.players {
+        let base = m.board.starts[p.start].base
+        if p.playing && p.team != team && (b.last_seen.is_empty() || b.last_seen[m.board.tile_index(base.x, base.y)] == 0) { out.push(base) }
+    }
+    if !out.is_empty() { return out }
+    let oldest = m.round
+    for seen in b.last_seen { oldest = std.num.min(oldest, seen) }
+    for t in 0..b.last_seen.len() {
+        let s = m.board.spot(t * FLOORS.to_u64())
+        if b.last_seen[t] == oldest && step_cost(m.board.tiles[t], FOOT, false) < NO_WAY { out.push(s) }
+    }
+    out
+}
+
+/// Distance from every tile to the nearest goal, for a unit or for anyone on foot. `through` counts walls as ways that take long.
+fn Match.distances(m: Match, goals: Vec<Spot>, walker: Option<Stats>, through: bool) -> Vec<i32> {
+    let steps = [match walker {
+        .Some(u) => u.step(t)
+        .None => step_cost(t, FOOT, false)
+    } for t in m.board.tiles]
+    if through {
+        for t in 0..steps.len() { steps[t] = breach(m.board.tiles[t], steps[t]) }
+    }
+    // Whoever breaks walls on the way still doesn't squeeze past their corners.
+    let open: Vec<bool> = match walker {
+        .Some(u) => if u.passes() { [] } else { [u.squeezes(t) for t in m.board.tiles] }
+        .None => m.board.corners(steps)
+    }
+    if through { for t in 0..open.len() { if m.board.tiles[t].ground is .Wall { open[t] = false } } }
+    m.board.flood([m.board.foot_of(g) for g in goals], steps, open, !(walker is .Some(u) && u.ignores_walls()))
+}
+
+/// How far a place is from the goal. From upstairs the way leads down the stairs first.
+fn Board.ahead(b: Board, field: Vec<i32>, s: Spot) -> i32 {
+    let foot = b.foot_of(s)
+    field[b.tile_index(foot.x, foot.y)] + s.steps_to(foot) + s.floor
+}
+
+/// For each tile, whether someone who enters it for `steps` may pass diagonally beside it.
+fn Board.corners(b: Board, steps: Vec<i32>) -> Vec<bool> { [squeezes(b.tiles[t], steps[t]) for t in 0..steps.len()] }
+
+/// One step of `flood` across a corner, to `n` past the tiles `one` and `two`, from a tile in the rooms `rooms`.
+fn Board.flood_across(b: Board, mut far: Vec<i32>, mut queue: Vec<(u64, i32)>, steps: Vec<i32>, open: Vec<bool>, rooms: i32, n: u64, one: u64, two: u64, cost: i32) {
+    if steps[n] >= NO_WAY || cost >= far[n] { return }
+    if !open.is_empty() && (!open[one] || !open[two] || b.rooms_at(one) != rooms || b.rooms_at(two) != rooms || b.rooms_at(n) != rooms) { return }
+    far[n] = cost
+    queue.push((n, cost))
+}
+
+fn Board.rooms_at(b: Board, t: u64) -> i32 { if b.tiles[t].ground is .Building { b.tiles[t].house } else { -1 } }
+
+/// Distance from every tile to the nearest goal, where `steps` is what it takes to enter each tile, `open` says beside
+/// which tiles a diagonal step may pass (empty: beside all, as for flyers), and `walls` says whether those of houses count.
+fn Board.flood(b: Board, goals: Vec<Spot>, steps: Vec<i32>, open: Vec<bool>, walls: bool) -> Vec<i32> {
+    let w = b.w.to_u64()
+    let size = steps.len()
+    let far = Vec.filled(size, FAR_AWAY)
+    // Tiles to go on from, with the distance they had when they were put here.
+    let queue: Vec<(u64, i32)> = []
+    for g in goals {
+        let t = b.tile_index(g.x, g.y)
+        if far[t] != 0 {
+            far[t] = 0
+            queue.push((t, 0))
+        }
+    }
+    let k: u64 = 0
+    while k < queue.len() {
+        let (t, there) = queue[k]
+        k += 1
+        if far[t] != there { continue }
+        let cost = there + steps[t]
+        let indoors = b.tiles[t].ground is .Building
+        let x = t % w
+        if t >= w && steps[t - w] < NO_WAY && cost < far[t - w] {
+            let all = cost + if walls && (indoors || b.tiles[t - w].ground is .Building) { b.hurdle_at(t - w, t, .South) } else { 0 }
+            if all < far[t - w] { far[t - w] = all; queue.push((t - w, all)) }
+        }
+        if x + 1 < w && steps[t + 1] < NO_WAY && cost < far[t + 1] {
+            let all = cost + if walls && (indoors || b.tiles[t + 1].ground is .Building) { b.hurdle_at(t + 1, t, .West) } else { 0 }
+            if all < far[t + 1] { far[t + 1] = all; queue.push((t + 1, all)) }
+        }
+        if t + w < size && steps[t + w] < NO_WAY && cost < far[t + w] {
+            let all = cost + if walls && (indoors || b.tiles[t + w].ground is .Building) { b.hurdle_at(t + w, t, .North) } else { 0 }
+            if all < far[t + w] { far[t + w] = all; queue.push((t + w, all)) }
+        }
+        if x > 0 && steps[t - 1] < NO_WAY && cost < far[t - 1] {
+            let all = cost + if walls && (indoors || b.tiles[t - 1].ground is .Building) { b.hurdle_at(t - 1, t, .East) } else { 0 }
+            if all < far[t - 1] { far[t - 1] = all; queue.push((t - 1, all)) }
+        }
+        let rooms = if indoors { b.tiles[t].house } else { -1 }
+        let (up, down, left, right) = (t >= w, t + w < size, x > 0, x + 1 < w)
+        if up && right && cost < far[t - w + 1] { b.flood_across(mut far, mut queue, steps, open, rooms, t - w + 1, t - w, t + 1, cost) }
+        if down && right && cost < far[t + w + 1] { b.flood_across(mut far, mut queue, steps, open, rooms, t + w + 1, t + w, t + 1, cost) }
+        if down && left && cost < far[t + w - 1] { b.flood_across(mut far, mut queue, steps, open, rooms, t + w - 1, t + w, t - 1, cost) }
+        if up && left && cost < far[t - w - 1] { b.flood_across(mut far, mut queue, steps, open, rooms, t - w - 1, t - w, t - 1, cost) }
+    }
+    far
+}
+
+/// Damage without position or bonuses, for looking ahead.
+fn Match.rough(m: Match, a: Squad, d: Squad) -> i32 {
+    let u = m.stats[a.kind]
+    let v = m.stats[d.kind]
+    let full = u.damage * matchup(m.matchups, u.attack, v.class)
+    let blow = if u.has(PIERCE) || d.has(SUNDERED) { full } else { std.num.max(full - v.armour * 100, full / 3) }
+    let hit = a.living(u) * u.blows * std.num.min(blow, v.health * 100) / 100
+    if v.guard == BLOCK && u.attack == ARROW { hit = hit * (100 - v.shield) / 100 }
+    if v.has(HOLLOW) && u.attack == ARROW { hit = hit * (100 - HOLLOW_GUARD) / 100 }
+    if u.has(BLOODSCENT) && d.hp < v.hp { hit = hit * (100 + BLOODSCENT_BONUS) / 100 }
+    if d.has(DEATHLESS) { std.num.min(hit / 2, d.hp - 1) } else { hit }
+}
+
+/// The points lost when a squad takes this much damage.
+fn Match.worth(m: Match, i: u64, damage: i32) -> i32 {
+    let u = m.stats[m.squads[i].kind]
+    u.cost * std.num.min(damage, m.squads[i].hp) / u.hp
+}
+
+/// The points won back by healing a squad this much.
+fn Match.regained(m: Match, i: u64, amount: i32) -> i32 {
+    let u = m.stats[m.squads[i].kind]
+    u.cost * std.num.min(amount, u.hp - m.squads[i].hp) / u.hp
+}
+
+/// An enemy a squad knows about, and the damage it could do to that squad.
+@derive(Copy)
+struct Threat {
+    who: u64
+    damage: i32
+    at: Spot
+    /// The nearest and farthest it could strike next turn.
+    near: i32
+    far: i32
+}
+
+fn Threat.reaches(t: Threat, at: Spot) -> bool {
+    let d = t.at.steps_to(at)
+    d >= t.near && d <= t.far
+}
+
+/// How far a breath gets, in steps: to the corners of its cone.
+const BREATH_FAR: i32 = 5
+
+/// Whether a squad can use its breath on its next turn, or on this one if it is having it.
+pub fn Match.breathes_next(m: Match, i: u64) -> bool {
+    let s = m.squads[i]
+    m.stats[s.kind].skill == BREATH && s.wait <= if s.owner == m.turn { 0 } else { 1 }
+}
+
+fn Match.threats(m: Match, i: u64, known: Vec<bool>) -> Vec<Threat> {
+    let team = m.team_of(i)
+    let out: Vec<Threat> = []
+    for e in 0..known.len() {
+        if !known[e] || m.team_of(e) == team { continue }
+        let u = m.stats[m.squads[e].kind]
+        let fixed = u.attack == SIEGE
+        out.push(Threat { who: e, damage: m.rough(m.squads[e], m.squads[i]), at: m.squads[e].at, near: if fixed { u.near } else { 0 }, far: if fixed { u.far } else { m.pace(e) + if m.breathes_next(e) { BREATH_FAR } else { u.far } } })
+    }
+    out
+}
+
+/// The enemies that everyone who hasn't acted yet could finish together.
+fn Match.doomed(m: Match, known: Vec<bool>, mind: Mind) -> Vec<bool> {
+    [mind.focus > 0 && known[e] && m.team_of(e) != m.players[m.turn].team && m.pile(e) >= m.squads[e].hp + m.squads[e].shield + m.squads[e].barrier for e in 0..known.len()]
+}
+
+/// Damage that everyone who hasn't acted yet could do to an enemy.
+fn Match.pile(m: Match, e: u64) -> i32 {
+    let total: i32 = 0
+    for j in 0..m.squads.len() {
+        let s = m.squads[j]
+        if s.owner != m.turn || s.hp == 0 || s.done || s.struck { continue }
+        let u = m.stats[s.kind]
+        let d = s.at.steps_to(m.squads[e].at)
+        if if u.attack == SIEGE { d >= u.near && d <= u.far && s.spent == 0 } else { d <= m.pace(j) - s.spent + u.far } { total += m.rough(s, m.squads[e]) }
+    }
+    total
+}
+
+/// What a computer player has worked out before it weighs its orders.
+struct Outlook {
+    mind: Mind
+    doomed: Vec<bool>
+    /// For each enemy it knows, the tiles that enemy could strike next turn. Only a hard player looks that closely.
+    areas: Vec<Vec<bool>>
+    /// For each of those, how many squads of this team stand where it could strike.
+    prey: Vec<i32>
+    /// How far every tile is from the goal on foot.
+    walk: Vec<i32>
+    /// What removing each enemy is worth on top, because of where it stands.
+    prize: Vec<i32>
+    knows: u32 = 0
+}
+
+const ALL_SIDES: [Side; 4] = [.North, .East, .South, .West]
+
+/// Whether a room has a door, a window or a hole on a side that someone at `from` is on, or gets to with `pace` steps.
+fn Board.faces(b: Board, at: Spot, from: Spot, pace: i32) -> bool {
+    for side in ALL_SIDES {
+        let (dx, dy) = side.step()
+        if !b.solid(at, side) && (from.x - at.x) * dx + (from.y - at.y) * dy + pace > 0 { return true }
+    }
+    false
+}
+
+/// The steps from one place to another at least, by the stairs where the floor changes.
+fn Board.climb(b: Board, from: Spot, to: Spot) -> i32 {
+    if from.floor == to.floor && (to.floor == 0 || b.indoors(from, to)) { return from.steps_to(to) }
+    let foot = b.foot_of(if to.floor > 0 { to } else { from })
+    from.steps_to(foot) + from.floor + to.floor + foot.steps_to(to)
+}
+
+/// Whether a unit that stands at `from` and walks `pace` steps could then strike someone in a house at `at`. Shots come
+/// through a door, a window or a hole on the shooter's side, and blows from a place beside one of those, from the next
+/// room or over the stairs. Siege drops in, and a giant brings the house down.
+fn Match.gets_at(m: Match, v: Stats, from: Spot, pace: i32, at: Spot) -> bool {
+    if v.attack == SIEGE || v.has(TRAMPLE) || m.board.indoors(from, at) { return true }
+    if v.far > 1 { return m.board.faces(at, from, pace) }
+    for side in SIDES {
+        let near = Spot { x: at.x + side.0, y: at.y + side.1, floor: at.floor }
+        if m.board.has(near.x, near.y) && m.board.next_to(at, near) && m.stands(v, near) && m.board.climb(from, near) <= pace { return true }
+    }
+    if !m.board.stairs(at.x, at.y) { return false }
+    for floor in [at.floor - 1, at.floor + 1] {
+        let near = Spot { floor, ..at }
+        if floor >= 0 && m.stands(v, near) && m.board.climb(from, near) <= pace { return true }
+    }
+    false
+}
+
+/// Of the best shot an archer has from upstairs, this many percent are what the place is worth where armies are out to destroy
+/// each other, and half of that one turn away from it. In a race for shrines or bases there is less time to stand at a
+/// window, and it is half of all that: measured, more of it loses there.
+const PERCH: i32 = 60
+/// An enemy this many tiles out of range will soon be in it.
+const SOON: i32 = 2
+
+/// What it is worth to an archer to be upstairs in this house, or a turn away from there, because an enemy is or soon
+/// comes in range on a side with a window. With nobody to shoot at a house is a dead end.
+fn Match.perch(m: Match, i: u64, at: Spot, foes: Vec<Threat>) -> i32 {
+    let u = m.stats[m.squads[i].kind]
+    let h = m.board.whole(at.x, at.y)
+    let shots = [m.worth(f.who, m.rough(m.squads[i], m.squads[f.who])) for f in foes]
+    let most = if m.goal is .Rout { PERCH } else { PERCH / 2 }
+    let best: i32 = 0
+    for floor in 1..m.board.tile(at.x, at.y).floors {
+        for y in h.y..h.y + h.h {
+            for x in h.x..h.x + h.w {
+                let c = Spot { x, y, floor }
+                let share = if c == at { most } else if m.squad_at(c) is .None && m.board.climb(at, c) <= u.moves { most / 2 } else { 0 }
+                for n in 0..foes.len() {
+                    let d = c.steps_to(foes[n].at)
+                    if share * shots[n] > best * 100 && d >= u.near && d <= u.far + 1 + SOON && m.board.faces(c, foes[n].at, 0) { best = share * shots[n] / 100 }
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Whether nobody among `foes` finds squad `i` at `at`, as far as its own player can tell.
+fn Match.lies_low(m: Match, i: u64, at: Spot, foes: Vec<Threat>) -> bool {
+    let team = m.team_of(i)
+    if m.given_away(i, at) || m.based_at(at).any({ t => t != team }) { return false }
+    let s = Squad { at, ..m.squads[i] }
+    let hides = m.hides(s)
+    !foes.any({ f => m.finds(m.squads[f.who], s, hides) })
+}
+
+/// What a shrine is worth to hold: the match, or some soldiers every turn.
+fn Match.shrine_worth(m: Match, mind: Mind) -> i32 { if m.goal is .Shrines { mind.shrine } else { mind.shrine / 2 } }
+
+/// What it is worth to get an enemy off the place it holds.
+fn Match.prize(m: Match, e: u64, mind: Mind) -> i32 {
+    let s = m.squads[e]
+    if s.hp == 0 || s.at.floor > 0 || !m.holds_ground(e) { return 0 }
+    if m.board.tile(s.at.x, s.at.y).ground is .Shrine { return m.shrine_worth(mind) }
+    let base = m.base_at(m.team_of(e), s.at)
+    if base is .Some(p) && m.players[p].team == m.players[m.turn].team { mind.base * (1 + s.held) } else { 0 }
+}
+
+/// How many squads of a team stand in an area.
+fn Match.standing_in(m: Match, area: Vec<bool>, team: u64) -> i32 {
+    let n: i32 = 0
+    for j in 0..m.squads.len() {
+        let s = m.squads[j]
+        if !area.is_empty() && s.hp > 0 && m.team_of(j) == team && area[m.board.tile_index(s.at.x, s.at.y)] { n += 1 }
+    }
+    n
+}
+
+/// The tiles squad `e` could strike on its next turn, as far as `known` tells. Whoever stands right behind a house is
+/// safe from arrows, so what counts is a free way and not the range alone.
+fn Match.strikes(m: Match, e: u64, known: Vec<bool>) -> Vec<bool> {
+    let u = m.stats[m.squads[e].kind]
+    let out = Vec.filled(m.board.tiles.len(), false)
+    // The highest floor it could strike from, or -1.
+    let stand: Vec<i32> = Vec.filled(m.board.tiles.len(), -1)
+    let here = m.squads[e].at
+    stand[m.board.tile_index(here.x, here.y)] = here.floor
+    if u.attack != SIEGE {
+        for c in m.reach(e, known).cells {
+            let s = m.board.spot(c)
+            let t = m.board.tile_index(s.x, s.y)
+            stand[t] = std.num.max(stand[t], s.floor)
+        }
+    }
+    let shoots = u.far > 1 && u.attack != SIEGE
+    let breathes = m.breathes_next(e)
+    for y in 0..m.board.h {
+        for x in 0..m.board.w {
+            let from = Spot { x, y, floor: stand[m.board.tile_index(x, y)] }
+            if from.floor < 0 { continue }
+            if breathes {
+                for side in STRAIGHT {
+                    for to in m.board.breath_tiles(from, Spot { x: x + side.0, y: y + side.1 }) { out[m.board.tile_index(to.x, to.y)] = true }
+                }
+            }
+            let far = if shoots && m.board.eye(from, u.gait == FLY) > 0 { u.far + 1 } else { u.far }
+            for dy in -far..far + 1 {
+                for dx in -far..far + 1 {
+                    let to = Spot { x: x + dx, y: y + dy }
+                    if from.steps_to(to) < u.near || !m.board.has(to.x, to.y) { continue }
+                    let t = m.board.tile_index(to.x, to.y)
+                    // Which rooms of a house it can hit depends on the floor, so they all count as in reach.
+                    if !out[t] && (!shoots || m.board.tiles[t].ground is .Building || m.free_way(u, from, to, 0)) { out[t] = true }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The best order for squad `i`. What it does with the steps it has left after an attack counts too.
+fn Match.best_order(m: Match, mut rng: std.rand.Rng, i: u64, known: Vec<bool>, field: Vec<i32>, level: Level, o: Outlook) -> Idea {
+    let mind = o.mind
+    let foes = m.threats(i, known)
+    let me = m.squads[i]
+    let u = m.stats[me.kind]
+    let r = m.reach(i, known)
+    let home = me.at
+    let team = m.team_of(i)
+    let left = m.steps_left(i, known)
+    // Whoever it can't meet this turn or the next needs no second look. High ground adds a tile.
+    let near = [f for f in foes if home.steps_to(f.at) <= u.moves + std.num.max(u.far + 1, f.far)]
+    let best = Idea { to: home, target: .None, value: -1_000_000 }
+    // An easy player leaves a fight between others alone while it has someone else to go for, so it doesn't collect from a beginner's fight.
+    let spare = level is .Easy && near.any({ f => !m.fought(f.who, team, known) })
+    let gate = m.gate(i, field)
+    // What every place is worth to end on.
+    let places: Vec<i32> = Vec.filled(m.board.cells(), NOWHERE)
+    let most = NOWHERE
+    // Equal places are tried in random order, so the bot has no favourite direction. Whoever has walked stays if nothing is better.
+    let cells = r.cells.clone()
+    rng.shuffle(mut cells)
+    if me.acted() {
+        let n = cells.find_index({ c => c == r.cells[0] }) ?? 0
+        cells[n] = cells[0]
+        cells[0] = r.cells[0]
+    }
+    let sways = mind.noise > 0 && !me.acted()
+    for c in cells {
+        let at = m.board.spot(c)
+        if !m.can_stop(i, known, at) { continue }
+        let place = m.place_value(i, at, near, field, o)
+        if sways { place += rng.below((2 * mind.noise).to_u64()).to_i32() - mind.noise }
+        // A giant brings the house down on whoever is in it.
+        if at.floor == 0 && u.tramples(m.board.tile(at.x, at.y)) { place += m.falls(at, known, team) }
+        places[c] = place
+        most = std.num.max(most, place)
+        best.better(place, at, .None)
+    }
+    if me.struck { return best }
+    let barrels = if level is .Hard { m.barrels(i, near, known, mind) } else { [] }
+    let ready = u.skill != NO_SKILL && me.wait == 0 && (!(level is .Easy) || rng.below(3) == 0)
+    // These take the place of the walk, and end somewhere else.
+    let leaps = u.skill is LEAP | TUNNEL
+    if ready && leaps && places[r.cells[0]] != NOWHERE { m.skill_ideas(i, home, places[r.cells[0]], foes, known, field, o, mut best) }
+    let sly = o.knows & SLY != 0
+    // Hidden where it set out and where it stands, like the rule, but going only by the enemies it knows.
+    let unseen = sly && u.has(AMBUSH | STEALTH) && m.lies_low(i, me.start(), foes) && m.lies_low(i, home, foes)
+    let hidden = Swing { bonus: if if sly { unseen && u.has(AMBUSH) && u.far == 1 } else { u.has(AMBUSH) && !m.watched_by_any(i) } { AMBUSH_BONUS } else { 0 } }
+    let scratch = m.empty_reach()
+    for c in r.cells {
+        let place = places[c]
+        if place == NOWHERE || u.attack == SIEGE && (c != r.cells[0] || me.spent > 0) && !ready { continue }
+        let at = m.board.spot(c)
+        let deed = Idea { to: at, target: .None, value: NOWHERE }
+        if ready && !leaps { m.skill_ideas(i, at, 0, foes, known, field, o, mut deed) }
+        if u.attack != SIEGE || c == r.cells[0] && me.spent == 0 {
+            for b in barrels {
+                if m.can_attack(i, at, .Tile(b.0), known) { deed.better(b.1 - if beside(at, b.0) { m.worth(i, POWDER_DAMAGE) } else { 0 }, at, .Some(.Tile(b.0))) }
+            }
+            if gate is .Some(g) && m.can_attack(i, at, .Tile(g), known) {
+                deed.better(1 + mind.progress * 4 * BREACH * std.num.min(m.wreck(i), m.board.tile(g.x, g.y).hp) / WALL_HP / u.moves, at, .Some(.Tile(g)))
+            }
+            for f in near {
+                let e = f.who
+                if spare && m.fought(e, team, known) { continue }
+                if m.can_hit(u, at, m.squads[e].at, m.stats[m.squads[e].kind].class) {
+                    let swing = Swing { walked: m.run(i, at), hiding: if unseen && !u.has(AMBUSH) && !m.given_away(i, at) { STEALTH_BONUS } else { 0 }, ..hidden }
+                    let damage = m.damage(i, at, swing, e)
+                    let more = o.prize[e] * std.num.min(damage, m.squads[e].hp) / m.stats[m.squads[e].kind].hp + if o.doomed[e] { m.worth(e, damage) * mind.focus / 100 } else { 0 }
+                    deed.better(more + m.attack_value(i, at, swing, e, mind), at, .Some(.Squad(e)))
+                }
+                let tile = Spot { x: m.squads[e].at.x, y: m.squads[e].at.y }
+                let ground = m.board.tile(tile.x, tile.y).ground
+                if ground is .Building | .Bridge && m.can_attack(i, at, .Tile(tile), known) {
+                    deed.better(m.falls(tile, known, team) * m.wreck(i) / m.board.whole(tile.x, tile.y).floor_hp(), at, .Some(.Tile(tile)))
+                }
+            }
+        }
+        if deed.target is .None || most + deed.value <= best.value { continue }
+        // Whoever swoops is on its way back after the blow, and goes no farther.
+        let end = c
+        if u.has(SWOOP) && deed.target is .Some(.Squad(_)) { end = m.board.cell(m.swoop_end(i, at, if me.spent > 0 { me.origin } else { home }, known)) }
+        let stay = if places[end] != NOWHERE { places[end] } else if end == c { place } else { m.place_value(i, m.board.spot(end), near, field, o) }
+        // A blow gives away where it came from, so whoever was safe there because nobody saw it no longer is.
+        if sly && u.has(STEALTH) && !(deed.target is .Some(.Tile(_))) && m.lies_low(i, m.board.spot(end), near) { stay -= m.peril(i, m.board.spot(end), near, o) }
+        let rest: Option<Spot> = .None
+        let steps = if u.has(SWOOP) && !(deed.target is .Some(.Skill(_))) { 0 } else { left - r.cost[c] }
+        if steps > 0 && u.attack != SIEGE && (c == r.cells[0] && me.spent == 0 || m.slips(i) || !m.guarded(team, .Some(known), m.board.spot(end))) {
+            m.spread_out(mut scratch, i, end, steps, known, .None)
+            for z in scratch.cells {
+                if places[z] > stay {
+                    stay = places[z]
+                    rest = .Some(m.board.spot(z))
+                }
+            }
+        }
+        if stay + deed.value > best.value { best = Idea { to: at, target: deed.target, value: stay + deed.value, rest } }
+    }
+    best
+}
+
+/// What a place is worth that can't be reached.
+const NOWHERE: i32 = -1_000_000
+
+fn beside(a: Spot, b: Spot) -> bool { a.floor == 0 && (a.x - b.x).abs() <= 1 && (a.y - b.y).abs() <= 1 }
+
+fn Match.powder(m: Match) -> Vec<Spot> { [m.board.spot(t * FLOORS.to_u64()) for t in 0..m.board.tiles.len() if m.board.tiles[t].ground is .Powder] }
+
+/// The barrels of powder that would hurt enemies more than friends, and by how much. One sets off the next.
+fn Match.barrels(m: Match, i: u64, foes: Vec<Threat>, known: Vec<bool>, mind: Mind) -> Vec<(Spot, i32)> {
+    let powder = m.powder()
+    let out: Vec<(Spot, i32)> = []
+    for p in powder {
+        if foes.find_index({ f => beside(f.at, p) }) is .None { continue }
+        let row: Vec<Spot> = [p]
+        let value = m.blasts(i, mut row, powder, known, mind)
+        if value > 0 { out.push((p, value)) }
+    }
+    out
+}
+
+/// What it is worth to everyone but squad `i` that the barrels in `row` blow up. Those they set off join the row.
+fn Match.blasts(m: Match, i: u64, mut row: Vec<Spot>, powder: Vec<Spot>, known: Vec<bool>, mind: Mind) -> i32 {
+    let k: u64 = 0
+    let value: i32 = 0
+    while k < row.len() {
+        let one = row[k]
+        k += 1
+        for q in powder { if beside(q, one) && !row.contains(q) { row.push(q) } }
+        for j in 0..known.len() {
+            if j == i || !known[j] || m.squads[j].hp == 0 || !beside(m.squads[j].at, one) { continue }
+            value += if m.team_of(j) == m.team_of(i) { -m.gain(mind, j, POWDER_DAMAGE) } else { m.gain(mind, j, POWDER_DAMAGE) }
+        }
+    }
+    value
+}
+
+/// The points everyone in a house, or on a bridge, would lose if the floor under them went. Friends count against it.
+fn Match.falls(m: Match, at: Spot, known: Vec<bool>, team: u64) -> i32 {
+    let house = m.board.whole(at.x, at.y)
+    let sum: i32 = 0
+    for j in 0..known.len() {
+        if !known[j] || !house.has(m.squads[j].at.x, m.squads[j].at.y) { continue }
+        sum += if m.team_of(j) == team { -m.worth(j, FALL_DAMAGE) } else { m.worth(j, FALL_DAMAGE) }
+    }
+    sum
+}
+
+/// Whether any enemy team sees squad `i`, or would where it set out.
+fn Match.watched_by_any(m: Match, i: u64) -> bool {
+    for t in 0..m.score.len() {
+        if t != m.team_of(i) && m.noticed(t, i, m.squads[i].at) { return true }
+    }
+    false
+}
+
+/// Weighs using squad `i`'s skill from `at`.
+fn Match.skill_ideas(m: Match, i: u64, at: Spot, place: i32, foes: Vec<Threat>, known: Vec<bool>, field: Vec<i32>, o: Outlook, mut best: Idea) {
+    let mind = o.mind
+    let u = m.stats[m.squads[i].kind]
+    let team = m.team_of(i)
+    let skill = u.skill
+    if skill == RAISE {
+        if m.can_use(i, at, at, known) && m.riser(m.squads[i].owner) is .Some(j) { best.better(place + m.stats[m.squads[j].kind].cost * 2 / 5, at, .Some(.Skill(at))) }
+        return
+    }
+    if skill == BLOOM {
+        for f in foes {
+            let to = Spot { floor: 0, ..m.squads[f.who].at }
+            if !m.can_use(i, at, to, known) { continue }
+            let value: i32 = 0
+            for g in foes { if m.squads[g.who].at.steps_to(to) <= BLOOM_REACH && !m.squads[g.who].has(POISONED) { value += m.worth(g.who, m.share(g.who, POISON)) } }
+            best.better(place + value, at, .Some(.Skill(to)))
+        }
+        return
+    }
+    if skill == BREATH {
+        let sums: Vec<i32> = [0, 0, 0, 0]
+        for j in 0..known.len() {
+            let to = m.squads[j].at
+            if j == i || !known[j] { continue }
+            let .Some(way) = m.breath_at(at, to) else { continue }
+            let n = STRAIGHT.find_index({ s => way == Spot { x: at.x + s.0, y: at.y + s.1 } }) ?? continue
+            sums[n] += m.caught(i, at, j, BREATH_PERCENT, mind)
+        }
+        for n in 0..sums.len() {
+            let way = Spot { x: at.x + STRAIGHT[n].0, y: at.y + STRAIGHT[n].1 }
+            if u.has(BURN) {
+                // Fire sets off every barrel in the cone, whoever stands around it.
+                let row = [t for t in m.board.breath_tiles(at, way) if m.board.tile(t.x, t.y).ground is .Powder]
+                if !row.is_empty() {
+                    sums[n] += m.blasts(i, mut row, m.powder(), known, mind)
+                    for p in row { if beside(at, p) { sums[n] -= m.gain(mind, i, POWDER_DAMAGE) } }
+                }
+            }
+            if sums[n] > 0 && m.can_use(i, at, way, known) { best.better(place + sums[n], at, .Some(.Skill(way))) }
+        }
+        return
+    }
+    if SKILLS[skill].aim is .Around {
+        let value: i32 = 0
+        for j in 0..known.len() {
+            let s = m.squads[j]
+            let where_ = if j == i { at } else { s.at }
+            if !known[j] || where_.steps_to(at) > SKILLS[skill].range { continue }
+            let cost = m.stats[s.kind].cost * s.hp / m.stats[s.kind].hp
+            let friend = m.team_of(j) == team
+            match skill {
+                RALLY => if friend && j != i && !s.done && !s.struck && m.in_reach(j, foes) { value += cost / 7 }
+                WARCRY => if !friend { value += cost / 7 }
+                _ => if friend && m.in_reach(j, foes) { value += cost / 12 }
+            }
+        }
+        if value > 0 && m.can_use(i, at, at, known) { best.better(place + value, at, .Some(.Skill(at))) }
+        return
+    }
+    if SKILLS[skill].aim is .Friend {
+        for j in 0..known.len() {
+            let s = m.squads[j]
+            if s.hp == 0 || m.team_of(j) != team || j == i || !m.can_use(i, at, s.at, known) { continue }
+            let value = match skill {
+                SURGE => m.regained(j, m.share(j, SURGE_HEAL))
+                BARRIER => if m.in_reach(j, foes) { m.worth(j, BARRIER_SOAK) * 2 / 3 } else { 0 }
+                WIND => m.worth(j, s.hp) / if m.in_reach(j, foes) { 4 } else { 12 }
+                _ => std.num.min(mind.progress * (field[m.board.tile_index(s.at.x, s.at.y)] - field[m.board.tile_index(at.x, at.y)] - 4) / 2, 40)
+            }
+            if value > 0 { best.better(place + value, at, .Some(.Skill(s.at))) }
+        }
+        return
+    }
+    if skill == TUNNEL {
+        if at != m.squads[i].at { return }
+        for t in 0..field.len() {
+            let to = m.board.spot(t * FLOORS.to_u64())
+            if to.steps_to(at) > SKILLS[TUNNEL].range || !m.can_use(i, at, to, known) { continue }
+            best.better(m.place_value(i, to, foes, field, o) - mind.progress - m.worth(i, m.crowd(to, foes)) * TUNNEL_CARE / 100, at, .Some(.Skill(to)))
+        }
+        return
+    }
+    if skill == FORTIFY {
+        for side in SIDES {
+            let to = Spot { x: at.x + side.0, y: at.y + side.1 }
+            for f in foes {
+                let foe = m.squads[f.who].at
+                let ahead = to.steps_to(foe) < at.steps_to(foe) && at.steps_to(foe) <= 6 && m.stats[m.squads[f.who].kind].far > 1
+                if ahead && m.can_use(i, at, to, known) { best.better(place + 6, at, .Some(.Skill(to))) }
+            }
+        }
+        return
+    }
+    for f in foes {
+        let e = f.who
+        let foe = m.squads[e]
+        if skill == FIRESTORM {
+            for side in [(0i32, 0i32), (0, -1), (1, 0), (0, 1), (-1, 0)] {
+                let aim = Spot { x: foe.at.x + side.0, y: foe.at.y + side.1 }
+                if !m.board.has(aim.x, aim.y) || !m.can_use(i, at, aim, known) { continue }
+                best.better(place + m.blast_value(i, at, aim, known, mind), at, .Some(.Skill(aim)))
+            }
+            continue
+        }
+        if !m.can_use(i, at, foe.at, known) { continue }
+        let cost = m.stats[foe.kind].cost * foe.hp / m.stats[foe.kind].hp
+        let value = match skill {
+            SNARE => if m.stats[foe.kind].far == 1 { cost / 6 } else { cost / 14 }
+            HEX => cost * std.num.min(m.stats[foe.kind].armour * 3 + foe.shield, 30) / 100
+            SHOVE => m.shove_value(at, e, mind)
+            VOLLEY => m.blast_value(i, at, foe.at, known, mind)
+            DEADEYE => m.attack_value(i, at, Swing { bonus: 50, sure: true }, e, mind)
+            FLURRY => m.gain(mind, e, m.damage(i, at, Swing { bonus: FLURRY_BONUS }, e)) + m.attack_value(i, at, Swing { bonus: FLURRY_BONUS }, e, mind)
+            // Where it lands may be a worse place than where it stands.
+            LEAP => m.attack_value(i, foe.at, Swing { bonus: 25 }, e, mind) - m.worth(i, m.crowd(foe.at, foes)) * mind.danger / 100
+            _ => 0
+        }
+        best.better(place + value, at, .Some(.Skill(foe.at)))
+    }
+}
+
+/// Damage that everyone near a place could do.
+fn Match.crowd(m: Match, at: Spot, foes: Vec<Threat>) -> i32 {
+    let total: i32 = 0
+    for f in foes {
+        let s = m.squads[f.who]
+        if s.at.steps_to(at) <= m.stats[s.kind].moves + m.stats[s.kind].far { total += f.damage }
+    }
+    total
+}
+
+/// Whether an enemy could get at squad `j`, or it at them, in about one turn.
+fn Match.in_reach(m: Match, j: u64, foes: Vec<Threat>) -> bool {
+    let me = m.stats[m.squads[j].kind]
+    for f in foes {
+        let s = m.squads[f.who]
+        if s.at.steps_to(m.squads[j].at) <= std.num.max(m.stats[s.kind].moves + m.stats[s.kind].far, me.moves + me.far) { return true }
+    }
+    false
+}
+
+/// Points won and lost by hitting everyone on and around a place.
+fn Match.blast_value(m: Match, i: u64, from: Spot, at: Spot, known: Vec<bool>, mind: Mind) -> i32 {
+    let value: i32 = 0
+    for j in 0..known.len() {
+        if j != i && known[j] && m.squads[j].at.steps_to(at) <= 1 { value += m.caught(i, from, j, VOLLEY_PERCENT, mind) }
+    }
+    value
+}
+
+/// Points won by a share of squad `i`'s blow that hits squad `j` with others, or lost if that is a friend.
+fn Match.caught(m: Match, i: u64, from: Spot, j: u64, percent: i32, mind: Mind) -> i32 {
+    if matchup(m.matchups, m.stats[m.squads[i].kind].attack, m.stats[m.squads[j].kind].class) == 0 { return 0 }
+    let points = m.gain(mind, j, m.damage(i, from, Swing {}, j) * percent / 100)
+    if m.team_of(j) == m.team_of(i) { -points } else { points }
+}
+
+/// Throwing someone off a shrine or a tower, or into something hard.
+fn Match.shove_value(m: Match, from: Spot, e: u64, mind: Mind) -> i32 {
+    let s = m.squads[e].at
+    let value: i32 = 4
+    if s.floor > 0 { value += m.worth(e, FALL_DAMAGE) }
+    if m.board.tile(s.x, s.y).ground is .Shrine { value += m.shrine_worth(mind) }
+    let dx = s.x - from.x
+    let dy = s.y - from.y
+    let next = if dx.abs() == dy.abs() { Spot { x: s.x + sign(dx), y: s.y + sign(dy) } } else if dx.abs() > dy.abs() { Spot { x: s.x + sign(dx), y: s.y } } else { Spot { x: s.x, y: s.y + sign(dy) } }
+    if !m.board.has(next.x, next.y) || !m.stands(m.stats[m.squads[e].kind], next) || m.squad_at(next) is .Some(_) { value += m.worth(e, SHOVE_DAMAGE) }
+    value
+}
+
+/// The points a squad should expect to lose at a place on the enemies' next turn, as much as this mind cares.
+fn Match.peril(m: Match, i: u64, at: Spot, foes: Vec<Threat>, o: Outlook) -> i32 {
+    let team = m.team_of(i)
+    let u = m.stats[m.squads[i].kind]
+    let indoors = o.knows & WALLS != 0 && m.board.tile(at.x, at.y).ground is .Building
+    let danger: i32 = 0
+    for f in foes {
+        if if o.areas.is_empty() { !f.reaches(at) } else { !o.areas[f.who][m.board.tile_index(at.x, at.y)] } { continue }
+        if indoors && !m.gets_at(m.stats[m.squads[f.who].kind], f.at, m.pace(f.who), at) { continue }
+        let hit = f.damage * (100 - m.cover(m.stats[m.squads[f.who].kind], f.at, at, u.class)) / 100
+        if o.areas.is_empty() { danger += hit } else {
+            // It strikes one of those it can reach.
+            let others = o.prey[f.who] - if o.areas[f.who][m.board.tile_index(m.squads[i].at.x, m.squads[i].at.y)] { 1 } else { 0 }
+            danger += hit * 3 / (3 + others)
+        }
+    }
+    // Enemies pick one target among those in reach, so company is safety.
+    if o.areas.is_empty() && danger > 0 {
+        let near: i32 = 0
+        for j in 0..m.squads.len() {
+            if j != i && m.squads[j].hp > 0 && m.squads[j].at.steps_to(at) <= COMPANY && m.team_of(j) == team { near += 1 }
+        }
+        danger = danger * 3 / (2 + std.num.min(near, 4))
+    }
+    m.worth(i, danger) * o.mind.danger / 100
+}
+
+/// How good a tile is to end on: nearer the goal, out of reach, or on something worth holding.
+fn Match.place_value(m: Match, i: u64, at: Spot, foes: Vec<Threat>, field: Vec<i32>, o: Outlook) -> i32 {
+    let mind = o.mind
+    let team = m.team_of(i)
+    let u = m.stats[m.squads[i].kind]
+    let far = std.num.min(m.board.ahead(field, at), 200)
+    // Whoever defends a keep stands where they like inside the walls.
+    let home = m.defends(m.squads[i].owner)
+    if home { far = std.num.max(far - INSIDE, 0) }
+    // What counts is turns, not tiles, so fast squads don't run ahead alone.
+    let value = -mind.progress * 4 * far / u.moves
+    // Archers leave the goal itself to others.
+    if (u.far > 1 || u.hp < 80) && o.walk[m.board.tile_index(at.x, at.y)] == 0 { value -= 10 }
+    let indoors = m.board.tile(at.x, at.y).ground is .Building
+    if !(o.knows & SLY != 0 && u.has(STEALTH) && m.lies_low(i, at, foes)) { value -= m.peril(i, at, foes, o) }
+    if o.knows & HIGH != 0 && indoors && u.far > 1 && u.attack != SIEGE { value += m.perch(i, at, foes) }
+    if u.guard == TIDE && m.wet(at) { value += 6 }
+    if u.has(ROOTED) && at.floor == 0 && m.knows_spores(team, m.board.tile_index(at.x, at.y)) { value += 4 + m.regained(i, m.share(i, ROOTED_HEAL)) }
+    if u.has(CLOCKWORK) && !m.wound_up(i, at) { value -= 4 + 2 * mind.progress }
+    if at.floor == 0 && u.has(MEND) {
+        for j in m.around(at) {
+            if j != i && m.team_of(j) == team { value += m.regained(j, m.share(j, MENDING)) }
+        }
+    }
+    if home && at == m.keep() { value += mind.base / 2 }
+    if at.floor > 0 { return value }
+    if !m.holds_ground(i) {
+        // In the way of whoever could take it.
+        if m.board.tile(at.x, at.y).ground is .Shrine { value -= m.shrine_worth(mind) }
+        return value
+    }
+    for s in m.shrines {
+        if s.at == at && (s.team != .Some(team) || m.contested(at, foes)) { value += m.shrine_worth(mind) }
+    }
+    // Leaving now would throw the rounds it has stood there away.
+    if m.base_at(team, at) is .Some(_) { value += mind.base * if at == m.squads[i].at { 4 } else { 1 } }
+    value
+}
+
+/// The points an attack should win, less what it costs.
+fn Match.attack_value(m: Match, i: u64, from: Spot, swing: Swing, e: u64, mind: Mind) -> i32 {
+    let beside: i32 = 0
+    if m.stats[m.squads[i].kind].has(SPLASH) {
+        for j in m.around(m.squads[e].at) {
+            if j == i || !m.sees(m.team_of(i), j) || matchup(m.matchups, m.stats[m.squads[i].kind].attack, m.stats[m.squads[j].kind].class) == 0 { continue }
+            let points = m.gain(mind, j, m.damage(i, from, Swing {}, j) * SPLASH_PERCENT / 100)
+            beside += if m.team_of(j) == m.team_of(i) { -points } else { points }
+        }
+    }
+    beside + m.duel_value(i, from, swing, e, mind)
+}
+
+fn Match.duel_value(m: Match, i: u64, from: Spot, swing: Swing, e: u64, mind: Mind) -> i32 {
+    let me = m.squads[i]
+    let foe = m.squads[e]
+    let damage = m.damage(i, from, swing, e)
+    let healed = if m.stats[me.kind].has(DRAIN) { m.regained(i, damage / DRAIN_SHARE) } else { 0 }
+    if m.answers(e, i, from) {
+        if m.braced(e, i) {
+            let first = m.rough(foe, me)
+            if first >= me.hp { return -m.worth(i, first) }
+            let left = damage * (me.hp - first) / me.hp
+            return m.gain(mind, e, left) - m.worth(i, first)
+        }
+        if damage < foe.hp { return healed + m.gain(mind, e, damage) - m.worth(i, m.rough(Squad { hp: foe.hp - damage, ..foe }, me)) }
+    }
+    healed + m.gain(mind, e, damage)
+}
+
+fn Match.gain(m: Match, mind: Mind, e: u64, damage: i32) -> i32 {
+    m.worth(e, damage) + if damage >= m.squads[e].hp { mind.kill } else { 0 }
+}
+
+/// Whether an enemy could walk there in one turn.
+fn Match.contested(m: Match, at: Spot, foes: Vec<Threat>) -> bool {
+    for f in foes {
+        let s = m.squads[f.who]
+        if m.holds_ground(f.who) && s.at.steps_to(at) <= m.stats[s.kind].moves { return true }
+    }
+    false
+}
+
+/// Whether someone of a third team it knows stands where they can strike this enemy.
+fn Match.fought(m: Match, e: u64, team: u64, known: Vec<bool>) -> bool {
+    for j in 0..known.len() {
+        let s = m.squads[j]
+        if known[j] && s.hp > 0 && m.team_of(j) != team && m.team_of(j) != m.team_of(e) && s.at.steps_to(m.squads[e].at) <= std.num.max(m.stats[s.kind].far, 1) { return true }
+    }
+    false
+}

@@ -1,0 +1,68 @@
+namespace game
+
+/// Where the player's collection lives. `BLOOD_GAME_SAVE` names another file, for trying things out.
+fn save_path() -> Option<str> needs { std.sys.Env } {
+    if std.sys.Env.var_non_empty("BLOOD_GAME_SAVE") is .Some(p) { return .Some(p) }
+    if std.sys.state_dir() is .Some(d) { .Some("$d/blood-game/collection.json") } else { .None }
+}
+
+/// A game started from a desktop has nobody to tell why it stops, so from here on that goes to a file beside the
+/// save. Returns a line for the title if the start before left words there. Scripts that read what the game says
+/// set `BLOOD_GAME_STDERR`, and then nothing changes. Two open games share the file.
+fn last_words() -> str needs { raylib.Pixels, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if std.sys.Stdio.is_tty(2) || std.sys.Env.var_non_empty("BLOOD_GAME_STDERR") is .Some(_) { return "" }
+    let base = history_base() ?? return ""
+    let (path, kept) = ("$base-fault.txt", "$base-last-fault.txt")
+    let said = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    // Sound and graphics libraries write here too, and those words are nothing to bother a player with.
+    let ours = said.contains("blood trap") || said.contains("blood failure") || said.contains("Is the screen on?")
+    let told = ours && (try std.sys.Fs.rename(path, kept)) is .Ok(_)
+    let _ = try std.sys.Fs.make_dir_all(folder_of(path))
+    provide { std.mem.Arena } { let _ = raylib.Pixels.LastWords(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return "" }) }
+    if told { "OathBlood stopped at a fault last time. What it said is in $kept" } else { "" }
+}
+
+/// The folder of a file. Windows writes its paths with either sign, and players may set one themselves.
+fn folder_of(path: str) -> str {
+    let end = path.replace("\\", "/").rfind("/") ?? return "."
+    "${path[..end]}"
+}
+
+test "the folder of a save is found with both signs" {
+    assert folder_of("D:\\my games\\save.json") == "D:\\my games" && folder_of("D:/games\\blood/save.json") == "D:/games\\blood"
+    assert folder_of("/home/me/save.json") == "/home/me" && folder_of("save.json") == "."
+}
+
+/// The saved collection, or `.None` for a new player. A damaged one is put aside, and `notice` says so.
+fn load_collection(mut notice: str) -> Option<rules.Collection> needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(path) = save_path() else { return .None }
+    if !std.sys.Fs.exists(path)? { return .None }
+    let bytes = std.sys.Fs.read(path)?
+    try { return .Some(std.json.decode<rules.Collection>("${std.bytes.to_str(bytes)?}")?) } catch { std.Malformed { .. } | std.json.Bad { .. } => {} }
+    notice = "Your save was damaged, so you start again. The old one is ${put_aside(path)?}"
+    .None
+}
+
+/// Renames a damaged file, never over an older one. Returns its new name.
+fn put_aside(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let n: u32 = 1
+    while std.sys.Fs.exists("$path.damaged-$n")? { n += 1 }
+    std.sys.Fs.rename(path, "$path.damaged-$n")?
+    "$path.damaged-$n"
+}
+
+/// Takes in what another open game saved. Every change to the collection starts with this.
+fn App.fresh(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    let saved = load_collection(mut a.notice) catch { std.sys.IoError { .. } => Option<rules.Collection>.None }
+    if saved is .Some(c) { a.mine = c }
+}
+
+/// Saves the collection. Returns what went wrong, if anything did.
+fn store(c: rules.Collection) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = save_path() else { return "There is no place to save on this computer." }
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(c)).view_of())?
+        ""
+    } catch { std.sys.IoError { path: p, .. } => "Your collection wasn't saved: can't write $p" }
+}

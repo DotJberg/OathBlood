@@ -1,0 +1,276 @@
+namespace game
+
+// The squads a player owns, each with a name and a record. Only for show: no rule, price or coin looks at them.
+
+/// The best match of a squad.
+@derive(std.Json)
+struct Glory { felled: u64, worth: i32, map: str }
+
+@derive(std.Json)
+struct Veteran {
+    /// The unit, by its id.
+    kind: str
+    name: str
+    matches: u64 = 0
+    /// Squads it finished off, and matches in which it fell itself.
+    felled: u64 = 0
+    fell: u64 = 0
+    best: Option<Glory> = .None
+}
+
+/// Everyone, in the order they came. The first squad of a kind in an army is the first of that kind here, and so on.
+@derive(std.Json)
+struct Roll { squads: Vec<Veteran> = [] }
+
+/// First and second words for the names of one people.
+struct Words { people: str, first: Vec<str>, second: Vec<str> }
+
+fn parse_names(text: str) -> Vec<Words> {
+    let out: Vec<Words> = []
+    for l in text.lines() {
+        let halves = l.split("|")
+        let front = halves[0].split(":")
+        if l.starts_with("#") || halves.len() != 2 || front.len() != 2 { continue }
+        let w = Words { people: "${front[0].trim()}", first: rules.words(front[1]), second: rules.words(halves[1]) }
+        if !w.first.is_empty() && !w.second.is_empty() { out.push(w) }
+    }
+    out
+}
+
+/// A name for a squad of this people that nobody has yet, while there are any.
+fn Roll.new_name(r: Roll, all: Vec<Words>, people: str, mut rng: std.rand.Rng) -> str {
+    let w = all[all.find_index({ w => w.people == people }) ?? return "No Name"]
+    let free: Vec<str> = []
+    for a in w.first {
+        for b in w.second {
+            let name = "$a $b"
+            if r.squads.find_index({ v => v.name == name }) is .None { free.push(name) }
+        }
+    }
+    if free.is_empty() { "${w.first[rng.below(w.first.len())]} ${w.second[rng.below(w.second.len())]}" } else { free[rng.below(free.len())].clone() }
+}
+
+/// Where the squads of a kind stand in the roll.
+fn Roll.of(r: Roll, kind: str) -> Vec<u64> { [i for i in 0..r.squads.len() if r.squads[i].kind == kind] }
+
+/// Adds a squad with a new name for every copy that has none.
+fn Roll.enrol(mut r: Roll, book: rules.Book, copies: Vec<u64>, all: Vec<Words>, mut rng: std.rand.Rng) {
+    for u in 0..copies.len() {
+        let unit = book.units[u]
+        for _ in r.of(unit.id).len()..copies[u] { r.squads.push(Veteran { kind: unit.id.clone(), name: r.new_name(all, unit.faction, mut rng) }) }
+    }
+}
+
+/// Lets squads of a kind go until so many are left, those with the least to tell first.
+fn Roll.retire(mut r: Roll, kind: str, left: u64) {
+    loop {
+        let all = r.of(kind)
+        if all.len() <= left { return }
+        let least = all[0]
+        for i in all {
+            if (r.squads[i].matches, r.squads[i].felled) <= (r.squads[least].matches, r.squads[least].felled) { least = i }
+        }
+        r.squads = [r.squads[i].clone() for i in 0..r.squads.len() if i != least]
+    }
+}
+
+/// Which squad of the roll the squad `i` of a match is, if it is one of `me`.
+fn Roll.who(r: Roll, book: rules.Book, m: rules.Match, me: u64, i: u64) -> Option<u64> {
+    if m.squads[i].owner != me { return .None }
+    let kind = m.squads[i].kind
+    let place = [j for j in 0..i if m.squads[j].owner == me && m.squads[j].kind == kind].len()
+    let all = r.of(book.units[kind].id)
+    if place < all.len() { .Some(all[place]) } else { .None }
+}
+
+/// Writes a finished match into the records of those who were there.
+fn Roll.count(mut r: Roll, book: rules.Book, m: rules.Match, me: u64, t: Tale) {
+    for i in 0..m.squads.len() {
+        let .Some(v) = r.who(book, m, me, i) else { continue }
+        let d = t.deeds[i]
+        let felled = d.felled.to_u64()
+        r.squads[v].matches += 1
+        r.squads[v].felled += felled
+        if d.fell { r.squads[v].fell += 1 }
+        let better = if r.squads[v].best is .Some(g) { (felled, d.worth) > (g.felled, g.worth) } else { d.worth > 0 }
+        if better { r.squads[v].best = .Some(Glory { felled, worth: d.worth, map: m.board.name.clone() }) }
+    }
+}
+
+fn counted(n: u64, one: str, more: str) -> str { "$n ${if n == 1 { one } else { more }}" }
+
+/// "7 felled in 5 matches, fell twice"
+fn Veteran.record(v: Veteran) -> str {
+    if v.matches == 0 { return "no match yet" }
+    "${v.felled} felled in ${counted(v.matches, "match", "matches")}${if v.fell == 0 { "" } else if v.fell == 1 { ", fell once" } else if v.fell == 2 { ", fell twice" } else { ", fell ${v.fell} times" }}"
+}
+
+fn Veteran.glory(v: Veteran) -> str {
+    if v.best is .Some(g) { "Best match: ${g.map}, ${g.felled} felled and damage worth ${g.worth} points" } else { "" }
+}
+
+/// Reads the squads again, because another open game may have written them, and names those without a name. False if
+/// the file can't be read. It may be fine later, so nothing is written over it.
+fn App.open_roll(mut a: App) -> bool needs { std.sys.Env, std.sys.Fs } {
+    a.fresh()
+    a.roll = load_roll(mut a.notice) catch { std.sys.IoError { path, .. } => {
+        a.notice = "The names of your squads can't be read: $path"
+        a.nameless = true
+        return false
+    } }
+    a.nameless = false
+    a.roll.enrol(a.book, a.mine.copies(a.book), a.words, mut a.rng)
+    true
+}
+
+fn load_roll(mut notice: str) -> Roll needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    let base = history_base() ?? return Roll {}
+    let path = "$base-squads.json"
+    if !std.sys.Fs.exists(path)? { return Roll {} }
+    let bytes = std.sys.Fs.read(path)?
+    try { return std.json.decode<Roll>("${std.bytes.to_str(bytes)?}")? } catch { std.Malformed { .. } | std.json.Bad { .. } => {} }
+    notice = "The names of your squads were damaged. The file is now ${put_aside(path)?}"
+    Roll {}
+}
+
+fn App.keep_roll(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    let base = history_base() ?? return
+    let path = "$base-squads.json"
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(a.roll)).view_of())?
+    } catch { std.sys.IoError { path: p, .. } => a.notice = "The names of your squads weren't saved: can't write $p" }
+}
+
+/// Makes sure every squad has a name before they are shown.
+fn App.call_roll(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    if a.nameless { return }
+    let copies = a.mine.copies(a.book)
+    let short = [u for u in 0..copies.len() if copies[u] > 0 && a.roll.of(a.book.units[u].id).len() < copies[u]]
+    if !short.is_empty() && a.open_roll() { a.keep_roll() }
+}
+
+/// The squads of one kind with their records, to give them other names. True when done.
+fn App.ask_squads(mut a: App) -> bool needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs } {
+    let .Some(u) = a.calling else { return true }
+    let id = a.book.units[u].id.clone()
+    let all = a.roll.of(id)
+    curtain()
+    let room = Lettering.sheet()
+    let tall: i32 = 78
+    let seen = std.num.min(all.len().to_i32() * tall, std.num.min(room.h - 290, 5 * tall))
+    let at = Area { x: room.w / 2 - 310, y: (room.h - seen - 230) / 2, w: 620, h: seen + 230 }
+    parchment(at)
+    carve_centred("Your ${id.replace("-", " ")}", room.w / 2, at.y + 36, 38, SEPIA)
+    let inner = Area { x: at.x + 44, y: at.y + 90, w: at.w - 88, h: seen }
+    let up = a.names.clip(inner, all.len().to_i32() * tall)
+    for n in 0..all.len() {
+        let row = Area { x: inner.x, y: inner.y + n.to_i32() * tall - up, w: inner.w - 14, h: tall - 6 }
+        if row.y + row.h < inner.y || row.y > inner.y + inner.h { continue }
+        let v = a.roll.squads[all[n]].clone()
+        let lit = a.renamed == .Some(n)
+        fill(row, tint(if lit { 0xfff4d8 } else { FADED }, if lit { 150 } else { 34 }))
+        if lit { outline(Area { x: row.x + 6, y: row.y + 4, w: row.w - 12, h: 30 }, 2, rgb(BLOOD)) }
+        carve(if lit { a.name } else { v.name }, 14 + if lit { a.slip.shaken(row).x } else { row.x }, row.y + 6, 28, BLOOD)
+        if lit && raylib.RL.GetTime().to_i64() % 2 == 0 { fill(Area { x: row.x + 17 + carved_width(a.name, 28), y: row.y + 8, w: 2, h: 22 }, rgb(BLOOD)) }
+        text(v.record(), row.x + 14, row.y + 34, 16, SEPIA)
+        text(short(v.glory(), row.w - 28, 16), row.x + 14, row.y + 52, 16, FADED)
+        if !lit && icon_button(Area { x: row.x + row.w - 54, y: row.y + 8, w: 44, h: 38 }, I_PENCIL, "", false, true) {
+            a.renamed = .Some(n)
+            a.slip = Slip {}
+            a.name = v.name.clone()
+        }
+    }
+    unclip()
+    let y = at.y + at.h - 88
+    let .Some(n) = a.renamed else { return button(Area { x: room.w / 2 - 100, y, w: 200, h: 50 }, "Done", false, true) }
+    a.slip.typed(mut a.name, online.LONGEST_NAME, true)
+    let trouble = online.name_problem(a.name)
+    centred(a.slip.words(), room.w / 2, at.y + at.h - 118, 20, BLOOD)
+    if big_button(Area { x: at.x + 90, y, w: 212, h: 50 }, "Save", "", !a.name.is_empty(), 0.0) || !a.name.is_empty() && pressed(raylib.KEY_ENTER) {
+        if trouble is .Some(why) {
+            a.slip.say(why)
+            return false
+        }
+        let name = a.name.clone()
+        if a.open_roll() {
+            let again = a.roll.of(id)
+            if n < again.len() { a.roll.squads[again[n]].name = name }
+            a.keep_roll()
+        }
+        a.renamed = .None
+    }
+    if button(Area { x: at.x + at.w - 302, y, w: 212, h: 50 }, "Cancel", false, true) { a.renamed = .None }
+    false
+}
+
+test "every squad can have a name of its own" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let all = parse_names(std.sys.Fs.read_text("data/squad-names.txt")?)
+        let rng = std.rand.seeded(4)
+        assert [w.people.clone() for w in all] == rules.factions(book)
+        for w in all {
+            assert w.first.len() == 12 && w.second.len() == 12
+            for a in w.first { for b in w.second { assert online.name_problem("$a $b") is .None } }
+        }
+        let r = Roll {}
+        r.enrol(book, Vec.filled(book.units.len(), 3), all, mut rng)
+        let names = [v.name.clone() for v in r.squads]
+        names.sort()
+        for i in 1..names.len() { assert names[i] != names[i - 1] }
+        assert names.len() == 3 * book.units.len()
+        // Nobody is added twice, and running out of names is no trouble.
+        r.enrol(book, Vec.filled(book.units.len(), 3), all, mut rng)
+        assert r.squads.len() == names.len()
+        let few: Vec<u64> = [if u == 0 { 150 } else { 3 } for u in 0..book.units.len()]
+        r.enrol(book, few, all, mut rng)
+        assert r.of(book.units[0].id).len() == 150 && std.json.decode<Roll>(std.json.encode(r))?.squads.len() == r.squads.len()
+    }
+}
+
+test "a names list with holes in it still gives names" {
+    let all = parse_names("humans: Merry Muddy |\norcs: | Lanterns\n\nnonsense\nelves: Tall | Trees\n")
+    let rng = std.rand.seeded(1)
+    assert [w.people.clone() for w in all] == ["elves"]
+    assert Roll {}.new_name(all, "elves", mut rng) == "Tall Trees" && Roll {}.new_name(all, "humans", mut rng) == "No Name"
+}
+
+test "a guest who plays first gets no deeds of squads they can't see" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[0], [0, 0]], teams: [0, 1], seed: 1 })
+        let mine = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[], []], teams: [0, 1], seed: 0 })
+        mine.show(m.view_for(0, board))?
+        let id = book.units[0].id.clone()
+        let r = Roll { squads: [Veteran { kind: id.clone(), name: "A" }, Veteran { kind: id.clone(), name: "B" }] }
+        let t = Tale { bills: [], deeds: [Feat { dealt: if m.squads[i].owner == 0 { 10 } else { 300 }, worth: if m.squads[i].owner == 0 { 10 } else { 300 }, felled: 1 } for i in 0..m.squads.len()] }
+        r.count(book, mine, 0, t)
+        assert r.squads[0].matches == 1 && r.squads[0].best is .Some(g) && g.worth == 10 && r.squads[1].matches == 0
+        assert t.best(mine, 0) is .Some(i) && m.squads[i].owner == 0
+    }
+}
+
+test "records grow with each match, and the least told squad is traded in first" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[0, 0], [0, 1, 0]], teams: [0, 1], seed: 1 })
+        let id = book.units[0].id.clone()
+        let r = Roll { squads: [Veteran { kind: id.clone(), name: "A" }, Veteran { kind: book.units[1].id.clone(), name: "B" }, Veteran { kind: id.clone(), name: "C" }, Veteran { kind: id.clone(), name: "D" }] }
+        let mine = [i for i in 0..m.squads.len() if m.squads[i].owner == 1]
+        assert [r.who(book, m, 1, i) for i in mine] == [.Some(0), .Some(1), .Some(2)] && r.who(book, m, 0, mine[0]) is .None
+        let t = Tale { bills: [], deeds: Vec.filled(m.squads.len(), Feat {}) }
+        t.deeds[mine[0]] = Feat { worth: 90, felled: 2, fell: true }
+        r.count(book, m, 1, t)
+        t.deeds[mine[0]] = Feat { worth: 50, felled: 1 }
+        r.count(book, m, 1, t)
+        assert r.squads[0].record() == "3 felled in 2 matches, fell once" && r.squads[1].record() == "0 felled in 2 matches" && r.squads[3].record() == "no match yet"
+        assert r.squads[0].best is .Some(g) && g.felled == 2 && g.worth == 90 && r.squads[2].best is .None
+        r.retire(id, 2)
+        assert [v.name.clone() for v in r.squads] == ["A", "B", "C"]
+        r.retire(id, 1)
+        assert [v.name.clone() for v in r.squads] == ["A", "B"]
+    }
+}

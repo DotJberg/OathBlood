@@ -1,0 +1,1095 @@
+namespace game
+
+// A player made of code that uses the real game. It moves the mouse, clicks and presses keys by the calls GLFW itself
+// makes when the system reports a person's, and it knows the screen by what the drawing code says it drew: every
+// control, every line of words, every plate that hides something. It never calls what a click would call.
+//
+// `BLOOD_GAME_ROBOT` is the seed. The same seed in a fresh folder chooses the same things as long as the game shows
+// the same. `BLOOD_GAME_ROBOT_OUT` is the folder for what it finds: each run gets `seed-N` in it, with a save of its
+// own, and `report.txt` there sums up all runs. `BLOOD_GAME_ROBOT_STEPS` is how many things it does before it closes
+// the game, 3000 if not said. `BLOOD_GAME_ROBOT_WANTS` is a list of words with commas between: controls that say one
+// of them are clicked far more often, which sends a run where one wants it, into matches for example.
+// `BLOOD_GAME_ROBOT_PAIR` is `host` or `guest` for two that play each other, see `Robot.meet`. A third is `guest2`, and
+// `BLOOD_GAME_ROBOT_GUESTS` says how many the host waits for. `BLOOD_GAME_ROBOT_PORT` is where the guests call instead of
+// the host's own port, for a line that can be broken on the way. `BLOOD_GAME_ROBOT_PLAY` is a list of matches to play
+// one after the other, see `Bout`.
+
+/// What the robot can do to the game: move the mouse, press and let go a button or a key, type a letter, turn the
+/// wheel, and pull the window to another size.
+const DO_MOVE: u64 = 0
+const DO_DOWN: u64 = 1
+const DO_UP: u64 = 2
+const DO_KEY: u64 = 3
+const DO_KEY_UP: u64 = 4
+const DO_LETTER: u64 = 5
+const DO_WHEEL: u64 = 6
+const DO_SIZE: u64 = 7
+
+/// One of them, and how many frames after the one before.
+@derive(Copy)
+struct Input { wait: u64, kind: u64, a: i32 = 0, b: i32 = 0 }
+
+/// Something the last frame drew: its `SEE_` kind, where, the part of that inside the list it belongs to, and its
+/// words. `tip` is the box beside the mouse, `world` what stands on the board, `cut` what a list cuts at its edges.
+struct Seen { kind: u64, at: raylib.Rectangle, shows: raylib.Rectangle, words: str = "", tip: bool = false, world: bool = false, cut: bool = false }
+
+/// A control as the robot knows it: where to click, its words, and whether it takes the mouse, is the choice in
+/// force, is switched off, or lies in a list.
+struct Control { at: raylib.Rectangle, words: str, alive: bool, lit: bool, off: bool, cut: bool }
+
+/// A fault: how bad, what tells it from others, its line, how often, and where it was first seen.
+struct Finding { weight: i32, key: str, words: str, count: u64 = 1, step: u64, last: u64, picture: str, before: str }
+
+/// A click whose effect is awaited: what was clicked, frames until the screen is noted, the screen and the state as
+/// they were then, and the frames left for something to change.
+struct Probe { what: str, key: str, sets_in: i32 = 3, mark: u64 = 0, state: u64 = 0, judged: bool = true, left: i32 = 25, on: Option<Control> = .None, view: Option<(f32, f32, f32)> = .None }
+
+/// An attack whose forecast was on the screen: who, whom, what it said, the health of the target then, and when.
+@derive(Copy)
+struct Omened { i: u64, j: u64, said: rules.Forecast, hp: i32, frame: u64, lurks: bool, struck: bool = false }
+
+pub struct Robot {
+    seed: u64
+    folder: str
+    rng: std.rand.Rng
+    most: u64
+    /// `host` or `guest`, or nothing for one that plays alone.
+    pair: str = ""
+    /// The same, with the number of a second guest.
+    role: str = ""
+    guests: u64 = 1
+    port: Option<u16> = .None
+    /// The matches it is to play, one after the other, and what it knows of the one it plays.
+    bouts: Vec<Bout> = []
+    vigil: Vigil = Vigil {}
+    /// The words on controls that it goes for.
+    wants: Vec<str> = []
+    /// The things it has done, and the frames it has seen.
+    step: u64 = 0
+    frame: u64 = 0
+    inputs: Vec<Input> = []
+    next: u64 = 0
+    /// Frames since it last did something, and how many it lets pass this time.
+    idle: u64 = 0
+    patience: u64 = 20
+    seen: Vec<Seen> = []
+    /// The picture and the state as numbers, and for how many frames neither has changed.
+    mark: u64 = 0
+    state: u64 = 0
+    calm: u64 = 0
+    checked: u64 = 0
+    place: str = ""
+    /// The picture it holds is of this place, and not of the one before.
+    settled: bool = false
+    /// Things done since the place last changed.
+    stays: u64 = 0
+    did: Vec<str> = []
+    log: str = ""
+    found: Vec<Finding> = []
+    shots: Vec<str> = []
+    tried: Map<str, u64> = Map.new()
+    idled: Map<str, u64> = Map.new()
+    offs: Map<str, u64> = Map.new()
+    ons: Set<str> = Set.new()
+    probe: Vec<Probe> = []
+    /// What the clock says, when the frame began on the real one, and the slowest frame.
+    clock: f64 = 0.0
+    began: u64 = 0
+    slowest: u64 = 0
+    /// The last frame wrote a picture, which takes its time.
+    shot: bool = false
+    /// What the robot itself took of this frame, in nanoseconds: the game alone doesn't.
+    own: u64 = 0
+    /// How often a button of the mouse has gone down.
+    downs: u64 = 0
+    /// Where it holds the mouse, and how often the computer's own mouse had moved it away.
+    hand: Option<(i32, i32)> = .None
+    strays: u64 = 0
+    /// The board takes no orders now, and where the player looks at it from.
+    deaf: bool = false
+    view: Option<(f32, f32, f32)> = .None
+    /// Where each squad was drawn in the last frame, and how long the stage has stood still.
+    stood: Vec<(i32, i32)> = []
+    heard: u64 = 0
+    quiet: u64 = 0
+    omen: Option<Omened> = .None
+    /// What it last wrote down of the match for the other robot, as a number, and everything it wrote.
+    told: u64 = 0
+    record: str = ""
+    /// The matches whose results it has a picture of.
+    shown: u64 = 0
+    over: bool = false
+}
+
+/// The save of this run, in a folder that no run before has used. Nothing in an ordinary game.
+fn robot_env() -> std.sys.EnvPatch needs { std.sys.Env, std.sys.Fs } {
+    let .Some(seed) = std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT") else { return std.sys.EnvPatch.new() }
+    let out = std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT_OUT") ?? "${std.sys.state_dir() ?? "."}/blood-game-robot"
+    let role = std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT_PAIR") ?? ""
+    let base = "$out/seed-$seed${if role.is_empty() { "" } else { "-$role" }}"
+    let folder = base.clone()
+    let n: u64 = 1
+    // Somebody who closed the game and comes back to their match has the save they left with.
+    let again = std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT_AGAIN") is .Some(_)
+    while !again && (std.sys.Fs.exists(folder) catch { std.sys.IoError { .. } => false }) {
+        n += 1
+        folder = "$base-run$n"
+    }
+    let _ = try std.sys.Fs.make_dir_all(folder)
+    // Two that play each other through a server find its line in the folder above, as `server.txt`. Settings for every
+    // run can lie there too, as `settings.json`.
+    let line = std.sys.Fs.read_text("$out/server.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if !role.is_empty() && !line.trim().is_empty() { let _ = try std.sys.write_text("$folder/server.txt", line) }
+    let settings = std.sys.Fs.read_text("$out/settings.json") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if !settings.is_empty() { let _ = try std.sys.write_text("$folder/settings.json", settings) }
+    // And a collection to begin with, as `collection.json`: a full one shows other screens than a new player's.
+    let owned = std.sys.Fs.read_text("$out/collection.json") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    if !owned.is_empty() { let _ = try std.sys.write_text("$folder/collection.json", owned) }
+    std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", "$folder/collection.json") catch { std.Malformed { .. } => std.sys.EnvPatch.new() }
+}
+
+/// One, or none in an ordinary game. A list, because Blood can't change a value inside an `Option`.
+fn Robot.new() -> Vec<Robot> needs { std.sys.Env } {
+    let seed = std.num.parse_u64(std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT") ?? return []) ?? 1
+    let folder = folder_of(std.sys.Env.var_non_empty("BLOOD_GAME_SAVE") ?? return [])
+    let most = std.num.parse_u64(std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT_STEPS") ?? "3000") ?? 3000
+    let role = std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT_PAIR") ?? ""
+    let pair = if role.starts_with("guest") { "guest" } else { role.clone() }
+    let guests = std.num.parse_u64(std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT_GUESTS") ?? "1") ?? 1
+    let port: Option<u16> = if std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT_PORT") is .Some(n) { .Some((std.num.parse_u64(n) ?? 0).to_u16()) } else { .None }
+    let bouts = bouts_in(std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT_PLAY") ?? "")
+    // Two that are to meet go for the way into a room and a match.
+    let way = if pair.is_empty() { "" } else { "Choose,Sign,Play,Friends,Ready,Random,Use this army,Not now,${if pair == "host" { "Open a room,Invite,Start the match" } else { "Join,Rejoin" }}" }
+    let wants = [w.trim() for w in (std.sys.Env.var_non_empty("BLOOD_GAME_ROBOT_WANTS") ?? way).split(",") if !w.trim().is_empty()]
+    [Robot { seed, folder, most, rng: std.rand.seeded(seed), pair, role, guests, port, bouts, wants }]
+}
+
+/// The room for what a frame draws.
+fn robot_eyes() -> Vec<std.sync.Atomic<u64>> {
+    let eyes: Vec<std.sync.Atomic<u64>> = []
+    for _ in 0..65536 { eyes.push(std.sync.Atomic.new(0)) }
+    eyes
+}
+
+fn unpaired(v: u64) -> (f32, f32) { ((v >> 32).to_u32().to_i32().to_f32() / 64.0, v.to_u32().to_i32().to_f32() / 64.0) }
+
+/// Reads what the frame drew, and empties it.
+fn Under.read(u: Under) -> Vec<Seen> {
+    let n = u.seen.swap(0, .Relaxed)
+    let out: Vec<Seen> = []
+    let clip: Option<raylib.Rectangle> = .None
+    let (tip, world) = (false, false)
+    let i: u64 = 0
+    while i < n {
+        let head = u.eyes[i].load(.Relaxed)
+        let (kind, long) = (head & 255, head >> 8)
+        let (x, y) = unpaired(u.eyes[i + 1].load(.Relaxed))
+        let (w, h) = unpaired(u.eyes[i + 2].load(.Relaxed))
+        let bytes: Vec<u8> = []
+        for k in 0..long { bytes.push((u.eyes[i + 3 + k / 8].load(.Relaxed) >> (k % 8 * 8)).to_u8()) }
+        i += 3 + (long + 7) / 8
+        let at = rect(x, y, w, h)
+        match kind {
+            SEE_CLIP => clip = .Some(at)
+            SEE_UNCLIP => clip = .None
+            SEE_TIP => tip = true
+            SEE_TIP_END => tip = false
+            SEE_BOARD => world = true
+            SEE_PANELS => world = false
+            _ => {}
+        }
+        if kind is SEE_UNCLIP | SEE_TIP | SEE_TIP_END | SEE_PANELS { continue }
+        out.push(Seen { kind, at, shows: if clip is .Some(c) && kind != SEE_CLIP { meet(at, c) } else { at }, words: std.text.from_utf8_lossy(bytes), tip, world, cut: clip is .Some(_) })
+    }
+    out
+}
+
+/// The part two rectangles share. Its width or height is 0 or less if they share none.
+fn meet(a: raylib.Rectangle, b: raylib.Rectangle) -> raylib.Rectangle {
+    let (x, y) = (std.f32.max(a.x, b.x), std.f32.max(a.y, b.y))
+    rect(x, y, std.f32.min(a.x + a.width, b.x + b.width) - x, std.f32.min(a.y + a.height, b.y + b.height) - y)
+}
+
+fn within(a: raylib.Rectangle, b: raylib.Rectangle) -> bool { a.x >= b.x - 1.0 && a.y >= b.y - 1.0 && a.x + a.width <= b.x + b.width + 1.0 && a.y + a.height <= b.y + b.height + 1.0 }
+
+fn middle_in(a: raylib.Rectangle, b: raylib.Rectangle) -> bool { holds(b, a.x + a.width / 2.0, a.y + a.height / 2.0) }
+
+/// Words without their upper and lower margin, which letters seldom fill.
+fn inked(a: raylib.Rectangle) -> raylib.Rectangle { rect(a.x + 1.0, a.y + a.height * 0.24, a.width - 2.0, a.height * 0.52) }
+
+@overflow(wrap)
+fn stirred(h: u64, v: u64) -> u64 { (h ^ v) * 0x100000001b3 }
+
+fn stirred_words(h: u64, s: str) -> u64 {
+    let out = h
+    for i in 0..s.len() { out = stirred(out, s.byte(i).to_u64()) }
+    out
+}
+
+/// The picture as one number: everything but the box beside the mouse.
+fn mark_of(seen: Vec<Seen>) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for s in seen {
+        if s.tip || s.kind == SEE_BOARD { continue }
+        h = stirred(stirred(stirred(h, s.kind), paired(s.at.x, s.at.y)), paired(s.at.width, s.at.height))
+        h = stirred_words(h, s.words)
+    }
+    h
+}
+
+/// Where the game is, in a word or two.
+fn App.spot_name(a: App, kit: Kit) -> str {
+    let screen = match a.screen { .Starter => "starter", .Name => "name", .Menu => "title", .Play => "play", .Armies => "armies", .Collection => "collection", .Boxes => "recruiting", .Join => "join", .Lobby => "room", .Draft => "army for a match", .Battle => "match", .After => "results", .Lesson => "lesson ${a.lesson + 1}", .Past => "past matches", .Watch => "match again" }
+    let asked = match a.popup { .None => "", .Gifts => " + gifts", .Compare => " + compare", .Trade => " + trade", .Discard => " + discard", .Delete => " + delete", .Teach => " + teach", .Squads => " + squads", .Server => " + server", .Replace => " + replace", .Update => " + update", .Enlist => " + enlist" }
+    "$screen${if a.screen is .Play && a.friends { " with friends" } else { "" }}$asked${if kit.paused { if kit.asking { " + leave?" } else { " + menu" } } else { "" }}${if kit.help { " + help ${kit.page + 1}" } else { "" }}${if kit.open { " + settings" } else { "" }}"
+}
+
+/// What a click may change without a word on the screen changing, as one number.
+fn state_of(a: App, battle: Option<Battle>, kit: Kit) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    let s = kit.settings
+    for v in [a.map, a.horde, a.clock, a.listed, a.box, a.lesson, a.picked ?? 999, a.shown ?? 999, a.pinned ?? 999, a.opened ?? 999, kit.page, kit.oath, a.armies.len(), a.ticked.len()] { h = stirred(h, v) }
+    for v in [a.points, a.desk, a.mine.coins, s.mode, s.width, s.height, s.limit, s.quality, s.scale, s.master, s.music, s.effects, s.speed] { h = stirred(h, v.to_u32().to_u64()) }
+    for v in [a.teams, a.attacks, a.same, a.friends, a.naming, s.vsync, s.saving, s.smooth, s.counter, s.hush, s.onward, s.tips, s.updates] { h = stirred(h, if v { 1 } else { 2 }) }
+    for c in a.counts { h = stirred(h, c) }
+    h = stirred_words(stirred(h, a.extras.to_u64()), a.name)
+    h = stirred_words(stirred_words(h, a.army_name), a.code)
+    let .Some(b) = battle else { return h }
+    for v in [b.picked ?? 999, b.m.turn, b.stage.log.len(), b.vows.len(), b.marks.len()] { h = stirred(h, v) }
+    for v in [b.placing, b.readied, b.ending, b.swearing, b.drawing, b.pointing, b.telling, b.folded, b.m.over, b.denied is .Some(_), b.missed is .Some(_), b.wheel is .Some(_), b.aim is .Squads, b.aim is .Walls] { h = stirred(h, if v { 1 } else { 2 }) }
+    if b.to is .Some(t) { h = stirred(h, b.m.board.cell(t) + 7) }
+    for q in b.m.squads {
+        h = stirred(stirred(h, b.m.board.cell(q.at)), q.hp.to_u32().to_u64() << 3 | (if q.done { 1 } else { 0 }) | (if q.struck { 2 } else { 0 }))
+        h = stirred(h, q.spent.to_u32().to_u64())
+    }
+    stirred(h, b.m.round.to_u32().to_u64())
+}
+
+// ---- Hands ----
+
+fn Robot.push(mut r: Robot, wait: u64, kind: u64, a: i32, b: i32) { r.inputs.push(Input { wait, kind, a, b }) }
+
+/// Puts the mouse back where the robot holds it. Windows tells a game of the real mouse whenever a window opens or closes
+/// under it, moved or not, and a click then went to another place.
+fn Robot.hold(mut r: Robot) needs { raylib.RL } {
+    let .Some(at) = r.hand else { return }
+    let now = raylib.RL.GetMousePosition()
+    if (now.x - at.0.to_f32()).abs() < 1.0 && (now.y - at.1.to_f32()).abs() < 1.0 { return }
+    r.strays += 1
+    raylib.RL.glfwInputCursorPos(raylib.RL.glfwGetCurrentContext(), at.0.to_f64(), at.1.to_f64())
+}
+
+/// Does what is due in this frame.
+fn Robot.press(mut r: Robot) needs { raylib.RL } {
+    let w = raylib.RL.glfwGetCurrentContext()
+    while r.next < r.inputs.len() && r.inputs[r.next].wait == 0 {
+        let i = r.inputs[r.next]
+        r.next += 1
+        match i.kind {
+            DO_MOVE => {
+                raylib.RL.glfwInputCursorPos(w, i.a.to_f64(), i.b.to_f64())
+                r.hand = .Some((i.a, i.b))
+            }
+            DO_DOWN => {
+                raylib.RL.glfwInputMouseClick(w, i.a, 1, 0)
+                r.downs += 1
+            }
+            DO_UP => raylib.RL.glfwInputMouseClick(w, i.a, 0, 0)
+            DO_KEY => raylib.RL.glfwInputKey(w, i.a, 0, 1, 0)
+            DO_KEY_UP => raylib.RL.glfwInputKey(w, i.a, 0, 0, 0)
+            DO_LETTER => raylib.RL.glfwInputChar(w, i.a.to_u32(), 0, 1)
+            DO_WHEEL => raylib.RL.glfwInputScroll(w, 0.0, i.a.to_f64())
+            _ => {
+                raylib.RL.glfwSetWindowSize(w, i.a, i.b)
+                // A hand left outside the smaller window would point at nothing a person can point at.
+                if r.hand is .Some(at) { r.hand = .Some((std.num.min(at.0, i.a - 2), std.num.min(at.1, i.b - 2))) }
+            }
+        }
+    }
+    if r.next < r.inputs.len() { r.inputs[r.next].wait -= 1 } else {
+        r.inputs.clear()
+        r.next = 0
+    }
+}
+
+fn Robot.busy(r: Robot) -> bool { r.next < r.inputs.len() }
+
+fn Robot.click(mut r: Robot, x: f32, y: f32, button: i32) {
+    r.push(0, DO_MOVE, x.to_i32(), y.to_i32())
+    r.push(3, DO_DOWN, button, 0)
+    r.push(1, DO_UP, button, 0)
+}
+
+fn Robot.tap(mut r: Robot, key: i32) {
+    r.push(0, DO_KEY, key, 0)
+    r.push(1, DO_KEY_UP, key, 0)
+}
+
+/// Writes down what it does next, for whoever plays it again, and for the file a crash leaves behind.
+fn Robot.note_deed(mut r: Robot, what: str) needs { std.sys.Fs } {
+    r.step += 1
+    r.stays += 1
+    let line = "${r.step} [${r.place}] $what"
+    r.log.push("$line\n")
+    r.did.push(line)
+    if r.did.len() > 10 { r.did = r.did.slice(r.did.len() - 10, r.did.len()) }
+    let _ = try std.sys.write_text("${r.folder}/last.txt", "seed ${r.seed}, frame ${r.frame}\n${std.text.join(r.did, "\n")}\n")
+    if r.step % 100 == 0 {
+        let _ = try std.sys.write_text("${r.folder}/steps.txt", r.log)
+        r.keep_times()
+    }
+}
+
+// ---- Eyes ----
+
+/// The controls of the last frame, each once, with the words that stand in them.
+fn Robot.controls(r: Robot) -> Vec<Control> {
+    let out: Vec<Control> = []
+    for s in r.seen {
+        if !(s.kind is SEE_CONTROL | SEE_ASLEEP | SEE_OFF) || s.tip || s.world { continue }
+        if out.any({ c => (c.at.x - s.shows.x).abs() < 1.0 && (c.at.y - s.shows.y).abs() < 1.0 && (c.at.width - s.shows.width).abs() < 1.0 && (c.at.height - s.shows.height).abs() < 1.0 }) { continue }
+        let parts = [t.words.clone() for t in r.seen if t.kind == SEE_TEXT && !t.tip && middle_in(t.at, s.at)]
+        let words = if parts.is_empty() { s.words.clone() } else { std.text.join(parts, " ") }
+        let lit = r.seen.any({ t => t.kind == SEE_COVER && t.words == "lit" && middle_in(t.at, s.at) && t.at.width <= s.at.width + 2.0 })
+        out.push(Control { at: s.shows, words, alive: s.kind == SEE_CONTROL, lit, off: s.kind == SEE_OFF, cut: s.cut })
+    }
+    out
+}
+
+/// The name a control goes by: its words, or its size and place.
+fn Control.name(c: Control) -> str { if c.words.is_empty() { "(no words, ${c.at.width.to_i32()} by ${c.at.height.to_i32()} at ${c.at.x.to_i32() / 8 * 8}, ${c.at.y.to_i32() / 8 * 8})" } else { "\"${c.words}\"" } }
+
+/// The board as the last frame showed it: its corner, the size of a tile, and its width.
+fn Robot.board(r: Robot) -> Option<Camera> {
+    for s in r.seen { if s.kind == SEE_BOARD { return .Some(Camera { x: s.at.x, y: s.at.y, tile: s.at.width, w: s.at.height, h: 0.0 }) } }
+    .None
+}
+
+// ---- Faults ----
+
+fn Robot.find(mut r: Robot, weight: i32, kind: str, words: str) needs { std.sys.Fs } {
+    // An invitation holds a server's address and password: it never goes into a report.
+    if words.contains("blood:") { return }
+    let key = "$kind: $words"
+    for f in mut r.found {
+        if f.key == key {
+            // Once for each thing the robot does, however many frames show it.
+            if f.last != r.step { f.count += 1 }
+            f.last = r.step
+            return
+        }
+    }
+    let picture = if r.found.len() < 150 { "${r.found.len() + 1}.jpg" } else { "" }
+    if !picture.is_empty() { r.shots.push("${r.folder}/$picture") }
+    r.found.push(Finding { weight, key, words: "$kind: $words", step: r.step, last: r.step, picture, before: std.text.join(r.did, " ; ") })
+    r.write()
+}
+
+/// One line for each fault, worst first.
+fn Robot.write(r: Robot) needs { std.sys.Fs } {
+    let order = [i for i in 0..r.found.len()]
+    order.sort_by_key { i => 0 - (r.found[i].weight.to_i64() * 1_000_000 + r.found[i].count.to_i64()) }
+    let out = ""
+    for i in order {
+        let f = r.found[i]
+        out.push("${f.weight}\t${f.count}\t${f.words}\tseed ${r.seed}${if r.pair.is_empty() { "" } else { " ${r.pair}" }} step ${f.step}, picture ${r.folder}/${f.picture}, before: ${f.before}\n")
+    }
+    let _ = try std.sys.write_text("${r.folder}/findings.txt", out)
+}
+
+/// What the words and controls of a new picture do wrong.
+fn Robot.read_screen(mut r: Robot) needs { raylib.RL, std.sys.Fs } {
+    // What lies on top is one place wherever it was opened, so that its fault counts once.
+    let (w, h) = (raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+    let layers = r.place.split(" + ")
+    let place = layers[layers.len() - 1].clone()
+    let n = r.seen.len()
+    let flat = [i for i in 0..n if !r.seen[i].world && !r.seen[i].tip]
+    for i in flat {
+        let s = r.seen[i]
+        // Only if the short form is what was drawn: the game also asks how long words would be, to choose a place for them.
+        if s.kind == SEE_CUT && r.seen.any({ t => t.kind == SEE_TEXT && t.words.len() > 3 && t.words.ends_with("...") && s.words.starts_with("${t.words[..t.words.len() - 3]}") }) { r.find(30, "words cut short", "$place: \"${s.words}\"") }
+        if s.kind == SEE_CHOICE && !s.words.contains("|") { r.find(45, "a choice with one entry", "$place: \"${s.words}\"") }
+    }
+    for i in 0..n {
+        let s = r.seen[i]
+        if s.kind != SEE_TEXT || s.world || s.cut { continue }
+        if s.at.x < -2.0 || s.at.y < -2.0 || s.at.x + s.at.width > w + 2.0 || s.at.y + s.at.height > h + 2.0 { r.find(55, "words leave the screen", "$place: \"${s.words}\"${if s.tip { " (beside the mouse)" } else { "" }}") }
+    }
+    let texts = [i for i in flat if r.seen[i].kind == SEE_TEXT && r.seen[i].shows.width > 2.0 && r.seen[i].shows.height > 2.0 && r.seen[i].words.trim().len() > 0]
+    if texts.len() > 500 { return }
+    // Words over words, unless a plate drawn between them hides the lower ones there.
+    for a in 0..texts.len() {
+        for b in a + 1..texts.len() {
+            let (i, j) = (texts[a], texts[b])
+            let both = meet(inked(r.seen[i].shows), inked(r.seen[j].shows))
+            if both.width < 3.0 || both.height < 3.0 || r.seen[i].words == r.seen[j].words { continue }
+            // The start of a line, written again in another colour.
+            if (r.seen[i].at.x - r.seen[j].at.x).abs() < 2.0 && (r.seen[i].at.y - r.seen[j].at.y).abs() < 2.0 && (r.seen[i].words.starts_with(r.seen[j].words) || r.seen[j].words.starts_with(r.seen[i].words)) { continue }
+            // A number that floats up over a fight, as in the battle behind the title, may cross another.
+            if r.seen[i].words.starts_with("+") || r.seen[j].words.starts_with("+") || r.seen[i].words.starts_with("-") || r.seen[j].words.starts_with("-") { continue }
+            // The mark of a foe last seen: for the one frame in which the small map opens, the news are still where it goes.
+            if r.seen[i].words.starts_with("?") || r.seen[j].words.starts_with("?") || r.hidden(i, j, both) { continue }
+            r.find(50, "words over words", "$place: \"${r.seen[i].words}\" and \"${r.seen[j].words}\"")
+        }
+    }
+    let controls = [i for i in flat if r.seen[i].kind is SEE_CONTROL | SEE_OFF]
+    for c in controls {
+        let k = r.seen[c].shows
+        if k.width < 4.0 || k.height < 4.0 { continue }
+        for t in texts {
+            let s = r.seen[t]
+            if middle_in(s.at, r.seen[c].at) {
+                // Its own words, which must fit in it. A "?" marks a foe last seen there: it lies on the small map, and no control is its frame.
+                if t > c && !s.words.starts_with("?") && !s.words.contains(" fps, ") && !s.cut && !r.seen[c].cut && !r.hidden(c, t, s.shows) && (s.at.x < k.x - 1.0 || s.at.x + s.at.width > k.x + k.width + 1.0) && s.at.height < k.height + 4.0 { r.find(50, "words wider than their control", "$place: \"${s.words}\"") }
+                continue
+            }
+            let both = meet(inked(s.shows), k)
+            if both.width < 4.0 || both.height < 4.0 || middle_in(k, s.at) { continue }
+            if r.hidden(std.num.min(c, t), std.num.max(c, t), both) { continue }
+            // A control inside another one shares the other's words.
+            if controls.any({ o => o != c && middle_in(s.at, r.seen[o].at) && middle_in(k, r.seen[o].at) }) { continue }
+            r.find(50, "words and a control lie over each other", "$place: \"${s.words}\" and the control at ${k.x.to_i32()}, ${k.y.to_i32()}")
+        }
+    }
+    let known = r.controls()
+    let choices = [r.seen[i].at for i in flat if r.seen[i].kind == SEE_CHOICE]
+    for a in 0..known.len() {
+        let c = known[a]
+        let key = "$place: ${c.name()}"
+        if c.off && !c.words.is_empty() && !c.words.contains(".") && !c.words.starts_with("Waiting") { let _ = r.offs.insert(key.clone(), (r.offs.lookup(key) ?? 0) + 1) } else if c.alive { let _ = r.ons.insert(key.clone()) }
+        if !c.alive || c.cut || c.words.len() < 3 { continue }
+        for b in a + 1..known.len() {
+            let d = known[b]
+            if d.alive && !d.cut && d.words == c.words && !middle_in(c.at, d.at) && !middle_in(d.at, c.at) && !choices.any({ g => middle_in(c.at, g) }) { r.find(15, "two controls say the same, which may be meant", "$place: \"${c.words}\"") }
+        }
+    }
+}
+
+/// Whether something drawn after `i` and before `j` hides this part.
+fn Robot.hidden(r: Robot, i: u64, j: u64, part: raylib.Rectangle) -> bool {
+    for k in i + 1..j {
+        let s = r.seen[k]
+        if s.kind == SEE_COVER && !s.tip && s.shows.x <= part.x + 1.0 && s.shows.y <= part.y + 1.0 && s.shows.x + s.shows.width >= part.x + part.width - 1.0 && s.shows.y + s.shows.height >= part.y + part.height - 1.0 { return true }
+    }
+    false
+}
+
+/// Health and what stands before it: a blow goes through the shield first.
+fn guarded(q: rules.Squad) -> i32 { q.hp + q.shield + q.barrier }
+
+/// What the board shows against what the rules hold.
+fn Robot.read_board(mut r: Robot, book: rules.Book, b: Battle) needs { std.sys.Fs } {
+    let place = r.place.clone()
+    let n = b.stage.actors.len()
+    let now = [(std.f32.floor(a.x).to_i32(), std.f32.floor(a.y).to_i32()) for a in b.stage.actors]
+    if r.stood.len() == n {
+        for i in 0..n {
+            let was = r.stood[i]
+            let a = b.stage.actors[i]
+            // Only who walks on the ground: wings, a leap, a shove and a tunnel don't ask about walls.
+            if a.doing != WALK || a.gait != .March || book.units[a.kind].stats.gait == rules.FLY { continue }
+            if a.clear < 0.5 || a.fighters.is_empty() || a.lift > 0.15 || was == now[i] || !b.m.board.has(was.0, was.1) || !b.m.board.has(now[i].0, now[i].1) { continue }
+            let (dx, dy) = (now[i].0 - was.0, now[i].1 - was.1)
+            if dx.abs() + dy.abs() != 1 { continue }
+            // It may have come in through a hole on the ground and gone upstairs on the same way.
+            let floors = [f for f in 0..b.m.squads[i].at.floor + 1]
+            if floors.all({ f => b.m.board.walled(rules.Spot { x: was.0, y: was.1, floor: f }, rules.Spot { x: now[i].0, y: now[i].1, floor: f }) }) { r.find(85, "a squad walks through a wall", "$place, ${b.m.board.name}: ${book.units[a.kind].id} from ${was.0} ${was.1} to ${now[i].0} ${now[i].1}") }
+        }
+    }
+    r.stood = now
+    // The stage calls itself still while the last squad walks, and one that digs or vanishes stands at its old place for half the way.
+    // At the speed "Instant" the stage is still again in the frame in which others moved.
+    let fresh = b.m.orders.len() != r.heard
+    r.heard = b.m.orders.len()
+    r.quiet = if !fresh && b.stage.still() && b.shroud <= 0.0 && !b.stage.actors.any({ a => a.doing == WALK }) { r.quiet + 1 } else { 0 }
+    // Late enough for a squad that was held back, shoved or thrown to have come to rest.
+    if r.quiet == 120 {
+        let team = b.eyes()
+        for i in 0..std.num.min(n, b.m.squads.len()) {
+            let q = b.m.squads[i]
+            if q.hp <= 0 { continue }
+            let (ax, ay) = (b.stage.actors[i].x, b.stage.actors[i].y)
+            let drawn = b.stage.actors[i].clear > 0.5 && !b.stage.actors[i].fighters.is_empty()
+            let sees = b.m.sees(team, i)
+            let who = "$place, ${b.m.board.name}: ${book.units[q.kind].id} of player ${q.owner + 1} at ${q.at.x} ${q.at.y}"
+            if drawn && sees && ((ax - q.at.x.to_f32() - 0.5).abs() > 0.1 || (ay - q.at.y.to_f32() - 0.5).abs() > 0.1) { r.find(85, "a squad is drawn where it is not", "$who, drawn at ${(ax * 10.0).to_i32()} ${(ay * 10.0).to_i32()} tenths") }
+            if drawn && !sees && team != rules.EVERYONE { r.find(85, "a squad the player can't see is drawn", who) }
+            if !drawn && sees { r.find(70, "a squad in sight is not drawn", who) }
+        }
+    }
+    // The forecast on the bars, and what the attack then did.
+    let waits = if r.omen is .Some(o) { !o.struck } else { true }
+    if b.aimed is .Some(aim) && waits { r.omen = .Some(Omened { i: aim.0, j: aim.1, said: aim.2, hp: guarded(b.m.squads[aim.1]), frame: r.frame, lurks: b.lurks(aim.0, b.m.squads[aim.0].at) is .Some(true) }) }
+    let .Some(o) = r.omen else { return }
+    if o.i >= b.m.squads.len() || o.j >= b.m.squads.len() { return r.omen = .None }
+    if !o.struck {
+        if b.m.squads[o.i].struck && b.moved == .Some(o.i) && r.frame - o.frame < 20 {
+            // The mouse may have passed over one enemy on its way to another, or to a wall.
+            let meant = !b.m.orders.is_empty() && b.m.orders[b.m.orders.len() - 1] is .Act { target: .Some(.Squad(j)), .. } && j == o.j
+            r.omen = if meant { .Some(Omened { struck: true, ..o }) } else { .None }
+        } else if r.frame - o.frame > 20 { r.omen = .None }
+        return
+    }
+    if !b.stage.still() { return }
+    let did = o.hp - guarded(b.m.squads[o.j])
+    // Who strikes back may drink some of it back at once, and a shot from overwatch on the way weakens the blow.
+    let drinks = b.m.stats[b.m.squads[o.j].kind].has(rules.DRAIN) || b.m.players[b.m.squads[o.j].owner].sworn || b.stage.log.slice(std.num.max(b.stage.log.len(), 6) - 6, b.stage.log.len()).any({ l => l.0.contains("overwatch") })
+    let skill = b.m.stats[b.m.squads[o.i].kind].skill
+    r.vigil.matches.push("blow\t${b.m.board.name}\t${book.units[b.m.squads[o.i].kind].id}\t${book.units[b.m.squads[o.j].kind].id}\t${o.said.hit.0}\t${o.said.hit.1}\t$did\t${if b.m.squads[o.j].hp > 0 { "stands" } else { "fell" }}\t${if drinks { "drinks" } else { "" }}\t${rules.SKILLS[skill].name}\t${if o.lurks { "hidden" } else { "" }}\tstep ${r.step}\n")
+    // Whoever falls had less left than the blow would have taken.
+    if b.m.squads[o.j].hp > 0 && (did < o.said.hit.0 && !drinks || did > o.said.hit.1) { r.find(75, "the forecast was wrong", "${b.m.board.name}: ${book.units[b.m.squads[o.i].kind].id} at ${book.units[b.m.squads[o.j].kind].id}, it said ${o.said.hit.0} to ${o.said.hit.1} and did $did") }
+    r.omen = .None
+}
+
+// ---- Head ----
+
+/// The first thing in a frame: looks at what the last one showed, and does the next thing.
+fn Robot.act(mut r: Robot, mut a: App, battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, std.sys.Fs } {
+    let real = std.perf.now_ns()
+    if r.frame == 0 {
+        // What it copies and pastes stays in this game. The clipboard belongs to whoever sits at the computer.
+        raylib.RL.KeepClipboard()
+        a.rng = std.rand.seeded(r.seed)
+        r.clock = raylib.RL.GetTime()
+        let _ = try std.sys.write_text("${r.folder}/last.txt", "seed ${r.seed}, begun\n")
+    } else {
+        // Not the frames in which the robot itself writes a picture down.
+        let took = real - r.began - std.num.min(r.own, real - r.began)
+        if !r.shot { r.jam(took) }
+        if took > r.slowest && !r.shot {
+            r.slowest = took
+            if r.slowest > 3_000_000_000 && r.frame > 30 { r.find(80, "a frame took far too long", "${r.place}: over ${r.slowest / 1_000_000_000} seconds") }
+        }
+    }
+    r.shot = false
+    r.own = 0
+    defer r.own += std.perf.now_ns() - real
+    r.began = real
+    r.frame += 1
+    r.hold()
+    // Silent, as fast as the computer draws, and with a clock that never waits for it. Two that play each other keep the real one.
+    kit.settings.master = 0
+    kit.settings.vsync = false
+    kit.settings.limit = 0
+    kit.settings.saving = false
+    kit.settings.updates = false
+    if r.pair.is_empty() {
+        kit.tick = TICK
+        r.clock = std.f64.max(r.clock + TICK.to_f64(), raylib.RL.GetTime())
+        raylib.RL.glfwSetTime(r.clock)
+    }
+    let place = a.spot_name(kit)
+    if place != r.place {
+        r.place = place
+        r.stays = 0
+    }
+    let state = state_of(a, battle, kit)
+    r.calm = if state == r.state && r.mark == r.checked { r.calm + 1 } else { 0 }
+    r.state = state
+    r.checked = r.mark
+    // Under its menu a match alone stands still, and so does what is fading on the board.
+    if battle is .Some(b) && r.place == "match" { r.read_board(a.book, b) } else {
+        r.stood.clear()
+        r.quiet = 0
+    }
+    if battle is .Some(b) && (a.screen is .Battle) { r.watch(a, b) }
+    if !r.pair.is_empty() { r.meet(a, battle) }
+    r.view = if battle is .Some(b) { .Some((b.x, b.y, b.zoom)) } else { .None }
+    r.deaf = battle is .Some(b) && (!b.stage.still() || b.stage.now < b.hush)
+    r.judge()
+    r.press()
+    if battle is .Some(b) && (a.screen is .Battle) { r.note_press(a, b) }
+    // A click whose effect is awaited is given its time.
+    if r.busy() || r.over || !r.probe.is_empty() || !r.settled { return }
+    if r.step >= r.most { return r.end(mut a) }
+    r.idle += 1
+    if battle is .Some(b) && (a.screen is .Battle) && r.only_watches(b) { return }
+    if r.idle < r.patience { return }
+    r.idle = 0
+    // Mostly it waits until the screen stands, sometimes it doesn't.
+    r.patience = if r.rng.below(8) == 0 { 1 } else { 3 + r.rng.below(8) }
+    r.lay_out(mut a)
+    r.think(a, battle)
+    r.press()
+}
+
+/// Whether the click that is awaited has changed anything.
+fn Robot.judge(mut r: Robot) needs { std.sys.Fs } {
+    if r.probe.is_empty() { return }
+    let p = r.probe[0].clone()
+    if p.sets_in > 0 {
+        // A list may have shut since the robot looked, and a board that shows something or has just glided takes no orders.
+        if p.on is .Some(was) && !r.controls().any({ c => c.alive && c.words == was.words && middle_in(was.at, c.at) }) || p.key == "board" && (r.deaf || r.view != p.view) { return r.probe.clear() }
+        // The button goes down now. The mouse has been there for some frames, so what it lights up is in the picture.
+        r.probe[0] = Probe { sets_in: p.sets_in - 1, mark: r.mark, state: r.state, judged: r.calm >= 2, ..p }
+        return
+    }
+    if !p.judged || r.mark != p.mark || r.state != p.state { return r.probe.clear() }
+    // Without a line to the host nobody takes orders, and the screen says so.
+    if r.seen.any({ s => s.words.contains("Connection lost") || s.words == "See how it went" }) { return r.probe.clear() }
+    // A choice that lights up has been taken, and a view that went somewhere has answered.
+    if p.on is .Some(was) && r.controls().any({ c => c.lit && c.words == was.words && middle_in(was.at, c.at) }) || p.key == "board" && r.view != p.view { return r.probe.clear() }
+    if p.left > 0 { return r.probe[0].left -= 1 }
+    let _ = r.idled.insert(p.key.clone(), (r.idled.lookup(p.key) ?? 0) + 1)
+    r.find(60, "a click that does nothing, without a word", p.what)
+    r.probe.clear()
+}
+
+/// Chooses what to do, and does it.
+fn Robot.think(mut r: Robot, a: App, battle: Option<Battle>) needs { raylib.RL, std.sys.Fs } {
+    let (w, h) = (raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+    r.probe.clear()
+    // A place it can't get out of by clicking: Esc, and if that fails too, that is a fault.
+    let long: u64 = if a.screen is .Battle | .Lesson | .Watch { 700 } else { 160 }
+    if r.stays > long && r.stays % 20 == 0 {
+        if r.stays > long + 200 { r.find(90, "a screen it can't leave", "${r.place}: ${r.stays} things done there, Esc among them") }
+        r.note_deed("Esc, because it has been here for long")
+        return r.tap(raylib.KEY_ESCAPE)
+    }
+    // Sent to play certain matches, it sees most of them through.
+    let staying = !r.bouts.is_empty() && r.vigil.begun % 4 != 0 && battle is .Some(b) && !b.m.over && b.reel.is_empty()
+    let all = r.controls()
+    let controls = [c.clone() for c in all if c.alive && c.at.width >= 4.0 && c.at.height >= 4.0 && c.at.x + c.at.width / 2.0 > 0.0 && c.at.x + c.at.width / 2.0 < w && c.at.y + c.at.height / 2.0 > 0.0 && c.at.y + c.at.height / 2.0 < h && (r.pair != "" || !c.words.contains("Friends")) && !fills(c.words) && !r.astray(a, c.words) && !(staying && ["Leave", "Give up", "Quit"].any({ w => c.words.starts_with(w) }))]
+    if r.settle(a, controls) { return }
+    // Or it would spend the match in the settings.
+    if staying && r.place != "match" && r.stays > 4 {
+        r.note_deed("Esc, back to the match")
+        return r.tap(raylib.KEY_ESCAPE)
+    }
+    // It doesn't stay anywhere for long.
+    if r.stays > 40 && r.pair.is_empty() && !(a.screen is .Battle | .Lesson | .Watch) && r.rng.below(4) == 0 {
+        r.note_deed("Esc, to move on")
+        return r.tap(raylib.KEY_ESCAPE)
+    }
+    if r.rng.below(100) < (if r.pair.is_empty() { 12 } else { 3 }) { return r.fool(controls, w, h) }
+    // It types where a line waits for letters, where there is nothing to click, and now and then anywhere.
+    let dice = r.rng.below(100)
+    if dice < 4 || dice < 33 && r.seen.any({ s => s.kind == SEE_FIELD && !s.tip }) || dice < 50 && controls.is_empty() {
+        let name = ["Rob", "Ada", "Tin Man", "X", "Robot the Third"][r.rng.below(5)]
+        r.note_deed("types \"$name\"")
+        for i in 0..name.len() { r.push(1, DO_LETTER, name.byte(i).to_i32(), 0) }
+        return
+    }
+    if battle is .Some(b) && r.place == "match" && r.rng.below(100) < (if r.pair.is_empty() && !staying { 75 } else { 88 }) && r.order(a.book, b) { return }
+    if controls.is_empty() { return r.fool(controls, w, h) }
+    // What it has clicked less often is more likely, so that it gets everywhere.
+    // The settings and the help are the same over every screen, and are explored once.
+    let layers = r.place.split(" + ")
+    let here = if layers.len() > 1 { layers[layers.len() - 1].clone() } else { r.place.clone() }
+    let odds: Vec<u64> = []
+    let sum: u64 = 0
+    for c in controls {
+        let often = r.tried.lookup("$here: ${c.name()}") ?? 0
+        // It doesn't walk out of a match at the first chance, or it would never see the end of one.
+        let parts = c.words.contains("Leave") || c.words.contains("Give up") || c.words.contains("Quit")
+        sum += (1 + 4000 / ((1 + often) * (1 + often))) * (if r.wants.contains(c.words) || c.words == "Back to battle" { 60 } else { 1 }) / if parts { 40 } else { 1 } + 1
+        odds.push(sum)
+    }
+    let dice = r.rng.below(sum)
+    let c = controls[odds.find_index({ o => o > dice }) ?? 0].clone()
+    let key = "$here: ${c.name()}"
+    let before = r.tried.lookup(key) ?? 0
+    let _ = r.tried.insert(key.clone(), before + 1)
+    let (x, y) = (c.at.x + c.at.width * (0.3 + 0.4 * r.rng.unit_f32()), c.at.y + c.at.height * (0.3 + 0.4 * r.rng.unit_f32()))
+    r.note_deed("clicks ${c.name()} at ${x.to_i32()}, ${y.to_i32()}")
+    r.click(x, y, raylib.MOUSE_BUTTON_LEFT)
+    if r.place == "match" && c.at.height > h * 0.06 && ["End turn", "Stay here", "Move there"].any({ k => c.words.starts_with(k) }) { 
+        r.vigil.armed = c.words.clone()
+        r.vigil.due = r.downs + 1
+    }
+    // The choice in force may well do nothing, and so may a second click on what the first one already showed. A slider has no words.
+    // The plates that say what the next round brings and who is about to win only show the place when pointed at. Among
+    // the seals of the oaths one is chosen from the start.
+    // A bar stands in the field that is being typed in already.
+    if !c.lit && before == 0 && !c.words.is_empty() && !c.words.ends_with("|") && !c.words.starts_with("NEXT ROUND") && !c.words.starts_with("NOW ") && !c.words.contains("ALMOST ") && !here.ends_with("help 9") && !(c.words.starts_with("IN ") && c.words.contains(" ROUNDS ")) { r.probe = [Probe { what: "${r.place}: the control ${c.name()}", key, on: .Some(c.clone()) }] }
+}
+
+/// The choices that make the game fill the screen. Robots run many at once in small windows beside a person's own
+/// work, so they leave these alone.
+fn fills(words: str) -> bool { words.contains("Borderless") || words.contains("Fullscreen") }
+
+/// What would keep two robots from meeting: a room of the guest's own, a match the host starts before the guest is
+/// in its room, and the places where one plays alone.
+fn Robot.astray(r: Robot, a: App, words: str) -> bool {
+    if r.pair.is_empty() { return false }
+    if ["Learn to play", "Recruit", "Collection", "Past matches", "Armies", "The computer", "Show me", "Settings"].any({ w => words.starts_with(w) }) { return true }
+    // Once they have met they stay, or no match of theirs is ever played to its end. The way out of a room, and into the settings, has no words.
+    if (r.place.starts_with("match") || r.place.starts_with("room")) && (words.starts_with("Leave") || words.starts_with("Give up") || words.starts_with("End the match")) || words.is_empty() && ["match", "room", "title", "play with friends"].any({ w => r.place == w }) { return true }
+    if r.pair == "guest" { return words.contains("Open a room") }
+    // A match that can't begin, or a guest without a place, and nobody gets any farther.
+    if r.place.starts_with("room") && ["Attacks", "Defends", "Team ", "Remove", "Closed", "Set a server", "Change the server", "Change map or rules", "Same units"].any({ w => words.starts_with(w) }) { return true }
+    if r.place == "room" && (a.board().starts.len() < 4 || r.guests > 1) && ["Easy", "Normal", "Hard"].any({ w => words == w }) { return true }
+    words == "Join" || words == "Start the match" && a.screen is .Lobby && !a.line.table.any({ t => [c.team for c in t.chairs() if c.human].len() > r.guests })
+}
+
+/// In a room with everybody there, each brings an army, and then nothing keeps the match from its start. Two robots that
+/// go on trying every choice of the room undo each other's readiness for ever. False where it may do what it likes.
+fn Robot.settle(mut r: Robot, a: App, controls: Vec<Control>) -> bool needs { std.sys.Fs } {
+    if r.pair.is_empty() || r.place != "room" { return false }
+    if r.pair == "host" && !a.line.table.any({ t => [c.team for c in t.chairs() if c.human].len() > r.guests }) { return false }
+    for word in ["Start the match", "Take back", "Ready", "Random"] {
+        let .Some(k) = controls.find_index({ c => c.words.starts_with(word) }) else { continue }
+        let c = controls[k].clone()
+        // Ready: now it waits for the others.
+        if word == "Take back" { return true }
+        r.note_deed("clicks ${c.name()}, to begin")
+        r.click(c.at.x + c.at.width / 2.0, c.at.y + c.at.height / 2.0, raylib.MOUSE_BUTTON_LEFT)
+        return true
+    }
+    true
+}
+
+/// What a person does by mistake or in a hurry.
+fn Robot.fool(mut r: Robot, controls: Vec<Control>, w: f32, h: f32) needs { std.sys.Fs } {
+    let (x, y) = (r.rng.unit_f32() * w, r.rng.unit_f32() * h)
+    if r.controls().any({ c => fills(c.words) && holds(c.at, x, y) }) { return }
+    match r.rng.below(if controls.is_empty() { 8 } else { 10 }) {
+        0 | 1 => {
+            r.note_deed("Esc")
+            r.tap(raylib.KEY_ESCAPE)
+        }
+        2 => {
+            r.note_deed("clicks nowhere in particular, at ${x.to_i32()}, ${y.to_i32()}")
+            r.click(x, y, raylib.MOUSE_BUTTON_LEFT)
+        }
+        3 => {
+            r.note_deed("right click at ${x.to_i32()}, ${y.to_i32()}")
+            r.click(x, y, raylib.MOUSE_BUTTON_RIGHT)
+        }
+        4 => {
+            let (u, v) = (r.rng.unit_f32() * w, r.rng.unit_f32() * h)
+            r.note_deed("drags from ${x.to_i32()}, ${y.to_i32()} to ${u.to_i32()}, ${v.to_i32()}")
+            r.push(0, DO_MOVE, x.to_i32(), y.to_i32())
+            r.push(2, DO_DOWN, raylib.MOUSE_BUTTON_LEFT, 0)
+            for k in 1..5i32 { r.push(1, DO_MOVE, (x + (u - x) * k.to_f32() / 4.0).to_i32(), (y + (v - y) * k.to_f32() / 4.0).to_i32()) }
+            r.push(1, DO_UP, raylib.MOUSE_BUTTON_LEFT, 0)
+        }
+        5 => {
+            let turns = r.rng.range_i32(-4, 5)
+            r.note_deed("turns the wheel by $turns at ${x.to_i32()}, ${y.to_i32()}")
+            r.push(0, DO_MOVE, x.to_i32(), y.to_i32())
+            r.push(2, DO_WHEEL, turns, 0)
+        }
+        6 => {
+            let sizes: [(i32, i32); 6] = [(1280, 720), (1366, 768), (1600, 900), (1920, 1080), (1280, 1000), (1700, 760)]
+            let s = sizes[r.rng.below(6)]
+            r.note_deed("pulls the window to ${s.0} by ${s.1}")
+            r.push(0, DO_SIZE, s.0, s.1)
+        }
+        7 => {
+            let keys: [(i32, str); 12] = [(raylib.KEY_F1, "F1"), (raylib.KEY_TAB, "Tab"), (raylib.KEY_SPACE, "Space"), (raylib.KEY_ENTER, "Enter"), (90, "Z"), (69, "E"), (81, "Q"), (70, "F"), (82, "R"), (79, "O"), (raylib.KEY_LEFT, "Left"), (raylib.KEY_BACKSPACE, "Backspace")]
+            let k = keys[r.rng.below(12)]
+            // In the settings these two open the list of windows and take a line of it, see `fills`.
+            if r.place.ends_with("settings") && (k.0 == raylib.KEY_ENTER || k.0 == raylib.KEY_SPACE) { return }
+            r.note_deed("presses ${k.1}")
+            r.tap(k.0)
+        }
+        _ => {
+            // Twice in a hurry, on something that takes clicks.
+            let c = controls[r.rng.below(controls.len())].clone()
+            let (cx, cy) = (c.at.x + c.at.width / 2.0, c.at.y + c.at.height / 2.0)
+            r.note_deed("double click on ${c.name()} at ${cx.to_i32()}, ${cy.to_i32()}")
+            r.click(cx, cy, raylib.MOUSE_BUTTON_LEFT)
+            r.push(2, DO_DOWN, raylib.MOUSE_BUTTON_LEFT, 0)
+            r.push(1, DO_UP, raylib.MOUSE_BUTTON_LEFT, 0)
+        }
+    }
+}
+
+/// The key that reaches for the bowl.
+const KEY_OATH: i32 = 79
+
+/// A click on a tile that matters: a squad of its own, where the picked one can go, whom it can hit, and now and
+/// then somewhere it can't go. False if there is nothing to click on the board.
+fn Robot.order(mut r: Robot, book: rules.Book, b: Battle) -> bool needs { raylib.RL, std.sys.Fs } {
+    let .Some(c) = r.board() else { return false }
+    // While the game shows what happened, the board takes no orders, and says so.
+    if b.m.over || b.telling || b.shroud > 0.0 || !b.reel.is_empty() || !b.recalled.is_empty() { return false }
+    // Nor does a click land where it was meant to while the view is on its way.
+    if b.glide is .Some(_) || b.homing { return false }
+    let spots: Vec<(rules.Spot, str)> = []
+    let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == b.me && b.m.squads[i].hp > 0]
+    if b.placing {
+        if b.readied || r.rng.below(3) > 0 { return false }
+        let z = b.m.board.starts[b.m.players[b.me].start]
+        for i in mine { spots.push((b.m.squads[i].at, "its ${book.units[b.m.squads[i].kind].id} to place them")) }
+        if b.picked is .Some(_) { for _ in 0..6 { spots.push((rules.Spot { x: z.x + r.rng.range_i32(-1, z.w + 1), y: z.y + r.rng.range_i32(-1, z.h + 1) }, "a place for them")) } }
+    } else if !b.my_turn() {
+        return false
+    } else if b.swearing {
+        match rules.OATHS[b.oath()].aim {
+            .Ground => for s in b.vows { spots.push((s, "a place for the oath")) }
+            .Friend => for i in mine { spots.push((b.m.squads[i].at, "a squad of its own, for the oath")) }
+            _ => {
+                r.note_deed("O again, to keep the oath")
+                r.tap(KEY_OATH)
+                return true
+            }
+        }
+    } else if b.m.brims(b.me) && r.rng.below(4) == 0 {
+        r.note_deed("O, because the bowl is full")
+        r.tap(KEY_OATH)
+        return true
+    } else if b.picked is .Some(i) && b.reach is .Some(reach) {
+        for t in b.targets { for _ in 0..4 { spots.push((t, "a target of its ${book.units[b.m.squads[i].kind].id}")) } }
+        if b.to is .Some(t) { for _ in 0..3 { spots.push((t, "the same place again")) } }
+        let far: Vec<rules.Spot> = []
+        for y in 0..b.m.board.h { for x in 0..b.m.board.w {
+            let s = rules.Spot { x, y, floor: b.storey(x, y) }
+            if reach.cost[b.m.board.cell(s)] >= 0 { far.push(s) }
+        } }
+        for _ in 0..std.num.min(far.len(), 5) { spots.push((far[r.rng.below(far.len())], "a place its ${book.units[b.m.squads[i].kind].id} can reach")) }
+        spots.push((rules.Spot { x: r.rng.range_i32(0, b.m.board.w), y: r.rng.range_i32(0, b.m.board.h) }, "any place, with its ${book.units[b.m.squads[i].kind].id} picked"))
+    } else {
+        for i in mine { if !b.m.squads[i].done { spots.push((b.m.squads[i].at, "its ${book.units[b.m.squads[i].kind].id}")) } }
+        for i in 0..b.m.squads.len() { if b.m.squads[i].hp > 0 && b.m.squads[i].owner != b.me && b.m.sees(b.team(), i) && r.rng.below(4) == 0 { spots.push((b.m.squads[i].at, "the ${book.units[b.m.squads[i].kind].id} of another player")) } }
+    }
+    // Only what is on the screen, the board's part of it, and under no plate.
+    let top = (b.band + TOP).to_f32() * raylib.RL.GetScreenHeight().to_f32() / 720.0
+    let open: Vec<(rules.Spot, str, f32, f32)> = []
+    for (s, what) in spots {
+        if !b.m.board.has(s.x, s.y) { continue }
+        let at = c.spot(s)
+        let (x, y) = (at.x + at.width / 2.0, at.y + at.height / 2.0)
+        if x < 4.0 || x > c.w - 4.0 || y < top + 40.0 || y > raylib.RL.GetScreenHeight().to_f32() - 4.0 || b.covered.any({ k => holds(k, x, y) }) { continue }
+        // The small map, unless it is folded away.
+        if !b.folded && x < c.w * 0.25 && y > raylib.RL.GetScreenHeight().to_f32() * 0.7 { continue }
+        open.push((s, what.clone(), x, y))
+    }
+    if open.is_empty() { return false }
+    let (s, what, x, y) = open[r.rng.below(open.len())].clone()
+    r.note_deed("clicks $what at ${s.x} ${s.y} on the board (${x.to_i32()}, ${y.to_i32()})")
+    r.click(x, y, raylib.MOUSE_BUTTON_LEFT)
+    // Only a squad of its own must answer a click. A place may be too far by now, which the board has said already, and a stranger only shows its card.
+    // A refusal that still shows, or an oath that waits for its place, has its words already.
+    if what.starts_with("its ") && !what.ends_with("to place them") && !b.swearing && b.denied is .None { r.probe = [Probe { what: "match on ${b.m.board.name}: a click on $what", key: "board", view: r.view }] }
+    true
+}
+
+/// Two robots that play each other: `host` opens a room and `guest` joins it. The invite that the host copies goes
+/// through `invite.txt` in the folder above, and the guest pastes it. Then each writes down what its match holds after
+/// every change, for `compare`.
+fn Robot.meet(mut r: Robot, a: App, battle: Option<Battle>) needs { raylib.RL, std.sys.Fs } {
+    let out = folder_of(r.folder)
+    if r.pair == "host" && a.screen is .Lobby && r.frame % 40 == 0 {
+        let copied = raylib.RL.GetClipboardText() ?? ""
+        if copied.len() > 20 {
+            let _ = try std.sys.write_text("$out/invite.txt", copied)
+        } else if a.relay.is_empty() && !a.line.table.is_empty() && (try std.sys.Ipv4Addr.parse("127.0.0.1")) is .Ok(here) {
+            // Without a server the room has a code for the home network. With `BLOOD_GAME_LOOPBACK` it listens on this
+            // computer alone, where the code on the screen doesn't lead, so the guest gets the one that does.
+            let _ = try std.sys.write_text("$out/invite.txt", online.code_of(here, r.port ?? a.line.table[0].port))
+            let _ = try std.sys.write_text("$out/port.txt", "${a.line.table[0].port}")
+        }
+    }
+    if r.pair == "guest" && r.place == "play with friends" && a.line.alone() && r.frame % 90 == 0 && !r.busy() {
+        let invite = std.sys.Fs.read_text("$out/invite.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        if !invite.is_empty() {
+            copy(invite)
+            r.note_deed("pastes the invite")
+            r.push(0, DO_KEY, raylib.KEY_LEFT_CONTROL, 0)
+            r.push(1, DO_KEY, 86, 0)
+            r.push(1, DO_KEY_UP, 86, 0)
+            r.push(1, DO_KEY_UP, raylib.KEY_LEFT_CONTROL, 0)
+        }
+    }
+    let .Some(b) = battle else { return }
+    if !(a.screen is .Battle) || b.placing || !b.reel.is_empty() { return }
+    let host = r.pair == "host"
+    let now: u64 = if host { b.m.orders.len() + 1 } else { 1 }
+    if !host { for q in b.m.squads { now = stirred(stirred(now, b.m.board.cell(q.at)), q.hp.to_u32().to_u64()) } }
+    if now == r.told { return }
+    r.told = now
+    // The host knows everything and says who sees each squad. The guest says what it holds.
+    let line = "${b.m.round} ${b.m.turn} ${b.me} ${b.team()}"
+    for i in 0..b.m.squads.len() {
+        let q = b.m.squads[i]
+        let sees: u64 = 0
+        // Only the teams that play: the rules don't answer for any other.
+        if host { for t in 0..b.m.score.len() { if b.m.sees(t, i) { sees |= 1 << t } } }
+        line.push("|${q.at.x} ${q.at.y} ${q.at.floor} ${q.hp} $sees ${a.book.units[q.kind].id}")
+    }
+    r.record.push("$line\n")
+    let _ = try std.sys.write_text("$out/pair-${r.role}.txt", r.record)
+}
+
+/// One state of a match as `meet` wrote it: the round, the team of who wrote it, and each squad's place, health and who sees it.
+struct Held { round: i64, team: u64, squads: Vec<(i64, i64, i64, i64, u64, str)> }
+
+fn held_in(text: str) -> Vec<Held> {
+    let out: Vec<Held> = []
+    for l in text.lines() {
+        let part = l.split("|")
+        let head = [std.num.parse_i64(w) ?? 0 for w in part[0].split(" ")]
+        if head.len() < 4 { continue }
+        let squads: Vec<(i64, i64, i64, i64, u64, str)> = []
+        for p in part.slice(1, part.len()) {
+            let w = p.split(" ")
+            if w.len() < 6 { continue }
+            squads.push((std.num.parse_i64(w[0]) ?? 0, std.num.parse_i64(w[1]) ?? 0, std.num.parse_i64(w[2]) ?? 0, std.num.parse_i64(w[3]) ?? 0, std.num.parse_u64(w[4]) ?? 0, w[5].clone()))
+        }
+        out.push(Held { round: head[0], team: head[3].to_u64(), squads })
+    }
+    out
+}
+
+/// Both screens must agree on everything both may know, and the guest may hold no more than its player may know.
+/// Every state of the guest has to be a state the host had, as far as the guest's team sees. Returns the faults.
+fn compare(host: Vec<Held>, guest: Vec<Held>) -> Vec<(i32, str, str)> {
+    let out: Vec<(i32, str, str)> = []
+    for g in guest {
+        let bit: u64 = 1 << g.team
+        let best: Option<u64> = .None
+        let least: u64 = 9999
+        let first = ""
+        for k in 0..host.len() {
+            let h = host[k]
+            if h.round != g.round || h.squads.len() != g.squads.len() { continue }
+            let wrong: u64 = 0
+            let why = ""
+            for i in 0..h.squads.len() {
+                let p = h.squads[i].clone()
+                let q = g.squads[i].clone()
+                if p.4 & bit == 0 || p.3 <= 0 || p.0 == q.0 && p.1 == q.1 && p.2 == q.2 && p.3 == q.3 { continue }
+                wrong += 1
+                if why.is_empty() { why = "${p.5} is at ${p.0} ${p.1} with ${p.3} for the host, at ${q.0} ${q.1} with ${q.3} for the guest" }
+            }
+            if wrong < least {
+                least = wrong
+                best = .Some(k)
+                first = why
+            }
+        }
+        let .Some(k) = best else { continue }
+        if least > 0 {
+            out.push((95, "the two screens disagree", "round ${g.round}: $first, and $least squads differ from the nearest state of the host"))
+            continue
+        }
+        for i in 0..g.squads.len() {
+            let p = host[k].squads[i].clone()
+            let q = g.squads[i].clone()
+            if p.4 & bit != 0 || p.3 <= 0 || q.3 <= 0 || p.0 != q.0 || p.1 != q.1 || p.2 != q.2 { continue }
+            // Where it was when the guest's team last saw it is no secret.
+            let last: Option<(i64, i64)> = .None
+            for e in 0..k { if host[e].squads.len() == g.squads.len() && host[e].squads[i].4 & bit != 0 { last = .Some((host[e].squads[i].0, host[e].squads[i].1)) } }
+            if last != .Some((p.0, p.1)) { out.push((95, "the guest holds what its player may not know", "round ${g.round}: where ${p.5} is, at ${p.0} ${p.1}, which its team can't see and has not seen there")) }
+        }
+    }
+    out
+}
+
+/// The last thing in a frame: reads what was drawn, and takes the pictures of new faults.
+fn Robot.note(mut r: Robot, mut a: App, kit: Kit, under: Under) needs { raylib.RL, raylib.Pixels, std.sys.Fs } {
+    let from = std.perf.now_ns()
+    defer r.own += std.perf.now_ns() - from
+    let all = under.read()
+    // What a dialog or a plate drawn later hides is not on the screen. A button's own slab is no such plate.
+    let covers = [i for i in 0..all.len() if all[i].kind == SEE_COVER && !all[i].tip && all[i].shows.width * all[i].shows.height > 20000.0]
+    let hid = [all[i].kind is SEE_TEXT | SEE_CONTROL | SEE_ASLEEP | SEE_OFF | SEE_FIELD | SEE_CHOICE && !all[i].tip && covers.any({ k => k > i && within(all[i].shows, all[k].shows) && all[k].shows.width * all[k].shows.height > 3.0 * all[i].shows.width * all[i].shows.height }) for i in 0..all.len()]
+    r.seen = [all[i].clone() for i in 0..all.len() if !hid[i]]
+    let mark = mark_of(r.seen)
+    // A frame in which the place changed shows the one and is called the other, so it is read in the next.
+    r.settled = a.spot_name(kit) == r.place
+    if mark != r.mark && r.settled {
+        r.mark = mark
+        r.read_screen()
+    }
+    // The sum of the coins has counted up by then.
+    if r.settled && r.place == "results" && r.stays >= 2 && r.shown != r.vigil.ended {
+        r.shown = r.vigil.ended
+        r.shots.push("${r.folder}/results-${r.shown}.jpg")
+    }
+    for path in std.mem.take(mut r.shots) {
+        r.shot = true
+        raylib.RL.rlDrawRenderBatchActive()
+        let image = raylib.RL.LoadImageFromScreen()
+        provide { std.mem.Arena } { let _ = raylib.RL.ExportImage(image, std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"robot.jpg" }) }
+        raylib.Pixels.UnloadImage(image)
+    }
+    // It may click Quit, but the run ends when the robot says so.
+    if a.quit && !r.over {
+        a.quit = false
+        r.log.push("    (the game wanted to close here, and was kept open)\n")
+    }
+}
+
+/// Closes the run: what was never usable, the whole list, and the sum of all runs in the folder above.
+fn Robot.end(mut r: Robot, mut a: App) needs { std.sys.Fs } {
+    r.over = true
+    a.quit = true
+    let never: Vec<(str, u64)> = []
+    r.offs.for_each { k, v => if v >= 20 && !r.ons.contains(k) { never.push((k.clone(), v)) } }
+    for (k, v) in never { r.find(20, "a control that was never usable in this run", "$k, in $v pictures") }
+    if !r.pair.is_empty() {
+        let out = folder_of(r.folder)
+        let (h, g) = (std.sys.Fs.read_text("$out/pair-host.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }, std.sys.Fs.read_text("$out/pair-${if r.pair == "guest" { r.role } else { "guest" }}.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" })
+        for (weight, kind, words) in compare(held_in(h), held_in(g)) { r.find(weight, kind, words) }
+        if h.is_empty() || g.is_empty() { r.find(10, "the two never played each other in this run", "host wrote ${h.lines().len()} states, guest ${g.lines().len()}") }
+    }
+    let often: Vec<str> = []
+    r.idled.for_each { k, v => if k != "board" { often.push("$k: nothing came of $v of ${r.tried.lookup(k) ?? 0} clicks") } }
+    r.write()
+    r.keep_times()
+    let _ = try std.sys.write_text("${r.folder}/steps.txt", r.log)
+    let _ = try std.sys.write_text("${r.folder}/done.txt", "seed ${r.seed}: ${r.step} things done in ${r.frame} frames, ${r.found.len()} kinds of fault, slowest frame ${r.slowest / 1_000_000} ms, mouse moved away ${r.strays} times\n${std.text.join(often, "\n")}\n")
+    sum_up(folder_of(r.folder))
+}
+
+/// One report over every run in this folder: each fault once with its count, worst first, and the runs that stopped
+/// without closing.
+fn sum_up(out: str) needs { std.sys.Fs } {
+    let runs = [f.name.clone() for f in (std.sys.Fs.list(out) catch { std.sys.IoError { .. } => [] }) if f.name.starts_with("seed-")]
+    runs.sort()
+    let lines: Vec<(i32, u64, str, str)> = []
+    let head = ""
+    for run in runs {
+        let done = std.sys.Fs.read_text("$out/$run/done.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+        if done.is_empty() {
+            let last = std.sys.Fs.read_text("$out/$run/last.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            let fault = std.sys.Fs.read_text("$out/$run/collection-fault.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+            lines.push((100, 1, "$run stopped without closing (a crash, a hang, or it still runs)", "its last deeds: ${last.trim().replace("\n", " ; ")}${if fault.trim().is_empty() { "" } else { " ; it said: ${fault.trim().replace("\n", " ; ")}" }}"))
+        } else { head.push("$run: ${done.lines()[0]}\n") }
+        for l in (std.sys.Fs.read_text("$out/$run/findings.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }).lines() {
+            let part = l.split("\t")
+            if part.len() < 4 { continue }
+            let (weight, count) = ((std.num.parse_i64(part[0]) ?? 0).to_i32(), std.num.parse_u64(part[1]) ?? 1)
+            if lines.find_index({ o => o.2 == part[2] }) is .Some(i) { lines[i] = (lines[i].0, lines[i].1 + count, lines[i].2.clone(), lines[i].3.clone()) } else { lines.push((weight, count, part[2].clone(), part[3].clone())) }
+        }
+    }
+    lines.sort_by_key { l => 0 - (l.0.to_i64() * 1_000_000 + l.1.to_i64()) }
+    let text = "OathBlood robot: ${runs.len()} runs, ${lines.len()} kinds of fault. Worst first: weight, how often, what, where to see it.\n$head\n"
+    for l in lines { text.push("${l.0}  ${l.1}x  ${l.2}\n        ${l.3}\n") }
+    let _ = try std.sys.write_text("$out/report.txt", text)
+}
+
+test "two screens agree when the guest holds what its team sees, and no more" {
+    // Squad 0 is the guest's and seen by both. Squad 1 is the host's: seen at 5 5, then it walks out of sight to 6 5.
+    let host = held_in("1 0 0 0|1 1 0 40 3 footmen|5 5 0 30 3 archers\n1 0 0 0|1 1 0 40 3 footmen|6 5 0 30 1 archers\n")
+    assert host.len() == 2 && host[1].squads[1].0 == 6
+    // The guest still holds the old place: nothing wrong.
+    assert compare(host, held_in("1 0 1 1|1 1 0 40 0 footmen|5 5 0 30 0 archers\n")).is_empty()
+    // It holds the new place, which it can't see.
+    let leak = compare(host, held_in("1 0 1 1|1 1 0 40 0 footmen|6 5 0 30 0 archers\n"))
+    assert leak.len() == 1 && leak[0].1 == "the guest holds what its player may not know"
+    // Its own squad has another health than the host says.
+    let apart = compare(host, held_in("1 0 1 1|1 1 0 35 0 footmen|5 5 0 30 0 archers\n"))
+    assert apart.len() == 1 && apart[0].1 == "the two screens disagree"
+}
+
+test "what a frame drew comes back as it was told, and a plate hides what lies under it" {
+    let u = Under { piece: std.sync.Atomic.new(0), fence: std.sync.Atomic.new(0), overlay: std.sync.Atomic.new(0), eyes: robot_eyes() }
+    u.see(SEE_CLIP, rect(0.0, 0.0, 100.0, 20.0), "")
+    u.see(SEE_TEXT, rect(10.5, 4.0, 200.0, 16.0), "Ã–l and a long line of words")
+    u.see(SEE_UNCLIP, rect(0.0, 0.0, 0.0, 0.0), "")
+    u.see(SEE_CONTROL, rect(-8.0, 30.0, 40.0, 20.0), "")
+    let seen = u.read()
+    assert seen.len() == 3 && seen[1].words == "Ã–l and a long line of words" && seen[1].at.x == 10.5 && seen[1].cut && seen[1].shows.width == 89.5
+    assert seen[2].at.x == -8.0 && !seen[2].cut && u.read().is_empty()
+    assert mark_of(seen) != mark_of(seen.slice(0, 2))
+    assert meet(rect(0.0, 0.0, 10.0, 10.0), rect(20.0, 0.0, 5.0, 5.0)).width < 0.0
+    // An ordinary game has no room for any of it, and writes nothing.
+    let plain = Under { piece: std.sync.Atomic.new(0), fence: std.sync.Atomic.new(0), overlay: std.sync.Atomic.new(0) }
+    plain.see(SEE_TEXT, rect(0.0, 0.0, 1.0, 1.0), "x")
+    assert plain.read().is_empty()
+}

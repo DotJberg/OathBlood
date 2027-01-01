@@ -1,0 +1,200 @@
+namespace online
+
+// The host keeps a file with the match while it runs: a line that says who plays, then a line for each order.
+// With it the match goes on after the host's game was closed or crashed. A match alone against computers has one too.
+
+/// The line that says everyone has placed their squads.
+const PLAY: str = "play"
+/// Starts a line with a new code and key from the relay.
+const ROOM: str = "room "
+/// Starts a line with a computer player and what it has in mind after its order.
+const BOT: str = "bot "
+/// Starts a line with the round that begins.
+const ROUND: str = "round "
+/// Starts a line with the seconds of this go that are gone, so closing the game doesn't win them back.
+const USED: str = "used "
+
+@derive(std.Json)
+struct SavedSeat {
+    name: str
+    taken: bool
+    level: Option<rules.Level>
+    army: Vec<u64>
+    extras: u32
+    salt: str
+    team: u64
+    key: str
+}
+
+/// `shut` is how many closed places the match left out, so they are closed again when the room goes on. `home` is
+/// whether friends could come in from the home network. An older game always let them. `timed` is whether the host chose the
+/// time for a go. `turns` is 1 since squads have their goes one by one: a file from before has other orders in it.
+@derive(std.Json)
+struct Saved { rules: str, game: Game, port: u16, room: str, room_key: str, secret: str, seats: Vec<SavedSeat>, shut: u64 = 0, home: bool = true, timed: bool = false, turns: u32 = 0 }
+
+/// The part of `Saved` that every version has.
+@derive(std.Json)
+struct Head { rules: str }
+
+/// Why a saved match can't go on.
+pub struct Unusable { pub why: str }
+
+/// Starts the file.
+fn Table.save_start(mut t: Table) {
+    let seats = [SavedSeat { name: s.name.clone(), taken: s.taken, level: s.level, army: s.army.clone(), extras: s.extras, salt: s.salt.clone(), team: s.team, key: s.key.clone() } for s in t.seats]
+    t.file_start = true
+    t.unsaved = "${std.json.encode(Saved { rules: t.rules.clone(), game: t.game.clone(), port: t.port, room: t.room.clone(), room_key: t.room_key.clone(), secret: t.secret.clone(), seats, shut: t.shut, home: t.at_home(), timed: t.timed, turns: 1 })}\n"
+}
+
+fn Table.save_line(mut t: Table, text: str) { t.unsaved.push("$text\n") }
+
+/// Keeps what a computer player has in mind. Call it after `publish` with its order.
+pub fn Table.save_bot(mut t: Table, player: u64, bot: rules.Bot) { t.save_line("$BOT$player ${std.json.encode(bot.keepsake())}") }
+
+/// Every computer player as the match begins. Their luck comes from the match, so it needs no line in the file.
+fn Table.seat_bots(mut t: Table, m: rules.Match) {
+    let rng = std.rand.seeded(seed_of(t.secret, [s.salt.clone() for s in t.seats]) ^ 0xb07)
+    t.bots = [rules.Bot.new(m, rng.next(), l) for l in t.levels()]
+}
+
+/// A match that waits in a file.
+pub struct Waiting { pub map: str, pub round: i32 }
+
+fn damaged() -> Unusable { Unusable { why: "The saved match is damaged." } }
+
+/// The first line of a file, if this version of the game can go on with it.
+fn read_start(lines: Vec<str>, book: rules.Book) -> Saved fails { Unusable } {
+    if lines.is_empty() { fail Unusable { why: "The saved match is empty." } }
+    // Before the rest, because another version may write that differently.
+    let h = std.json.decode<Head>(lines[0]) catch { std.json.Bad { .. } => fail damaged() }
+    if h.rules != fingerprint(book) { fail Unusable { why: "The saved match is from another version of the game." } }
+    let s = std.json.decode<Saved>(lines[0]) catch { std.json.Bad { .. } => fail damaged() }
+    if s.turns != 1 { fail Unusable { why: "This match was begun before squads took their turns one by one. It can't be played on." } }
+    let sound = s.game.sound() && s.seats.len() >= 2 && s.seats.len() <= s.game.board.starts.len()
+    if !sound || s.seats.any({ p => p.team > 1 || !s.game.takes(book, p.army) || !s.game.equips(book, p.army, p.extras) }) { fail damaged() }
+    s
+}
+
+/// Which match a file holds, without playing it again.
+pub fn peek(text: str, book: rules.Book) -> Waiting fails { Unusable } {
+    let lines = text.lines()
+    let s = read_start(lines, book)?
+    let round: i32 = 1
+    for l in lines { if l.starts_with(ROUND) { round = std.num.parse_i32(l[ROUND.len()..]) catch { std.Malformed { .. } | std.Overflow { .. } => round } } }
+    Waiting { map: s.game.board.name.clone(), round }
+}
+
+/// What to add to the file, and whether that starts a new one. Write it before the next `pump`, so the file never knows less than the guests.
+pub fn Table.take_unsaved(mut t: Table) -> (str, bool) {
+    if t.deadline() is .Some(end) {
+        let used = (std.num.max(t.now + t.span() * SECOND, end) - end) / SECOND
+        if used > t.used {
+            t.used = used
+            t.save_line("$USED$used")
+        }
+    }
+    let start = t.file_start
+    t.file_start = false
+    (std.mem.take(mut t.unsaved), start)
+}
+
+/// Follows a line of the file. False if it can't be read.
+fn Table.follow_line(mut t: Table, mut m: rules.Match, line: str) -> bool fails { Unusable } {
+    if line == PLAY {
+        t.phase = .Playing
+        t.used = 0
+        return true
+    }
+    if line.starts_with(ROUND) { return true }
+    if line.starts_with(USED) {
+        t.used = std.num.parse_u64(line[USED.len()..]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        return true
+    }
+    let words = line.split(" ")
+    if line.starts_with(BOT) {
+        if words.len() < 3 { return false }
+        let p = std.num.parse_u64(words[1]) catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+        let k = std.json.decode<rules.Keepsake>(line[BOT.len() + words[1].len() + 1..]) catch { std.json.Bad { .. } => return false }
+        return p < t.bots.len() && t.bots[p].recall(m, k)
+    }
+    if line.starts_with(ROOM) {
+        if words.len() != 3 { return false }
+        t.room = words[1].clone()
+        t.room_key = words[2].clone()
+        return true
+    }
+    let o = std.json.decode<rules.Order>(line) catch { std.json.Bad { .. } => return false }
+    let who: Option<u64> = match o {
+        .Place { squad, .. } => if squad < m.squads.len() { .Some(m.squads[squad].owner) } else { .None }
+        .Act { .. } | .TakeBack | .Swear { .. } | .EndTurn => .Some(m.turn)
+        .TimeUp | .Leave { .. } => .None
+    }
+    // Computer players see again what they saw then.
+    if who is .Some(p) && !t.is_human(p) { t.bots[p].look_again(m, o) }
+    let go = (m.turn, m.goes)
+    m.follow(o) catch { rules.Illegal { why } => fail Unusable { why: "The saved match doesn't add up: $why." } }
+    m.events.clear()
+    if who is .Some(p) && !t.is_human(p) && !(o is .Swear { .. }) { t.bots[p].look_back(m, p) }
+    if (m.turn, m.goes) != go { t.used = 0 }
+    if who is .Some(p) { t.seats[t.seat_of(p)].gave += 1 }
+    if o is .Leave { player } { t.seats[t.seat_of(player)].out = true }
+    t.note("@${m.orders.len()} ${std.json.encode(o)}")
+    true
+}
+
+/// Follows the whole file, and starts it anew with what is good in it, so nothing is added behind half a line.
+fn Table.follow_file(mut t: Table, mut m: rules.Match, lines: Vec<str>) fails { Unusable } {
+    t.file_start = true
+    t.save_line(lines[0])
+    for i in 1..lines.len() {
+        if lines[i].is_empty() { continue }
+        if !t.follow_line(mut m, lines[i])? {
+            // The last line may be cut short. Nobody has seen that order yet.
+            if i + 1 == lines.len() { break }
+            fail damaged()
+        }
+        if !lines[i].starts_with(USED) { t.save_line(lines[i]) }
+    }
+    if m.over { fail Unusable { why: "That match is over." } }
+}
+
+/// Goes on with a match from its file. Everyone else is away until they call again.
+pub fn Table.resume(text: str, book: rules.Book, relay: str, now: u64) -> (Table, rules.Match) needs { std.sys.Env, std.sys.Net } fails { Unusable, std.sys.IoError } {
+    let lines = text.lines()
+    let s = read_start(lines, book)?
+    // Nobody comes back to a match alone against computers.
+    let friends = s.seats.any({ p => p.taken })
+    // Guests come back the way they came. Only whoever joined from the home network needs somebody who listens there.
+    let (listener, port) = if friends && (s.home || relay.is_empty()) { listen_from(s.port)? } else { (-1i32, s.port) }
+    let seats: Vec<Seat> = []
+    for p in s.seats { seats.push(Seat { wire: Wire.unused(), taken: p.taken, level: p.level, name: p.name.clone(), army: p.army.clone(), extras: p.extras, salt: p.salt.clone(), team: p.team, key: p.key.clone(), ready: true }) }
+    let t = Table { game: s.game.clone(), port, friends, listener, seats, secret: s.secret.clone(), rules: s.rules.clone(), relay: relay.clone(), post: Wire.unused(), room: s.room.clone(), room_key: s.room_key.clone(), shut: s.shut, timed: s.timed, diary: Diary.new(book) }
+    t.now = now
+    let m = t.begin(book)
+    t.seat_bots(m)
+    t.phase = .Placing
+    t.note("RESUMED ${t.seats[0].name}'s game was closed and opened again")
+    t.note_start(m, book)
+    t.follow_file(mut m, lines) catch { Unusable { why } => {
+        t.close()
+        fail Unusable { why }
+    } }
+    for i in 0..t.seats.len() {
+        if t.seats[i].taken { t.seats[i].gone = .Some(now) }
+        if t.phase is .Placing { t.seats[i].ready = !t.human(i) }
+    }
+    t.remember(m)
+    t.turn = m.turn
+    t.round = m.round
+    t.go = m.goes
+    t.given = m.orders.len()
+    t.still = now
+    // Guests can't help it that the host was gone, so they have all their time again.
+    let own = !t.has_guests() || t.phase is .Playing && t.turn == t.me()
+    t.wind(if own { t.used } else { 0 })
+    if t.used > 0 { t.save_line("$USED${t.used}") }
+    t.diary.since = now
+    t.diary.turn = m.turn
+    t.diary.round = m.round
+    (t, m)
+}

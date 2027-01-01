@@ -1,0 +1,194 @@
+namespace game
+
+// How a player sees the ways into a house and up its stairs. The openings and the stairs come from the rules, the same
+// ones that movement and combat use. The pictures already have the door in front, the windows and the ladder.
+
+const DOOR_LIGHT: u32 = 0xffd27a
+const SILL_LIGHT: u32 = 0xa9e2f5
+const WALL_LINE: u32 = 0xf7ead0
+/// How far inside the border of its tile a side wall stands, and how far up the screen the cut tops of the side walls
+/// and of the front wall are, in tiles. As in `art/homes.py`.
+const WALL_IN: f32 = 0.08
+const SIDE_UP: f32 = 0.21
+const FRONT_UP: f32 = 0.18
+/// How far up the screen each storey moves a roof, in tiles.
+const STOREY_UP: f32 = 0.563
+
+/// The soft light of `glow`, but as wide and as high as asked, and laid over the ground instead of added to it: on bright ground it would not show.
+fn light(at: raylib.Vector2, rx: f32, ry: f32, hex: u32, share: f32) needs { raylib.RL, Lettering } {
+    // The picture fades early, so it is drawn larger than the light looks.
+    let (wide, high) = (3.0 * rx, 3.0 * ry)
+    raylib.RL.DrawTexturePro(Lettering.paints().doors, GLOW, rect(at.x - wide / 2.0, at.y - high / 2.0, wide, high), point(0.0, 0.0), 0.0, glass(hex, 0.92 * share))
+}
+
+/// How one gets into the house at a place, in one line.
+fn ways_in(b: rules.Board, s: rules.Spot) -> str {
+    let .Some(h) = b.houses.find({ q => q.has(s.x, s.y) }) else { return "" }
+    let (door, hole) = (false, false)
+    for y in h.y..h.y + h.h { for x in h.x..h.x + h.w { for side in [rules.Side.North, .East, .South, .West] {
+        let opening = b.opening(x, y, side)
+        if opening is .Door { door = true }
+        if opening is .Hole { hole = true }
+    } } }
+    let front = if door { "Door in front, windows " } else { "No door, windows " }
+    let rest = if h.w * h.h == 1 { "on every side." } else if hole { "front and back, a hole in one side." } else { "front and back, solid sides." }
+    "$front$rest"
+}
+
+/// Whether the picked squad could go in from `outside` this turn, which must be next to a house.
+fn Battle.comes_to(b: Battle, outside: rules.Spot) -> bool {
+    let .Some(i) = b.picked else { return false }
+    let u = b.m.stats[b.m.squads[i].kind]
+    u.gait == rules.FOOT && u.class != rules.MONSTER && b.m.board.has(outside.x, outside.y) && b.reach is .Some(r) && r.cost[b.m.board.cell(outside)] >= 0
+}
+
+/// Whether a house is open on one side of a tile, onto the map: a house at the edge has windows that look out of it.
+fn leads_out(b: rules.Board, x: i32, y: i32, side: rules.Side) -> bool {
+    let (dx, dy): (i32, i32) = match side { .North => (0, -1), .East => (1, 0), .South => (0, 1), .West => (-1, 0) }
+    !(b.opening(x, y, side) is .Wall) && b.has(x + dx, y + dy)
+}
+
+/// While the mouse is on a house, or the picked squad can get there: a light outside its door and any hole in its side,
+/// and a fainter one below the windows that can be climbed.
+fn Battle.draw_doorsteps(b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let board = b.m.board
+    for q in board.houses {
+        if !(b.stage.tiles[board.tile_index(q.x, q.y)].ground is .Building) { continue }
+        let pointed = b.under is .Some(t) && q.has(t.0, t.1)
+        for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { for (side, dx, dy) in [(rules.Side.North, 0i32, -1i32), (.East, 1, 0), (.South, 0, 1), (.West, -1, 0)] {
+            let opening = board.opening(x, y, side)
+            let outside = rules.Spot { x: x + dx, y: y + dy }
+            if !leads_out(board, x, y, side) || !board.next_to(outside, rules.Spot { x, y }) || !pointed && !b.comes_to(outside) { continue }
+            // Close to the wall, but the back wall of an open house hides the lower part of the tile behind it.
+            let near: f32 = if side is .North { 0.88 } else if side is .South { 0.62 } else { 0.72 }
+            let at = c.at(x.to_f32() + 0.5 + near * dx.to_f32(), y.to_f32() + 0.5 + near * dy.to_f32())
+            let (long, short): (f32, f32) = if opening is .Window { (0.36, 0.15) } else { (0.50, 0.30) }
+            let (rx, ry) = if dx == 0 { (long, short) } else { (short, long) }
+            light(at, rx * c.tile, ry * c.tile, if opening is .Window { SILL_LIGHT } else { DOOR_LIGHT }, if opening is .Window { 0.6 } else { 0.95 })
+        } } }
+    }
+}
+
+/// The plan of an open house over its floor: a light line where nobody gets through, thin where there is a window.
+fn Battle.draw_plan(b: Battle, c: Camera, p: Part, floor: u64, solid: f32) needs { raylib.RL, Lettering } {
+    let board = b.m.board
+    let thick = std.f32.max(c.tile * 0.035, 1.5)
+    let (left, right) = (p.x.to_f32(), (p.x + p.w).to_f32())
+    let lines: Vec<(f32, f32, f32, f32)> = []
+    for y in p.y..p.y + p.h {
+        let (from, to) = (y.to_f32() - SIDE_UP + if y == p.y { 0.06 } else { 0.0 }, (y + 1).to_f32() - SIDE_UP - if y == p.y + p.h - 1 { 0.04 } else { 0.0 })
+        for (x, line, side) in [(p.x, left + WALL_IN, rules.Side.West), (p.x + p.w - 1, right - WALL_IN, .East)] {
+            let mid = (from + to) / 2.0
+            match board.opening(x, y, side) {
+                .Wall => lines.push((line, from, line, to))
+                // Only a tower of one tile has windows there.
+                .Window => {
+                    lines.push((line, from, line, mid - 0.24))
+                    lines.push((line, mid + 0.24, line, to))
+                    raylib.RL.DrawLineEx(c.at(line, mid - 0.24), c.at(line, mid + 0.24), 0.8 * thick, glass(SILL_LIGHT, 0.9 * solid))
+                }
+                _ => {}
+            }
+        }
+    }
+    for y in p.y..p.y + p.h { for x in p.x..p.x + p.w { if board.stairs(x, y) { light(c.at(x.to_f32() + 0.5, y.to_f32() + 0.5), 0.55 * c.tile, 0.50 * c.tile, DOOR_LIGHT, 0.5 * solid) } } }
+    let low = (p.y + p.h).to_f32() - FRONT_UP
+    for x in p.x..p.x + p.w {
+        let at = x.to_f32()
+        let opening = board.opening(x, p.y + p.h - 1, .South)
+        if opening is .Wall { lines.push((at + if x == p.x { WALL_IN } else { 0.0 }, low, at + 1.0 - if x == p.x + p.w - 1 { WALL_IN } else { 0.0 }, low)) } else {
+            // Walls beside the gap. Only the ground floor has a door.
+            let gap: f32 = if opening is .Door && floor == 0 { 0.30 } else { 0.24 }
+            lines.push((at + if x == p.x { WALL_IN } else { 0.0 }, low, at + 0.5 - gap, low))
+            lines.push((at + 0.5 + gap, low, at + 1.0 - if x == p.x + p.w - 1 { WALL_IN } else { 0.0 }, low))
+            if gap < 0.3 { raylib.RL.DrawLineEx(c.at(at + 0.5 - gap, low), c.at(at + 0.5 + gap, low), 0.8 * thick, glass(SILL_LIGHT, 0.9 * solid)) }
+        }
+    }
+    for (more, hex) in [(2.5f32, 0x20170fu32), (0.0, WALL_LINE)] {
+        for l in lines { raylib.RL.DrawLineEx(c.at(l.0, l.1), c.at(l.2, l.3), thick + more, glass(hex, solid)) }
+    }
+    // The floor would hide them if they were drawn with those in the open.
+    for i in 0..b.stage.actors.len() {
+        let a = b.stage.actors[i]
+        if a.clear > 0.0 && !a.fighters.is_empty() && p.has(a.at.x, a.at.y) && b.shows(a.at) && b.corners_of(i) is .Some(k) { b.draw_corners(c, a, k.0, k.1) }
+    }
+}
+
+/// Every hole in the side of a house that stands: its place in `parts`, its tile, and whether it is on the west side.
+fn Battle.gaps(b: Battle, art: Art) -> Vec<(u64, i32, i32, bool)> {
+    let out: Vec<(u64, i32, i32, bool)> = []
+    for n in 0..art.parts.len() {
+        let p = art.parts[n]
+        if p.what >= L_OPEN { continue }
+        for y in p.y..p.y + p.h {
+            let (west, east) = (b.m.board.tile_index(p.x, y), b.m.board.tile_index(p.x + p.w - 1, y))
+            if b.m.board.opening_as(west, .West, b.stage.tiles[west]) is .Hole { out.push((n, p.x, y, true)) }
+            if b.m.board.opening_as(east, .East, b.stage.tiles[east]) is .Hole { out.push((n, p.x + p.w - 1, y, false)) }
+        }
+    }
+    out
+}
+
+/// The stones of such a hole, or what is seen of it in the roof while the house is closed.
+fn Battle.draw_gap(b: Battle, art: Art, c: Camera, t: u64, west: bool, roof: bool) needs { raylib.RL } {
+    let .Some(p) = art.part(t) else { return }
+    let .Some(l) = art.stand(p.land, if roof { ROOF_HOLE } else { HOLE_STONES }, 0) else { return }
+    let (x, y) = (t.to_i32() % b.m.board.w, t.to_i32() / b.m.board.w)
+    let open = if p.house >= 0 && p.house.to_u64() < b.inside.len() { b.inside[p.house.to_u64()].open } else { 0.0 }
+    let up = if roof { STOREY_UP * (p.what + 1).to_f32() + 0.12 } else { 0.0 }
+    let at = c.at(x.to_f32() + 0.5, y.to_f32() + 0.56 - up)
+    art.looks[l].draw(0, at.x, at.y, c.tile / TILE_PIXELS * LANDSCAPE, if west { 1.0 } else { -1.0 }, faint(shade(0xffffff, 1.0 - 0.45 * b.fog[t]), if roof { (1.0 - open) * b.veil(p) } else { 1.0 }))
+}
+
+/// A sign on a shield, like the one for cover.
+fn shield_sign(at: raylib.Vector2, r: f32, what: i32, hex: u32) needs { raylib.RL, Lettering } {
+    let rim = 2.0 * Lettering.sheet().scale
+    snip(icon_from(I_PLAQUE), around(at, r + rim), glass(0x120c06, 0.95))
+    snip(icon_from(I_PLAQUE), around(at, r), rgb(hex))
+    snip(icon_from(what), around(point(at.x, at.y - 0.06 * r), 0.62 * r), rgb(0xfff6df))
+}
+
+const STAIRS_HUE: u32 = 0x3c7a45
+
+/// The stairs of every open house: a light on their tile, and signs for the ways they lead.
+fn Battle.draw_stairs(b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let board = b.m.board
+    for h in 0..board.houses.len() {
+        if h >= b.inside.len() || b.inside[h].open < 0.5 { continue }
+        let q = board.houses[h]
+        let floors = b.stage.tiles[board.tile_index(q.x, q.y)].floors
+        for y in q.y..q.y + q.h { for x in q.x..q.x + q.w {
+            // On the way of the picked squad there is a sign already.
+            if !board.stairs(x, y) || floors < 2 || b.shown_way.any({ s => s.floor > 0 && (s.x, s.y) == (x, y) }) { continue }
+            let r = std.f32.max(0.14 * c.tile, 11.0 * Lettering.sheet().scale)
+            let at = c.at(x.to_f32() + 0.98, y.to_f32() + 0.30)
+            let down = b.inside[h].floor > 0
+            if b.inside[h].floor < floors - 1 { shield_sign(at, r, I_UPSTAIRS, STAIRS_HUE) }
+            if down { shield_sign(point(at.x, at.y + if b.inside[h].floor < floors - 1 { 2.4 * r } else { 0.0 }), r, I_DOWNSTAIRS, STAIRS_HUE) }
+        } }
+    }
+}
+
+test "a broken house shows its hole on the side where the rules have it, until it falls" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("x", "name: X\npoints: 100\nmode: rout\nstart: 0 0 1 1 0 0\nstart: 5 0 1 1 5 0\nhole: 3 2 east\nmap:\n......\n..22..\n..22..\n......")?
+        let m = rules.Match.new(board, test_book()?, rules.Setup { armies: [[0], [0]], teams: [0, 1], seed: 1 })
+        let b = Battle.new(m, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        let a = Art.new()?
+        a.lay(b)
+        assert "${b.gaps(a)}" == "[(0, 3, 2, false)]"
+        for y in 1..3i32 { for x in 2..4i32 { b.stage.tiles[board.tile_index(x, y)].ground = .Rubble } }
+        a.lay(b)
+        assert b.gaps(a).is_empty()
+    }
+}
+
+test "the panel names the ways into each kind of house" {
+    let head = "name: x\npoints: 1000\nmode: rout\nland: humans\nstart: 0 0 1 1 0 0\nstart: 21 11 1 1 21 11\nhole: 12 4 west\nmap:\n"
+    let empty = "......................\n"
+    let rows = "$empty$empty$empty..222..222..222....2..\n..222..222..222.......\n$empty$empty$empty$empty$empty$empty$empty"
+    let board = rules.parse_board("x", "$head$rows")?
+    assert ways_in(board, rules.Spot { x: 3, y: 4 }) == "Door in front, windows front and back, solid sides."
+    assert ways_in(board, rules.Spot { x: 13, y: 3 }) == "Door in front, windows front and back, a hole in one side."
+    assert ways_in(board, rules.Spot { x: 19, y: 3 }) == "Door in front, windows on every side."
+}

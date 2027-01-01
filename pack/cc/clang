@@ -1,0 +1,23 @@
+#!/bin/bash
+# The compiler Blood calls when `pack/release` builds. Blood 0.0.25 picks the libraries of this computer for Linux
+# and Microsoft's for Windows. This picks old ones from SYSROOT and MinGW's free ones instead, and lets processors
+# from before 2013 play too: that costs the computer player no time that can be measured.
+args=()
+target=linux
+[[ " $* " == *x86_64-pc-windows-msvc* ]] && target=windows
+for a in "$@"; do
+  case "$a" in
+    --target=x86_64-pc-windows-msvc) args+=(--target=x86_64-w64-windows-gnu) ;;
+    -march=x86-64-v3) args+=(-march=x86-64-v2) ;;
+    -fms-runtime-lib=dll | -llegacy_stdio_definitions | -lvcruntime | -lmsvcrt) ;;
+    -Wl,/STACK:*) args+=("-Wl,--stack,${a#*:}") ;;
+    -Wl,/OPT:REF) args+=(-Wl,--gc-sections "-Wl,--subsystem,${SUBSYSTEM:-windows}" -Wl,--no-insert-timestamp) ;;
+    -Wl,/*) ;;
+    @*) sed -i 's/x86_64-pc-windows-msvc/x86_64-w64-windows-gnu/g; s/-march=x86-64-v3/-march=x86-64-v2/; /-fms-runtime-lib=dll/d' "${a#@}"; args+=("$a") ;;
+    *) args+=("$a") ;;
+  esac
+done
+[ $target = linux ] && args=(--sysroot="$SYSROOT" "${args[@]}")
+# Otherwise the messages of the C code name the folder it was built in.
+[[ " $* " == *" -c "* ]] && args=(-ffile-prefix-map="$PWD"=. "${args[@]}")
+exec clang "${args[@]}"

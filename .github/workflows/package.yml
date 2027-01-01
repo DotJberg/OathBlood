@@ -1,0 +1,35 @@
+name: package
+# Compiles only the Mac's small programs, the game and its server: Apple's libraries exist only there. Everything else is made by `pack/release`.
+# It only starts by hand or from `pack/release`, which takes the programs of the commit it packs.
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Without the pictures and sounds, which have hundreds of megabytes.
+          sparse-checkout: |
+            /*
+            !/data/
+            !/art/
+          sparse-checkout-cone-mode: false
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - run: blood pkg fetch
+      - run: blood build game.main -o build/blood-game
+      - run: blood build relay.main -o build/blood-server
+      - run: strip build/blood-* && otool -L build/blood-* && ls -l build
+      - uses: actions/upload-artifact@v4
+        with:
+          name: blood-game-mac
+          path: build/blood-*
+          if-no-files-found: error
+          retention-days: 1

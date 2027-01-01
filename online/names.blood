@@ -1,0 +1,38 @@
+namespace online
+
+const SHORTEST_NAME: u64 = 3
+pub const LONGEST_NAME: u64 = 16
+
+/// Whether a name may hold this byte.
+pub fn name_letter(c: u8) -> bool { is_letter(c) || c == ' ' || c == '-' || c == '_' || c == '.' }
+fn is_letter(c: u8) -> bool { c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' }
+
+/// Why a name won't do, or `.None` if it will.
+pub fn name_problem(name: str) -> Option<str> {
+    if name.len() < SHORTEST_NAME || name.len() > LONGEST_NAME { return .Some("A name has $SHORTEST_NAME to $LONGEST_NAME characters.") }
+    let letters: u64 = 0
+    for i in 0..name.len() {
+        let c = name.byte(i)
+        if is_letter(c) { letters += 1 }
+        if !name_letter(c) { return .Some("Use letters, digits, spaces, and - _ .") }
+    }
+    if name.trim().len() != name.len() || name.contains("  ") { return .Some("Leave out the extra spaces.") }
+    if letters < 2 { return .Some("Use at least two letters or digits.") }
+    let low = std.text.lower(name)
+    if low == "you" || low.starts_with("computer") { return .Some("That name would confuse the others.") }
+    .None
+}
+
+/// A guest's name as the host shows it: one that will do, and that nobody in `taken` has.
+fn seat_name(asked: str, taken: Vec<str>) -> str {
+    let name = if name_problem(asked) is .None { asked.clone() } else { "Guest" }
+    let used = [std.text.lower(t) for t in taken]
+    let n: u64 = 2
+    let out = name.clone()
+    while used.contains(std.text.lower(out)) {
+        let tail = " $n"
+        out = "${name[..std.num.min(name.len(), LONGEST_NAME - tail.len())].trim()}$tail"
+        n += 1
+    }
+    out
+}

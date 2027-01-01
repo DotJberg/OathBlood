@@ -1,0 +1,321 @@
+namespace game
+
+// The shared pieces of every screen: button, tab, slider, tooltip, text field. What they are made of is in `look.blood`.
+
+const EDGE: u32 = 0x57493a
+const BUTTON: u32 = 0x3d3832
+const BUTTON_OVER: u32 = 0x655b50
+const ASLEEP: u32 = 0x857b6c
+
+/// Darkens everything behind a dialog.
+fn curtain() needs { raylib.RL, Lettering } {
+    let all = rect(0.0, 0.0, raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+    raylib.RL.DrawRectangleRec(all, tint(0x08090d, 170))
+    if Lettering.watched() { Lettering.see(SEE_COVER, all, "") }
+}
+
+/// Whether the mouse is over a piece that can be clicked. Makes the sounds too.
+fn touched(a: Area) -> (bool, bool) needs { raylib.RL, Lettering } {
+    let (x, y) = mouse()
+    if Lettering.watched() { Lettering.see(if Lettering.sheet().awake { SEE_CONTROL } else { SEE_ASLEEP }, place(a), "") }
+    if !a.has(x, y) || Lettering.fenced(x, y) { return (false, false) }
+    let hit = clicked()
+    Lettering.touch(((a.x + 100) * 8192 + a.y + 100).to_u32() | if hit { CLICK } else { 0 })
+    (true, hit)
+}
+
+/// Which slab a stone button shows, and how far its words sink.
+fn stone_for(lit: bool, enabled: bool, over: bool) -> (i32, i32) needs { raylib.RL } {
+    if !enabled { return (STONE_OFF, 0) }
+    if lit { return (BONE, 0) }
+    if over && raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT) { return (STONE_DOWN, 1) }
+    (if over { STONE_OVER } else { STONE }, 0)
+}
+
+/// Draws a button and tells whether it was just clicked. `lit` marks the current choice.
+fn button(a: Area, label: str, lit: bool, enabled: bool) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = if enabled { touched(a) } else { (false, false) }
+    let (kind, sink) = stone_for(lit, enabled, over)
+    slab(kind, a)
+    if !enabled && Lettering.watched() { Lettering.see(SEE_OFF, place(a), label) }
+    centred(label, a.x + a.w / 2, a.y + (a.h - 21) / 2 + sink, 20, if lit { SEPIA } else if enabled { PAPER } else { ASLEEP })
+    hit
+}
+
+/// A button with an icon before its words, or only an icon.
+fn icon_button(a: Area, i: i32, label: str, lit: bool, enabled: bool) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = if enabled { touched(a) } else { (false, false) }
+    let (kind, sink) = stone_for(lit, enabled, over)
+    slab(kind, a)
+    if !enabled && Lettering.watched() { Lettering.see(SEE_OFF, place(a), label) }
+    let ink = if lit { SEPIA } else if enabled { PAPER } else { ASLEEP }
+    let size = std.num.min(a.h - 16, 24)
+    let long = if label.is_empty() { size } else { size + 8 + width(label, 20) }
+    let x = a.x + (a.w - long) / 2
+    icon(i, x, a.y + (a.h - size) / 2 + sink, size, ink)
+    text(label, x + size + 8, a.y + (a.h - 21) / 2 + sink, 20, ink)
+    hit
+}
+
+/// A small button that adds one or takes one away. The font's own signs are too thin to find.
+fn step_button(a: Area, more: bool, enabled: bool) -> bool needs { raylib.RL, Lettering } {
+    let hit = button(a, "", false, enabled)
+    let (x, y) = (a.x + a.w / 2, a.y + a.h / 2)
+    let ink = rgb(if enabled { 0xf5eedc } else { ASLEEP })
+    fill(Area { x: x - 7, y: y - 1, w: 14, h: 3 }, ink)
+    if more { fill(Area { x: x - 1, y: y - 7, w: 3, h: 15 }, ink) }
+    hit
+}
+
+/// A small box to tick. True when it was just clicked.
+fn tick_box(a: Area, on: bool) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = touched(a)
+    // Empty it is only a frame, light with a dark line inside, so that it also shows on a lit row.
+    if on { fill(a, rgb(0x14100d)) }
+    outline(a.inset(2), 1, tint(0x14100d, 170))
+    outline(a, 2, rgb(if over || on { GOLD } else { 0xd8cbb0 }))
+    if on { icon(I_CHECK, a.x + 3, a.y + 3, a.w - 6, GOLD) }
+    hit
+}
+
+/// A closed drop-down: the choice in force, and an arrow. True when it was just clicked.
+fn drop_button(a: Area, label: str, open: bool) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = touched(a)
+    let (kind, sink) = stone_for(open, true, over)
+    slab(kind, a)
+    let ink = if open { SEPIA } else { PAPER }
+    text(short(label, a.w - 50, 20), a.x + 14, a.y + (a.h - 21) / 2 + sink, 20, ink)
+    // The arrow, from three bars.
+    for n in 0..3i32 { fill(Area { x: a.x + a.w - 30 + n * 2, y: a.y + a.h / 2 - 3 + n * 2 + sink, w: 12 - n * 4, h: 2 }, rgb(ink)) }
+    hit
+}
+
+/// The open list under a drop-down, or above it where there is no room below. `now` is the choice in force, `lit`
+/// the line the keys are on. Returns the line that was just clicked.
+fn drop_list(a: Area, names: Vec<str>, now: u64, lit: u64) -> Option<u64> needs { raylib.RL, Lettering } {
+    let high: i32 = 30
+    if Lettering.watched() { Lettering.see(SEE_CHOICE, place(a), std.text.join(names, "|")) }
+    let h = names.len().to_i32() * high + 8
+    let below = a.y + a.h + 2
+    let at = Area { x: a.x, y: if below + h > Lettering.sheet().h { a.y - h - 2 } else { below }, w: a.w, h }
+    fill(Area { x: at.x + 5, y: at.y + 7, ..at }, tint(0x000000, 130))
+    iron_box(at, 1.0)
+    let picked: Option<u64> = .None
+    for i in 0..names.len() {
+        let line = Area { x: at.x + 4, y: at.y + 4 + i.to_i32() * high, w: at.w - 8, h: high }
+        let (over, hit) = touched(line)
+        if over || i == lit { fill(line, rgb(if over { BUTTON_OVER } else { BUTTON })) }
+        text(names[i], line.x + 10, line.y + 5, 20, if i == now { GOLD } else { PAPER })
+        if i == now { icon(I_CHECK, line.x + line.w - 26, line.y + 5, 20, GOLD) }
+        if hit { picked = .Some(i) }
+    }
+    picked
+}
+
+/// How far apart the lines of a big button's hint are.
+const HINT_LINE: i32 = 18
+
+/// A button nobody should miss: a bar of sealing wax. Its hint may have several lines.
+fn big_button(a: Area, label: str, hint: str, enabled: bool, glow: f32) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = if enabled { touched(a) } else { (false, false) }
+    let down = over && raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT)
+    if enabled && glow > 0.0 { halo(a, glow) }
+    slab(if !enabled { STONE_OFF } else if down { WAX_DOWN } else if over { WAX_OVER } else { WAX }, a)
+    if !enabled && Lettering.watched() { Lettering.see(SEE_OFF, place(a), label) }
+    let ink = if enabled { 0xfff1dcu32 } else { ASLEEP }
+    // A long name in it shrinks first, so that it keeps off the edges.
+    let (label, size) = slim(label, a.w - 40, if a.h >= 54 && hint.is_empty() { 28 } else { 22 }, 16)
+    let lines = hint.split("\n")
+    let top = a.y + (if hint.is_empty() { (a.h - size) / 2 } else { (a.h - 42 - (lines.len().to_i32() - 1) * HINT_LINE) / 2 }) + if down { 2 } else { 1 }
+    carve_centred(label, a.x + a.w / 2, top, size, ink)
+    for n in 0..lines.len() { centred(lines[n], a.x + a.w / 2, top + 25 + n.to_i32() * HINT_LINE, 16, ink) }
+    hit
+}
+
+/// A stone button as large as a big one and with a hint like it, for what stands beside one.
+fn stone_button(a: Area, label: str, hint: str) -> bool needs { raylib.RL, Lettering } {
+    let hit = button(a, "", false, true)
+    let size: i32 = if hint.is_empty() { 28 } else { 22 }
+    let tall: i32 = if hint.is_empty() { size } else { 42 }
+    carve_centred(label, a.x + a.w / 2, a.y + (a.h - tall) / 2, size, PAPER)
+    centred(hint, a.x + a.w / 2, a.y + (a.h - 42) / 2 + 25, 16, DIM)
+    hit
+}
+
+/// One of several pages. Tabs stand next to each other.
+fn tab(a: Area, label: str, lit: bool) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = touched(a)
+    if lit && Lettering.watched() { Lettering.see(SEE_COVER, place(a), "lit") }
+    carve_centred(label, a.x + a.w / 2, a.y + (a.h - 24) / 2, 22, if lit { GOLD } else if over { PAPER } else { DIM })
+    fill(Area { y: a.y + a.h - 3, h: 3, ..a }, rgb(if lit { GOLD } else { EDGE }))
+    hit
+}
+
+/// A bar to drag from 0 to `top`. Returns the new value.
+fn slider(a: Area, value: i32, top: i32) -> i32 needs { raylib.RL, Lettering } {
+    let (x, _) = mouse()
+    let (over, _) = touched(a.inset(-6))
+    let middle = a.y + a.h / 2
+    let at = a.x + a.w * value / top
+    fill(Area { x: a.x, y: middle - 3, w: a.w, h: 6 }, tint(0x000000, 150))
+    fill(Area { x: a.x, y: middle - 3, w: at - a.x, h: 6 }, rgb(GOLD))
+    slab(if over { WAX_OVER } else { WAX }, Area { x: at - 9, y: middle - 13, w: 18, h: 26 })
+    if over && raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT) { std.num.clamp((x - a.x) * top / a.w, 0, top) } else { value }
+}
+
+/// A row of choices. Returns the one in force after this frame.
+fn choices(a: Area, names: Vec<str>, now: u64) -> u64 needs { raylib.RL, Lettering } { choices_from(0, a, names, now) }
+
+/// The same, with those before `first` greyed out.
+fn choices_from(first: u64, a: Area, names: Vec<str>, now: u64) -> u64 needs { raylib.RL, Lettering } {
+    let n = names.len().to_i32()
+    if Lettering.watched() { Lettering.see(SEE_CHOICE, place(a), std.text.join(names, "|")) }
+    let w = (a.w - (n - 1) * 6) / n
+    let picked = now
+    for i in 0..names.len() {
+        if button(Area { x: a.x + i.to_i32() * (w + 6), w, ..a }, names[i], i == now, i >= first) { picked = i }
+    }
+    picked
+}
+
+/// Text in a small box beside the mouse, kept inside the window, right of `start` and left of `end`.
+fn tooltip(s: str, start: i32, end: i32, keep: Option<raylib.Rectangle> = .None) needs { raylib.RL, Lettering } {
+    if s.is_empty() { return }
+    let room = Lettering.sheet()
+    let (mx, my) = mouse()
+    let lines: Vec<str> = []
+    for part in s.split("\n") {
+        for l in move wrap(part, 340, 16) { lines.push(l) }
+    }
+    let w: i32 = 0
+    for l in lines { w = std.num.max(w, width(l, 16)) }
+    let a = Area { x: std.num.max(mx + 18, start + 8), y: my + 20, w: w + 28, h: lines.len().to_i32() * 19 + 18 }
+    // Below the name of whoever is under the mouse, not on it.
+    if keep is .Some(r) && shared(place(a), r) > 0.0 { a.y = ((r.y + r.height) / room.scale).to_i32() + 4 }
+    if a.x + a.w > end { a.x = std.num.max(std.num.min(mx, end) - a.w - 8, 0) }
+    if a.y + a.h > room.h { a.y = std.num.max(my - a.h - 8, 0) }
+    if Lettering.watched() { Lettering.see(SEE_TIP, place(a), "") }
+    iron_box(a, 1.0)
+    for i in 0..lines.len() { text(lines[i], a.x + 14, a.y + 9 + i.to_i32() * 19, 16, if i == 0 { PAPER } else { DIM }) }
+    if Lettering.watched() { Lettering.see(SEE_TIP_END, place(a), "") }
+}
+
+/// A text field. It is lit while it is in use, and says what belongs in it while it is empty.
+fn field(a: Area, content: str, hint: str) needs { raylib.RL, Lettering } {
+    let (x, y) = mouse()
+    let used = !content.is_empty()
+    if Lettering.watched() { Lettering.see(SEE_FIELD, place(a), "") }
+    well(a)
+    outline(a, 2, rgb(if used || a.has(x, y) { GOLD } else { 0x2a241e }))
+    let words = if !used { hint } else if raylib.RL.GetTime().to_i64() % 2 == 0 { "$content|" } else { content }
+    text(words, a.x + 14, a.y + (a.h - 20) / 2, 20, if used { PAPER } else { ASLEEP })
+}
+
+/// A name being written on parchment, over a line.
+fn signature(name: str, at: Area) needs { raylib.RL, Lettering } {
+    let middle = at.x + at.w / 2
+    if Lettering.watched() { Lettering.see(SEE_FIELD, place(at), "") }
+    carve_centred(if name.is_empty() { "..." } else { name }, middle, at.y + 4, 38, BLOOD)
+    fill(Area { y: at.y + at.h - 8, h: 2, ..at }, rgb(SEPIA))
+    if !name.is_empty() && raylib.RL.GetTime().to_i64() % 2 == 0 { fill(Area { x: middle + carved_width(name, 38) / 2 + 4, y: at.y + 4, w: 2, h: 38 }, rgb(BLOOD)) }
+}
+
+/// What was wrong with the last key or paste in a text field, and when that was.
+struct Slip { why: str = "", at: f64 = -100.0 }
+
+/// Seconds until the words about a slip go away by themselves.
+const SLIP_TIME: f64 = 3.0
+
+fn Slip.say(mut l: Slip, why: str) needs { raylib.RL } { l = Slip { why: why.clone(), at: raylib.RL.GetTime() } }
+
+/// The words to show now, or none.
+fn Slip.words(l: Slip) -> str needs { raylib.RL } { if raylib.RL.GetTime() - l.at < SLIP_TIME { l.why.clone() } else { "" } }
+
+/// The place of a text field, which shakes for a moment after a slip.
+fn Slip.shaken(l: Slip, at: Area) -> Area needs { raylib.RL } {
+    let age = (raylib.RL.GetTime() - l.at).to_f32()
+    if l.why.is_empty() || age > 0.4 { return at }
+    Area { x: at.x + (std.f32.sin(age * 50.0) * 10.0 * (1.0 - age / 0.4)).to_i32(), ..at }
+}
+
+/// Adds what fits and is allowed, and returns what was wrong with the rest, or nothing. `name` is for names that others see.
+fn add_letters(mut s: str, more: str, longest: u64, name: bool) -> str {
+    let why = ""
+    for i in 0..more.len() {
+        let c = more.byte(i)
+        if c < 32 || c > 126 || name && !online.name_letter(c) {
+            why = if name { "Only letters, digits, spaces, and - _ ." } else { "Only plain letters, digits and signs" }
+        } else if s.len() >= longest { return "$longest characters is the limit" } else { s.push(std.text.from_scalar(c.to_u32())) }
+    }
+    why
+}
+
+/// Adds what was typed or pasted since the last frame. What can't be added is a slip, and the next right key ends it.
+fn Slip.typed(mut l: Slip, mut s: str, longest: u64, name: bool) needs { raylib.RL } {
+    let more = ""
+    loop {
+        let c = raylib.RL.GetCharPressed()
+        if c <= 0 { break }
+        more.push(std.text.from_scalar(c.to_u32()))
+    }
+    if pasting() { more.push(one_line(raylib.RL.GetClipboardText() ?? "")) }
+    if !more.is_empty() {
+        let why = add_letters(mut s, more, longest, name)
+        if why.is_empty() { l = Slip {} } else { l.say(why) }
+    }
+    if s.len() > 0 && (raylib.RL.IsKeyPressed(raylib.KEY_BACKSPACE) || raylib.RL.IsKeyPressedRepeat(raylib.KEY_BACKSPACE)) {
+        s = but_last(s)
+        l = Slip {}
+    }
+}
+
+/// A text without its last letter, which may be longer than one byte in a file somebody else wrote.
+fn but_last(s: str) -> str { "${s[..s.floor_char_boundary(s.len() - 1)]}" }
+
+fn pasting() -> bool needs { raylib.RL } {
+    let held = [raylib.KEY_LEFT_CONTROL, raylib.KEY_RIGHT_CONTROL, raylib.KEY_LEFT_SUPER, raylib.KEY_RIGHT_SUPER].find_index({ k => raylib.RL.IsKeyDown(k) }) is .Some(_)
+    held && key('V')
+}
+
+/// What was just pasted, in one line of plain letters.
+fn pasted() -> str needs { raylib.RL } { if pasting() { clipboard() } else { "" } }
+
+/// What was copied, as one line of plain letters.
+fn clipboard() -> str needs { raylib.RL } {
+    let line = one_line(raylib.RL.GetClipboardText() ?? "")
+    let out = ""
+    let _ = add_letters(mut out, line, line.len(), false)
+    "${out.trim()}"
+}
+
+/// A text as one line without double spaces, because a line that a mail broke in two is still one line.
+fn one_line(text: str) -> str {
+    let out = ""
+    let gap = false
+    for c in text.chars() {
+        if out.len() > 1000 { break }
+        if c <= 32 { gap = !out.is_empty() } else {
+            if gap { out.push(" ") }
+            gap = false
+            out.push(std.text.from_scalar(c))
+        }
+    }
+    out
+}
+
+test "a text field says what was wrong with a key or a paste" {
+    let s = ""
+    assert add_letters(mut s, "Ann of the Hills", 16, true).is_empty() && s == "Ann of the Hills"
+    assert add_letters(mut s, "!", 16, true) == "Only letters, digits, spaces, and - _ ."
+    assert add_letters(mut s, "x", 16, true) == "16 characters is the limit" && s == "Ann of the Hills"
+    // A paste keeps what is right in it.
+    s = ""
+    assert add_letters(mut s, "Zoë!", 16, true) == "Only letters, digits, spaces, and - _ ." && s == "Zo"
+    assert add_letters(mut s, "e!", 20, false).is_empty() && s == "Zoe!"
+    assert add_letters(mut s, "ë", 20, false) == "Only plain letters, digits and signs"
+    assert one_line(" a  b\r\nc \n") == "a b c"
+}
+
+test "the last letter of a saved name goes whole" {
+    assert but_last("Zoe") == "Zo" && but_last("Zo\u{e9}") == "Zo" && but_last("a") == ""
+}

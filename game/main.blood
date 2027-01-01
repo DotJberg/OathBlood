@@ -1,0 +1,650 @@
+namespace game
+
+@derive(Copy, Eq)
+pub enum Screen { Starter, Name, Menu, Play, Armies, Collection, Boxes, Join, Lobby, Draft, Battle, After, Lesson, Past, Watch }
+
+/// A question or a list over the screen.
+@derive(Copy, Eq)
+pub enum Popup { None, Gifts, Compare, Trade, Discard, Delete, Teach, Squads, Server, Replace, Update, Enlist }
+
+/// The choices made before a match.
+pub struct App {
+    book: rules.Book
+    boards: Vec<rules.Board>
+    screen: Screen = .Menu
+    map: u64 = 0
+    goal: rules.Goal = .Shrines
+    teams: bool = false
+    /// In a siege, whether the player is the one who attacks.
+    attacks: bool = false
+    /// How strong the waves are, as a position in `LEVELS`.
+    horde: u64 = 1
+    points: i32
+    /// What the chosen map doesn't allow of the player's own choices, see `bend`.
+    bent: Bent = Bent {}
+    /// Everyone builds from the same units, the number that draws them, and what `counts` was chosen from.
+    same: bool = false
+    draw: Option<u64> = .None
+    chosen_from: Option<(Option<u64>, i32)> = .None
+    /// How good each computer opponent is, from 0 to 2, and the seconds for each turn against them.
+    rivals: [u64; 3] = [1, 1, 1]
+    /// The computer allies against the waves. Normal for a beginner too: easy ones make it too hard.
+    allies: [u64; 3] = [1, 1, 1]
+    clock: u64 = 0
+    /// The Play screen shows how to play with friends.
+    friends: bool = false
+    maps: Scroll = Scroll {}
+    /// Which maps the list shows, as a position in `KINDS_OF_MAPS`.
+    listed: u64 = 0
+    /// The army for the next match: how many of each unit, by position in the book, and what it is called.
+    counts: Vec<u64>
+    /// What the army buys with its last points, see `rules.EXTRAS`.
+    extras: u32 = 0
+    army_name: str = ""
+    /// The points of the army and of the match for which the player heard that the army is small.
+    told: Option<(i32, i32)> = .None
+    /// Where choosing an army goes back to.
+    from: Screen = .Play
+    mine: rules.Collection
+    lore: Vec<str>
+    /// The player's squads by name. `nameless` if their file can't be read. Then the unit whose squads are shown, and
+    /// which of them is getting another name.
+    roll: Roll = Roll {}
+    words: Vec<Words>
+    nameless: bool = false
+    calling: Option<u64> = .None
+    renamed: Option<u64> = .None
+    slip: Slip = Slip {}
+    names: Scroll = Scroll {}
+    popup: Popup = .None
+    /// The armies kept, the one that `counts` was taken from, and the size chosen on the Armies screen.
+    armies: Vec<Army>
+    picked: Option<u64> = .None
+    desk: i32 = 1000
+    /// The people a new player has picked. Nothing is saved before they sign their name, so until then they can go back.
+    pledge: Option<u64> = .None
+    /// Its name is being typed. Then what it was when it was taken, what it was before the last shuffle, and what the
+    /// player wants to go on to. And the saved armies that are ticked, to delete them together.
+    naming: bool = false
+    began: Work = Work {}
+    before_that: Vec<Work> = []
+    wish: Wish = .Leave
+    ticked: Vec<u64> = []
+    /// What the lists of units show, when building an army and in the collection, and how far they are scrolled.
+    find: Find = Find {}
+    browse: Find = Find {}
+    units: Scroll = Scroll {}
+    rows: Scroll = Scroll {}
+    lists: Scroll = Scroll {}
+    /// The unit on the large card, and the one to compare it with.
+    shown: Option<u64> = .None
+    pinned: Option<u64> = .None
+    /// The small card under the mouse, the unit it rests on and since when, the open hover card, and when the notice came up.
+    pointed: Option<(u64, Area)> = .None
+    resting: Option<(u64, f32)> = .None
+    hover: Option<(u64, Area, Area)> = .None
+    /// Keeps a large card visible briefly after the pointer leaves its tile, the gap or the card.
+    hover_until: f32 = -1.0
+    /// The number on a card that the mouse rests on.
+    dwell: Dwell = Dwell {}
+    noted: f32 = -10.0
+    /// Whose box to open, the unit that came out, when its seal broke, and everything opened on this visit.
+    box: u64 = PACT
+    opened: Option<u64> = .None
+    /// What the player had before it, shown until the scene is over.
+    before: Option<rules.Collection> = .None
+    unsealed: f32 = 0.0
+    /// When a scene was last skipped: the same click or key, pressed twice, doesn't recruit again.
+    skipped: f32 = -9.0
+    haul: Vec<u64> = []
+    /// The scene of the recruit that just came, if there are pictures for it. A list, as `after` is.
+    entrance: Vec<Entrance> = []
+    /// The match that just ended. A list, because Blood can't change a value inside an `Option`.
+    after: Vec<After> = []
+    /// The matches played, opened from the title, and the version of the rules that can still show them.
+    history: History = History {}
+    version: str = ""
+    pages: Scroll = Scroll {}
+    /// A past match that is shown again.
+    rerun: Vec<Battle> = []
+    /// The battle behind the title, and when it began.
+    show: Vec<Battle> = []
+    risen: f32 = 0.0
+    /// The lesson being taught, and its battle.
+    lesson: u64 = 0
+    class: Vec<Battle> = []
+    /// The lesson is to be set up, on the field that is there.
+    anew: bool = false
+    rng: std.rand.Rng
+    line: Line = Line {}
+    /// The server's address and password in one line, or nothing to only play on the same network.
+    relay: str
+    form: ServerForm = ServerForm {}
+    name: str
+    /// The invite pasted to join a friend, or a code typed for one in the home network.
+    code: str = ""
+    /// The room this player hosts, as the file beside the server's line has it, and when its invite was last copied.
+    room: str = ""
+    copied: f32 = -10.0
+    /// Every code for the home network is shown, not only the first.
+    more_codes: bool = false
+    /// Why the last thing didn't work.
+    notice: str = ""
+    /// What the mouse is over, drawn last.
+    tip: str = ""
+    /// A match to go back to, and one that was just opened again.
+    offer: Option<Offer> = .None
+    resumed: Option<Battle> = .None
+    /// The match alone that was on when the game was closed. It has no time limit.
+    waiting: Option<online.Waiting> = .None
+    /// The file of the running match is there, and when it was last touched.
+    kept: bool = false
+    beat: u64 = 0
+    pen: Pen = Pen {}
+    /// What the player in a match should hear about its file.
+    trouble: str = ""
+    /// Holds the file of the match alone, unless it's -1, and whether another open game does.
+    lock: i32 = -1
+    barred: bool = false
+    /// Seconds since the game began, and when this screen opened.
+    now: f32 = 0.0
+    since: f32 = 0.0
+    quit: bool = false
+    /// Where an update stands, and whether the title has asked about it. Then the version that takes over when this game
+    /// has closed.
+    update: Update = .None
+    asked: bool = false
+    restart: str = ""
+    /// When to look again whether another open game is closed. Then what an update replaces here, and the lock on it, see
+    /// `Home.hold`.
+    again: f32 = 0.0
+    home: Option<Home> = .None
+    hold: i32 = -1
+}
+
+/// The line about each unit, by its position. Empty where there is none yet.
+fn parse_lore(units: Vec<rules.UnitType>, text: str) -> Vec<str> {
+    let out: Vec<str> = Vec.filled(units.len(), "")
+    for l in text.split("\n") {
+        let at = l.find(":") catch { std.NotFound { .. } => continue }
+        if units.find_index({ u => u.id == l[..at] }) is .Some(i) { out[i] = "${l[at + 1..].trim()}" }
+    }
+    out
+}
+
+fn App.board(a: App) -> view rules.Board { a.boards[a.map] }
+
+fn App.spent(a: App) -> i32 { cost_of(a.book, a.counts) }
+
+/// The same with the extras: what counts against the limit, and what every screen shows.
+fn App.total(a: App) -> i32 { a.spent() + rules.extras_cost(a.extras) }
+
+/// Everything is read from `data` in the current folder, so the game goes to its own folder, the one above it, or
+/// `Resources` beside its own, where a Mac app has it. Only a program without data of its own stays where it was
+/// started, as developers run it: a folder that happens to have a `data` must not replace the game's.
+fn go_home() needs { raylib.RL, std.sys.Fs } {
+    let started = raylib.RL.GetWorkingDirectory()
+    let _ = raylib.RL.ChangeDirectory(raylib.RL.GetApplicationDirectory())
+    if home_from(".") == "." && !has_data(".") {
+        let _ = raylib.RL.ChangeDirectory(started)
+        return
+    }
+    match home_from(".") {
+        ".." => { let _ = raylib.RL.ChangeDirectoryTo(c"..") }
+        "../Resources" => { let _ = raylib.RL.ChangeDirectoryTo(c"../Resources") }
+        _ => {}
+    }
+}
+
+/// The way from the program's folder to the one with `data`.
+fn home_from(folder: str) -> str needs { std.sys.Fs } {
+    for way in [".", "..", "../Resources"] {
+        if has_data("$folder/$way") { return way.clone() }
+    }
+    "."
+}
+
+fn has_data(folder: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists("$folder/data/units.txt") catch { std.sys.IoError { .. } => false } }
+
+fn load() -> App needs { std.sys.Fs, std.sys.Env, std.sys.Clock } fails { std.sys.IoError, std.Malformed, rules.BadData } {
+    let units = rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?
+    let matchups = rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)?
+    let names = [f.name.clone() for f in std.sys.Fs.list("data/maps")? if f.name.ends_with(".txt")]
+    names.sort()
+    let boards: Vec<rules.Board> = []
+    for n in names { boards.push(rules.parse_board(n, std.sys.Fs.read_text("data/maps/$n")?)?) }
+    if boards.is_empty() { fail rules.BadData { file: "data/maps", line: 0, why: "there are no maps" } }
+    boards.sort_by_key { b => chapter(b) }
+    let counts: Vec<u64> = Vec.filled(units.len(), 0)
+    let notice = ""
+    let saved = load_collection(mut notice)?
+    let screen: Screen = if saved is .None { .Starter } else { .Menu }
+    let mine = saved ?? rules.Collection { owned: Map.new() }
+    let name = mine.name.clone()
+    let relay = load_server()
+    let (armies, trouble) = load_armies()
+    if !trouble.is_empty() { notice = "$notice $trouble" }
+    // Whoever has never finished a match finds easy opponents chosen. A list that can't be read isn't a new player's.
+    let damaged = ""
+    let past: Vec<Past> = []
+    let seasoned = try {
+        let h = read_history(history_base() ?? "", mut damaged)?
+        past = h.past.clone()
+        h.finished()
+    } catch { std.sys.IoError { .. } => true }
+    if !damaged.is_empty() { notice = "$notice $damaged" }
+    let level: u64 = if seasoned { 1 } else { 0 }
+    // And a small duel as the first map, not four armies at once.
+    let map = if seasoned { 0 } else { first_duel(boards) }
+    let points = size_for(boards[map])
+    // Names are only for show, so the game starts without them too.
+    let names = std.sys.Fs.read_text("data/squad-names.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    let lore = parse_lore(units, std.sys.Fs.read_text("data/lore.txt")?)
+    let levels = rules.parse_levels(std.sys.Fs.read_text("data/levels.txt")?, units)?
+    let a = App { book: rules.Book { units, matchups, levels }, lore, words: parse_names(names), armies, notice, boards, map, points, counts, screen, mine, name, relay, offer: find_offer(), rivals: [level, level, level], horde: level, rng: std.rand.seeded(std.perf.now_ns()) }
+    // Whoever has played finds the map of the last match, because the army on the table is for its size.
+    if !past.is_empty() && a.boards.find_index({ b => b.name == past[0].map }) is .Some(i) {
+        a.goal = past[0].goal
+        a.points = past[0].points
+        a.choose_map(i)
+        a.bent = Bent {}
+    }
+    a
+}
+
+/// The first map with two sides, shrines to hold and best for small armies, so a first match is short. Else the first of all.
+fn first_duel(boards: Vec<rules.Board>) -> u64 { boards.find_index({ b => b.starts.len() == 2 && b.modes[0].goal is .Shrines && b.points == FIRST_SIZES[0] }) ?? 0 }
+
+/// The drafted units, one entry for each copy.
+fn App.army(a: App) -> Vec<u64> { every_squad(a.counts) }
+
+fn App.game(a: App) -> online.Game { online.Game { board: a.boards[a.map].clone(), goal: a.goal, points: a.points, teams: a.paired(a.goal), horde: level_of(a.horde), same: a.same, draw: a.draw } }
+
+/// Whether there are two sides.
+fn App.paired(a: App, goal: rules.Goal) -> bool { a.teams || goal is .Waves || a.board().paired(goal) }
+
+/// `ends` hears when the system or a terminal wants the game to end. Then it does so as with **Quit**, and whole.
+fn run(mut a: App, ends: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.tasks.Tasks, raylib.RL, raylib.Pixels, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, online.Guide, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { rules.Illegal, rules.BadData, NoScreen } {
+    // First, because a copy of the game with half a picture should say so and not open.
+    let art = Art.new()?
+    let settings = load_settings()
+    a.look_for_waiting()
+    a.recall_room()
+    let w = Window.open(settings)?
+    defer w.close()
+    let robot = Robot.new()
+    for _ in robot { w.under.eyes = robot_eyes() }
+    if a.home is .Some(h) && h.arrived(VERSION) { a.update = .Updated }
+    // Also without the switch when the last try went wrong, because that has to be said.
+    let look = robot.is_empty() && (settings.updates || a.home is .Some(h) && !h.said("held").is_empty())
+    let told = false
+    let kit = Kit { art, audio: Audio.open(), settings, screen: w.screen, window: (settings.width, settings.height) }
+    defer kit.audio.close()
+    defer kit.art.clear()
+    let up = online.Uplink.new()
+    defer up.close()
+    defer a.line.hang_up()
+    let battle: Option<Battle> = .None
+    let pointed: u32 = 0
+    let place: u64 = 0
+    let tour = Tour.new()
+    let trial = Trial.new()
+    let gauge = Gauge {}
+    while !raylib.RL.WindowShouldClose() && !a.quit {
+        if ends is .Some(e) && (std.sys.Signals.try_recv(e) catch { std.sys.IoError { .. } => .None }) is .Some(_) { a.quit = true }
+        // A menu may cover a match, and is still a menu. But if it is slow then, the match below may be why.
+        let covered = kit.open || kit.help || kit.paused || a.popup != .None || battle is .Some(b) && b.done()
+        let timed = kit.settings.quality == UNSET && trial.is_empty() && !covered && raylib.RL.IsWindowFocused() && (battle is .Some(b) && b.shroud <= 0.0) && kit.art.all_here()
+        if timed { gauge.begin() }
+        // Between two pictures: one that was begun for the old size would show in a corner of the new one.
+        // A robot never takes the whole screen, whatever it has clicked: that changes the screen of whoever owns the computer.
+        if !robot.is_empty() { kit.settings.mode = WINDOWED }
+        if kit.settings != w.now { w.become(kit.settings) }
+        let loading = !kit.art.all_here() || a.now - a.since < 2.0 || a.place() != 0 || a.update is .Loading { .. }
+        w.pace(a.place() != 0 && !covered || !tour.is_empty(), a.lively(battle) || !tour.is_empty(), loading, if battle is .Some(b) { [b.x, b.y, b.zoom] } else { [] }, timed || robot.any({ t => t.pair.is_empty() }))
+        w.meter.add(raylib.RL.GetFrameTime(), w.resting)
+        a.now = raylib.RL.GetTime().to_f32()
+        // Only one open game at a time touches the files of an update.
+        if !a.barred && !told {
+            told = true
+            Workshop.update(if look { .Look } else { .Tidy })
+        }
+        for t in mut tour { t.step(mut a, mut battle, mut kit) }
+        for t in mut trial { t.step(mut a, mut battle, mut kit) }
+        for t in mut robot { t.act(mut a, battle, mut kit) }
+        // Each place needs other pictures. Freed here, because the last frame was still using them.
+        if a.place() != place {
+            place = a.place()
+            kit.art.clear()
+            // The one behind the title would stand there without its pictures. A new one begins in the dark.
+            a.show.clear()
+        }
+        kit.art.receive(battle is .Some(b) && b.shroud >= 1.0)
+        raylib.RL.BeginDrawing()
+        defer raylib.RL.EndDrawing()
+        raylib.RL.ClearBackground(rgb(INK))
+        up = a.carry(move up)
+        let (was_open, was_help, was_paused) = (kit.open, kit.help, kit.paused)
+        if kit.open {
+            w.measure()
+            kit.screen = w.screen
+        }
+        let size = w.size_now()
+        if size.mode == WINDOWED {
+            kit.window = (size.width, size.height)
+            // One pulled to another size has that size, or the Size list would name the old one and do nothing when it is chosen.
+            if w.settles == 0.0 {
+                kit.settings.width = size.width
+                kit.settings.height = size.height
+                w.now.width = size.width
+                w.now.height = size.height
+            }
+        }
+        kit.keys(mut battle)
+        if a.update is .Loading { .. } | .Ready { .. } { kit.help = false }
+        let sheet = w.sheet()
+        // What lies on top takes the step back, not the screen below.
+        let asked = a.popup
+        let step = asked != .None && std.mem.take(mut kit.back)
+        provide { Lettering.Loaded(w.faces, Sheet { awake: !kit.open && !kit.help && !kit.paused && a.popup is .None, ..sheet }, w.under, w.paints) } {
+            // Nothing beneath the open card may be pointed at, but a click is meant for what the card hides. `hover_card`
+            // lifts this for the card itself, and closes it at that click.
+            Lettering.overlay(if a.hover is .Some((_, _, card)) && !pressing() { .Some(card) } else { .None })
+            a.hear_of_update()
+            a.play(mut battle, mut kit)?
+            Lettering.overlay(.None)
+        }
+        // The click that opened it is not an answer to it.
+        if asked != .None {
+            kit.back = step
+            provide { Lettering.Loaded(w.faces, Sheet { awake: !kit.open && !kit.help, ..sheet }, w.under, w.paints) } { a.ask(mut kit) }
+        }
+        if battle is .Some(b) {
+            if was_paused && kit.paused {
+                provide { Lettering.Loaded(w.faces, Sheet { awake: !was_open && !was_help, ..sheet.page() }, w.under, w.paints) } { kit.pause(b, a.line, a.kept) }
+            }
+        } else {
+            kit.paused = false
+            kit.asking = false
+        }
+        if was_help && kit.help && !kit.open {
+            provide { Lettering.Loaded(w.faces, sheet, w.under, w.paints) } { kit.pages(a.book) }
+        }
+        if was_open && kit.open {
+            provide { Lettering.Loaded(w.faces, sheet.page(), w.under, w.paints) } { kit.options() }
+        }
+        if was_open && !kit.open { kit.notice = kit.settings.store() }
+        if kit.settings.counter {
+            provide { Lettering.Loaded(w.faces, sheet, w.under, w.paints) } { w.meter.show() }
+        }
+        let piece = w.under.take()
+        if piece & CLICK != 0 { kit.audio.play("ui-click", 0.0) } else if piece != 0 && piece != pointed { kit.audio.play("ui-hover", 0.0) }
+        pointed = piece & (CLICK - 1)
+        kit.audio.step(a.tune(battle), kit.settings, raylib.RL.GetFrameTime())
+        for t in mut tour { t.note() }
+        for t in mut trial { t.note() }
+        for t in mut robot { t.note(mut a, kit, w.under) }
+        if timed && gauge.end() is .Some(q) {
+            kit.settings.quality = q
+            kit.notice = kit.settings.store()
+        }
+    }
+    // The last order may still be missing in the file.
+    a.pen.again = 0
+    a.remember()
+    let _ = w.size_now().store()
+}
+
+/// Esc takes one step back. In a match with nothing to take back it opens the menu.
+fn Kit.keys(mut k: Kit, mut battle: Option<Battle>) needs { raylib.RL } {
+    if raylib.RL.IsKeyPressed(raylib.KEY_F11) || changes_window() {
+        k.settings.mode = if k.settings.mode == WINDOWED { BORDERLESS } else { WINDOWED }
+        k.settings.fit_screen(k.screen, k.window)
+        k.notice = ""
+    }
+    if raylib.RL.IsKeyPressed(raylib.KEY_F1) && !k.open { k.help = !k.help }
+    k.back = false
+    if !raylib.RL.IsKeyPressed(raylib.KEY_ESCAPE) { return }
+    if k.help { return k.help = false }
+    if k.asking && !k.open { return k.asking = false }
+    if k.paused && !k.open { return k.paused = false }
+    if !k.open && battle is .None { return k.back = true }
+    if !k.open && std.mem.take(mut battle) is .Some(b) {
+        let stepped = b.step_back()
+        battle = .Some(move b)
+        if stepped { return }
+        return k.paused = true
+    }
+    // An open list or a half-typed number goes first.
+    if k.form.open >= 0 || k.form.typing { return k.form = PictureForm { row: k.form.row, keys: k.form.keys } }
+    k.open = false
+}
+
+/// The music for what is on the screen.
+fn App.tune(a: App, battle: Option<Battle>) -> str {
+    match a.screen {
+        .Boxes => if a.opened is .Some(_) { "box-opening" } else { "collection" }
+        .Collection | .Draft | .Armies => "collection"
+        .After => if !a.after.is_empty() && a.after[0].won() { "victory" } else { "defeat" }
+        .Battle => {
+            let .Some(b) = battle else { return "battle" }
+            if b.done() { if b.m.winner == .Some(b.team()) { "victory" } else { "defeat" } } else if b.m.round >= b.m.last_round() - 2 { "last-rounds" } else { "battle" }
+        }
+        .Watch => "battle"
+        _ => "title"
+    }
+}
+
+/// What is played or shown, as a number: the menus, a match, an old one, or the lessons, which share a field.
+fn App.place(a: App) -> u64 { match a.screen { .Battle => 1, .Watch => 2, .Lesson => 3, _ => 0 } }
+
+/// Whether something moves that needs every frame. Menus only have sparks and a dim battle behind them.
+fn App.lively(a: App, battle: Option<Battle>) -> bool {
+    match a.screen {
+        .Battle => if battle is .Some(b) { !b.stage.still() || b.shroud > 0.0 } else { true }
+        .Boxes | .Watch | .Lesson => true
+        _ => false
+    }
+}
+
+/// One frame of the screen that is showing.
+fn App.play(mut a: App, mut battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+    if !(a.screen is .Battle) && !a.line.alone() {
+        if a.gather()? is .Some(b) {
+            // Its first frame is the next one, when the pictures of the place before are gone.
+            return a.enter(b, mut battle)
+        }
+    }
+    // A match that begins or a line that breaks takes us away from recruiting in the middle of a scene.
+    if !(a.screen is .Boxes) && a.opened is .Some(_) {
+        a.no_scene(mut kit)
+        a.opened = .None
+    }
+    let trouble = kit.art.trouble()
+    if !trouble.is_empty() { a.notice = trouble.clone() }
+    a.fresh_units()
+    defer tooltip(std.mem.take(mut a.tip), 0, Lettering.sheet().w)
+    defer a.dwell.close()
+    match a.screen {
+        .Starter => a.starter(mut kit)
+        .Name => a.naming(mut kit)
+        .Menu => a.menu(mut kit)
+        .Play => a.play_screen(mut kit)
+        .Armies | .Draft => a.army_screen(mut kit)
+        .Collection => a.collection(mut kit)
+        .Boxes => a.boxes(mut kit)
+        .Join => a.join(mut kit)
+        .Lobby => {
+            if a.lobby(mut kit) is .Some(b) { a.enter(b, mut battle) }
+        }
+        .After => a.after_screen(mut kit)
+        .Lesson => a.lesson_screen(mut kit)?
+        .Past => a.past_screen(mut kit)
+        .Watch => a.watch_screen(mut kit)?
+        .Battle => {
+            let .Some(b) = std.mem.take(mut battle) else {
+                a.go(.Menu)
+                return
+            }
+            if std.mem.take(mut kit.later) {
+                if a.put_by() { return }
+                b.say("This match can't be saved now, so it can't wait")
+            }
+            let leave = b.frame(a.book, mut a.line, mut kit)?
+            if !trouble.is_empty() { b.say(trouble) }
+            if !a.trouble.is_empty() { b.say(std.mem.take(mut a.trouble)) }
+            leave = b.goes(mut a.line, leave, a.now)
+            if a.settle(mut b, leave) { kit.audio.play("coins", 0.0) }
+            for n in std.mem.take(mut b.stage.noises) { kit.audio.play(n.name, (n.x - b.x) / b.m.board.w.to_f32() * 2.0 * b.zoom) }
+            if leave {
+                // Whoever gives up alone sees the result too: nobody else is still at it.
+                let alone = !a.line.table.is_empty() && !a.line.table[0].online()
+                let over = b.m.over || a.line.lost() is .Some(_) || b.beaten(a.line) || alone
+                if over { a.after = [b.look_back(a.book, a.line, a.points)] }
+                // After a match with friends everybody is back in the room, so the line stays. A host who ends one
+                // takes everybody there at once.
+                let ended = !over && a.end_for_all()
+                // So does a guest who goes before the end: they wait there for the others.
+                if a.line.stays(b.m.over) { a.line.sit_out(b.m.over) } else if !ended { a.part() }
+                a.go(if ended { .Lobby } else if over { .After } else if a.line.stays(b.m.over) { .Join } else { .Menu })
+            } else {
+                battle = .Some(move b)
+            }
+        }
+    }
+}
+
+/// Pays for a match that is over or that the player leaves, and writes it down, both once. True if there were coins.
+fn App.settle(mut a: App, mut b: Battle, leave: bool) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    // A guest's match is only whole with the host's record. The last moves may still be on their way across the screen,
+    // but whoever closes the game now has played it.
+    let whole = b.m.over && (a.line.guest.is_empty() || a.line.guest[0].record is .Some(_)) || a.line.lost() is .Some(_)
+    // First, so a crash in between doesn't bring the match back to be paid twice.
+    if whole || leave { a.unkeep() }
+    let prize = b.reward(a.line, a.points, leave)
+    let problem = a.earn(prize)
+    if !problem.is_empty() { b.say(problem) }
+    if !b.noted && (whole || leave) {
+        b.noted = true
+        a.write_down(b)
+    }
+    prize > 0
+}
+
+/// Adds coins to the collection and saves it. Returns what went wrong, if anything did.
+fn App.earn(mut a: App, coins: i32) -> str needs { std.sys.Env, std.sys.Fs } {
+    if coins <= 0 { return "" }
+    a.fresh()
+    a.mine.coins += coins
+    store(a.mine)
+}
+
+/// What lies over the screen. Esc closes it.
+fn App.ask(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let done = match a.popup {
+        .Gifts => if a.screen is .Collection { a.browse.gifts() } else { a.find.gifts() }
+        .Compare => a.compare(mut kit)
+        .Trade => a.ask_trade(mut kit)
+        .Discard => a.ask_discard()
+        .Delete => a.ask_delete()
+        .Teach => a.ask_teach()
+        .Squads => a.ask_squads()
+        .Server => a.ask_server()
+        .Replace => a.ask_replace()
+        .Update => a.ask_update(mut kit)
+        .Enlist => a.ask_enlist()
+        .None => true
+    }
+    if !done && !std.mem.take(mut kit.back) { return }
+    if a.popup is .Compare { a.pinned = .None }
+    // Whatever the answer was, the player was on the way out.
+    if a.popup is .Enlist { a.leave_boxes(mut kit) }
+    a.popup = .None
+}
+
+/// Goes to a match.
+fn App.enter(mut a: App, move b: Battle, mut battle: Option<Battle>) needs { std.sys.Env, std.sys.Fs } {
+    a.show.clear()
+    a.keep_last_army()
+    let fight = move b
+    // Squads drawn for everyone are nobody's own.
+    if !a.same {
+        a.call_roll()
+        fight.roll = a.roll.clone()
+    }
+    battle = .Some(move fight)
+    // The next code would be typed behind this one.
+    a.code = ""
+    a.go(.Battle)
+}
+
+pub fn main() -> u8 {
+    // The robot of `robot.blood` plays with a save of its own. In an ordinary game the second layer changes nothing.
+    provide { std.sys.Host, raylib.RL, raylib.Pixels, std.tasks.PoolTasks } { provide { std.sys.Env.Overlay(robot_env()) } {
+        try {
+            raylib.RL.FewHeaps()
+            go_home()
+            // Before the data is read: a game that can't read it says so and stops.
+            let said = last_words()
+            let home = update_home()
+            // Before the data is read, because it may still be that of the version before.
+            let hold = if home is .Some(h) { h.hold(.Shared) } else { -1 }
+            if home is .Some(h) && !h.settle(VERSION) { home = .None }
+            let a = load()?
+            if !said.is_empty() { a.notice = "${a.notice} $said".trim() }
+            a.home = home.clone()
+            a.hold = hold
+            let bench = Bench.new()
+            defer bench.release()
+            // Before the workers start, so that none of them is ended by it.
+            let ends: Option<std.sys.SignalWatcher> = try { Option.Some(std.sys.Signals.open([.Int, .Term, .Hup])?) } catch { std.sys.IoError { .. } => .None }
+            let wrong = scope {
+                let cutters = [fork { bench.cutter() } for _ in 0..8]
+                let three = fork { bench.thinker() }
+                let four = fork { bench.scout() }
+                let five = fork { bench.herald(home) }
+                let wrong = provide { Workshop.Open(bench), online.Guide.Open(bench) } {
+                    try { run(mut a, ends)?; "" } catch {
+                        rules.Illegal { why } => "a computer player broke the rules: $why"
+                        rules.BadData { file, why, .. } => "$file: $why"
+                        NoScreen {} => "OathBlood can't open its window. Is the screen on?"
+                    }
+                }
+                bench.close()
+                for c in move cutters { std.tasks.Task.join_ok(move c) }
+                std.tasks.Task.join_ok(move three)
+                std.tasks.Task.join_ok(move four)
+                std.tasks.Task.join_ok(move five)
+                wrong
+            }
+            if move ends is .Some(e) { try { std.sys.Signals.close(move e)? } catch { std.sys.IoError { .. } => {} } }
+            if !wrong.is_empty() {
+                std.sys.Stdio.eprintln(wrong)
+                return 1
+            }
+            if !a.restart.is_empty() && home is .Some(h) {
+                a.unlock()
+                h.hand_over(a.restart, a.hold, OPENS_WITHIN)
+            }
+            0
+        } catch {
+            rules.BadData { file, line, why } => { std.sys.Stdio.eprintln("$file line $line: $why"); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("can't read $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a data file is not text"); 1 }
+        }
+    } }
+}
+
+test "the game finds its data beside itself, above itself and in a Mac app" {
+    provide { std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("home")?.keep()
+        for (program, data, way) in [("beside", "beside", "."), ("repo/build", "repo", ".."), ("Blood.app/Contents/MacOS", "Blood.app/Contents/Resources", "../Resources")] {
+            std.sys.Fs.make_dir_all("$base/$program")?
+            assert home_from("$base/$program") == "."
+            assert !has_data("$base/$data")
+            std.sys.Fs.make_dir_all("$base/$data/data")?
+            std.sys.Fs.write("$base/$data/data/units.txt", [])?
+            assert home_from("$base/$program") == way
+        }
+    }
+}

@@ -1,0 +1,99 @@
+namespace rules
+
+/// Something small for the points no squad fits into. An army has each once at most, and once the match starts
+/// everyone sees who has what.
+pub struct Extra { pub name: str, pub help: str, pub cost: i32 }
+
+/// An army's extras are a number with one bit for each of these, the first in the lowest. From bit `OATH_AT` on stands
+/// which oath the army chose, see `chose`.
+pub const EXTRAS: [Extra; 5] = [
+    Extra { name: "Lucky charm", help: "Your first three attacks (not skills) have the best luck.", cost: 5 }
+    Extra { name: "Scout's report", help: "You see the whole map while you place your squads and in round 1.", cost: 5 }
+    Extra { name: "Spare shields", help: "Your most expensive squad soaks up 30 damage before its health.", cost: 10 }
+    Extra { name: "Early oath", help: "Your blood bowl starts a quarter full.", cost: 15 }
+    Extra { name: "Banner", help: "Your most expensive squad and friends within 3 tiles hit 10% harder.", cost: 20 }
+]
+pub const EXTRA_CHARM: u32 = 1 << 0
+pub const EXTRA_SCOUT: u32 = 1 << 1
+pub const EXTRA_SHIELDS: u32 = 1 << 2
+pub const EXTRA_OATH: u32 = 1 << 3
+pub const EXTRA_BANNER: u32 = 1 << 4
+
+/// The most all extras of an army may cost. Less than any squad, so they never stand in for one.
+pub const EXTRAS_MOST: i32 = 40
+const CHARMED: i32 = 3
+const SPARE: i32 = 30
+const EARLY: i32 = 4
+
+/// Whether an army has extra `n` of `EXTRAS`.
+pub fn has_extra(extras: u32, n: u64) -> bool { (extras >> n.to_u32()) & 1 == 1 }
+
+pub fn extras_cost(extras: u32) -> i32 {
+    let sum: i32 = 0
+    for n in 0..EXTRAS.len() { if has_extra(extras, n) { sum += EXTRAS[n].cost } }
+    sum
+}
+
+/// Why an army can't have these extras, for the player to read. Its squads are checked elsewhere.
+pub fn extras_wrong(book: Book, army: Vec<u64>, extras: u32, points: i32) -> Option<str> {
+    let oath = extras >> OATH_AT
+    if extras % (1 << OATH_AT) >> EXTRAS.len().to_u32() != 0 || oath > OATHS.len().to_u32() { return .Some("This game doesn't know one of these extras.") }
+    if chosen(extras) is .Some(o) && !oaths_of(book, army).contains(o) { return .Some("Too little of this army belongs to the faction of its oath.") }
+    if extras_cost(extras) > EXTRAS_MOST { return .Some("Extras may cost $EXTRAS_MOST points together.") }
+    let left = points
+    for u in army { left -= book.units[u].stats.cost }
+    if extras_cost(extras) > left { return .Some("The extras cost ${extras_cost(extras)} points, and $left are left.") }
+    .None
+}
+
+/// Spends the points an army has left as a computer player does: the most expensive extras that fit.
+pub fn fill_up(book: Book, army: Vec<u64>, points: i32) -> u32 {
+    let left = points
+    for u in army { left -= book.units[u].stats.cost }
+    left = std.num.min(left, EXTRAS_MOST)
+    let extras: u32 = 0
+    for k in 0..EXTRAS.len() {
+        let n = EXTRAS.len() - 1 - k
+        if EXTRAS[n].cost <= left {
+            left -= EXTRAS[n].cost
+            extras = extras | (1u32 << n.to_u32())
+        }
+    }
+    extras
+}
+
+/// What a computer player buys. An easy one leaves its last points alone.
+pub fn rival_extras(book: Book, army: Vec<u64>, points: i32, level: Level) -> u32 { if level is .Easy { 0 } else { fill_up(book, army, points) } }
+
+/// Which squad of an army carries its shields and its banner, as a position in the army: the most expensive, and of
+/// several the first.
+pub fn carrier(book: Book, army: Vec<u64>) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..army.len() {
+        if best is .None || best is .Some(b) && book.units[army[i]].stats.cost > book.units[army[b]].stats.cost { best = .Some(i) }
+    }
+    best
+}
+
+/// Whether a team sees the whole map now. Squads that hide still do.
+fn Match.scouts(m: Match, team: u64) -> bool {
+    m.round == 1 && m.players.find_index({ p => p.team == team && p.playing && p.extras & EXTRA_SCOUT != 0 }) is .Some(_)
+}
+
+/// Whether a squad makes those around it hit harder.
+fn Match.leads(m: Match, players: Vec<Player>, i: u64, s: Squad) -> bool {
+    m.stats[s.kind].has(LEADER) || players[s.owner].extras & EXTRA_BANNER != 0 && players[s.owner].carrier == .Some(i)
+}
+
+/// Gives a player who has just been deployed what the extras of their army bring.
+fn Match.equip(mut m: Match, player: u64, extras: u32, kind: Option<u64>) {
+    // Which oath they chose is for nobody else to know yet.
+    m.players[player].extras = extras % (1 << OATH_AT)
+    if extras & EXTRA_CHARM != 0 { m.players[player].charms = CHARMED }
+    if extras & EXTRA_OATH != 0 { m.players[player].bowl = m.bowl_size(player) / EARLY }
+    let .Some(k) = kind else { return }
+    let .Some(i) = m.squads.find_index({ s => s.owner == player && s.kind == k && s.hp > 0 }) else { return }
+    m.players[player].carrier = .Some(i)
+    if extras & EXTRA_SHIELDS != 0 { m.squads[i].shield += SPARE }
+    if extras & EXTRA_BANNER != 0 && !m.stats[k].has(LEADER) { m.leaders.push(i) }
+}

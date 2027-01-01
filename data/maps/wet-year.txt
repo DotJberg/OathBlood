@@ -1,0 +1,46 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .56 .62 .68 sun .03 .03 .03 long .3 haze .60 .68 .72 thick .06 lamps .8 water .1 rain 1
+name: The Wet Year
+points: 750 1000
+mode: shrines
+mode: rout
+land: sporelings
+start: 0 0 7 7 2 2
+start: 22 0 7 7 26 2
+start: 22 22 7 7 26 26
+start: 0 22 7 7 2 26
+story: After the seal broke it rained for a year. Fields drowned, bread went green and everybody who could walk moved away. The sporelings still call it the good year.
+event: 5 m 9 9 2 2 The rain doesn't stop. Meadows turn to marsh.
+event: 5 m 18 9 2 2 The rain doesn't stop. Meadows turn to marsh.
+event: 5 m 18 18 2 2 The rain doesn't stop. Meadows turn to marsh.
+event: 5 m 9 18 2 2 The rain doesn't stop. Meadows turn to marsh.
+map:
+.......f...mm......f.TT......
+......ff..mmm.11.c...TT......
+..==...f...m..11w.........=..
+...==.....w.......-mm....==..
+....==..TT....p..~~mm...==...
+.....==.TT..=..f-~mm..c==....
+TT...c===.===S.f~-....==...f.
+TT......===..f.~~.....=...fff
+...mm...f.==ff....w.f==TT....
+f..mmm.....==..TT....=.TT....
+...-~m..w..p==.TT...===..w.m.
+.c..~~-......=m...p==.=...mmm
+..w..-~~.TT..mm...==f.==...mm
+.11..ff~.TT...m.m==.ffS......
+.11.p......mmmSmmm......p.11.
+......Sff.==m.m...TT.~ff..11.
+mm...==.f==...mm..TT.~~-..w..
+mmm...=.==p...m=......-~~..c.
+.m.w..===...TT.==p..w..m~-...
+....TT.=....TT..==.....mmm..f
+....TT==f.w....ff==.f...mm...
+fff...=.....~~.f..===......TT
+.f...==....-~f.S===.===c...TT
+....==c..mm~-f..=..TT.==.....
+...==...mm~~..p....TT..==....
+..==....mm-.......w.....==...
+..=.........w11..m...f...==..
+......TT...c.11.mmm..ff......
+......TT.f......mm...f.......

@@ -1,0 +1,32 @@
+# 2 players. The second half is a turned copy of the first, with other plants and walls.
+# mood: sky .48 .49 .56 sun .12 .10 .08 long .30 lamps 2
+name: Rat Market
+points: 1000
+mode: shrines
+mode: base
+land: gnawers
+start: 0 1 7 9 1 5
+start: 16 11 7 9 21 15
+story: Under the old capital the gnawers kept a market where you could buy back what they had stolen the day before. The prices were fair. The peace needed it more than it needed kings.
+map:
+.r.....#c#.....c.....r.
+.......#.....#11...11r.
+..=====#.cc..#11.==11..
+..11..==.....c.===.11..
+..11..#=..p..===..r#...
+...w..#==.Sc.=..p...S..
+....oooc=...w=c#..22#..
+.....oo#=.w..=....22#..
+.cw.222.===..==..c.....
+.c..222...=p..=.w......
+....#.w.cc=S=cc.w.#....
+......w.=..p=...222..c.
+.....c..==..===.222.wc.
+..#22....=..w.=#oo.....
+..#22..#c=w...=cooo....
+..S...p..=.cS.==#..w...
+...#r..===..p..=#..11..
+..11.===.c.....==..11..
+..11==.11#..cc.#=====..
+.r11...11#.....#.......
+.r.....c.....#c#.....r.

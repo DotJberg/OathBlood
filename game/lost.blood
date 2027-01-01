@@ -1,0 +1,497 @@
+namespace game
+
+// Enemies that went out of sight: a question mark stays where the player lost them, until their side has played all its
+// squads in the next round or somebody has a look. It only knows what the player saw, so it says nothing about where they are now.
+
+/// `was` is the squad as the player last saw it, at the first place where they no longer did.
+@derive(Copy)
+struct Lost { squad: u64, was: rules.Squad, round: i32, since: f32 }
+
+fn Stage.remember(mut s: Stage, m: rules.Match, i: u64, team: u64) {
+    let a = s.actors[i].clone()
+    if a.hp <= 0 || m.over || m.players[a.owner].team == team || !m.players[a.owner].playing { return }
+    let was = rules.Squad { kind: a.kind, owner: a.owner, at: a.at, hp: a.hp }
+    // Gone from plain view: smoke hides it.
+    if m.would_see(team, was) { was.effects = rules.VEILED }
+    if !m.would_see(team, was) { s.lost.push(Lost { squad: i, was, round: m.round, since: s.now }) }
+}
+
+/// Whether the squad has had its turn since. Which one the enemy plays nobody is told, so the mark stays until all of
+/// theirs have played in the next round.
+fn Lost.had_turn(l: Lost, m: rules.Match) -> bool {
+    m.round > l.round + 1 || m.round == l.round + 1 && !m.over && m.goes_left(l.was.owner) == 0
+}
+
+/// A fight the team heard. `dark` is whether the place was out of sight.
+@derive(Copy)
+struct Din { at: rules.Spot, round: i32, dark: bool, since: f32 }
+
+fn Stage.hark(mut s: Stage, m: rules.Match, team: u64, at: rules.Spot, round: i32) {
+    let (x, y) = home(at)
+    s.din.retain { d => d.at != at }
+    s.din.push(Din { at, round, dark: !m.sees_tile(team, at.x, at.y), since: s.now })
+    s.say("You hear a fight")
+    s.noise(0.0, "fight-far", x)
+    s.focus = .Some((x, y))
+    s.busy = s.now + 0.5
+}
+
+/// Drops the marks that are out of date.
+fn Stage.forget(mut s: Stage, m: rules.Match, team: u64) {
+    // Heard sounds stay for the rest of the round and the next one, or until somebody has a look there.
+    if !s.din.is_empty() { s.din = [d for d in s.din if !m.over && team != rules.EVERYONE && (m.round == d.round || m.round == d.round + 1) && !(d.dark && m.sees_tile(team, d.at.x, d.at.y))] }
+    if s.lost.is_empty() { return }
+    let quiet = s.still()
+    s.lost = [l for l in s.lost if !m.over && !s.actors[l.squad].known && m.players[l.was.owner].playing && !l.had_turn(m) && !(quiet && (m.would_see(team, l.was) || m.squads[l.squad].hp > 0 && m.sees(team, l.squad) || taken(m, team, l.was.at)))]
+}
+
+/// Whether the team sees somebody stand there, such as a shooter in a wood it can't look into. Then nobody else does.
+fn taken(m: rules.Match, team: u64, at: rules.Spot) -> bool {
+    let i = m.squad_at(at) ?? return false
+    m.sees(team, i)
+}
+
+/// The marks, one for each tile. Several squads that went the same way show as several question marks.
+fn Battle.draw_lost(b: Battle, c: Camera, small: bool) needs { raylib.RL, Lettering } {
+    let k = Lettering.sheet().scale
+    for i in 0..b.stage.lost.len() {
+        let l = b.stage.lost[i]
+        let here = [j for j in 0..b.stage.lost.len() if b.stage.lost[j].was.at.x == l.was.at.x && b.stage.lost[j].was.at.y == l.was.at.y]
+        if here[0] != i { continue }
+        let words = if here.len() == 1 { "?" } else if here.len() == 2 { "??" } else { "???" }
+        let clear = std.f32.min((b.stage.now - l.since) * 3.0, 1.0) * (0.85 + 0.15 * std.f32.sin(b.stage.now * 3.0))
+        // The cold seal of whose it was, where its badge would be.
+        let (x, y) = home(l.was.at)
+        let p = if small { c.at(x, l.was.at.y.to_f32() + 0.5) } else { c.at(x - 0.36, y + 0.25) }
+        let r = if small { 9.0 * k } else { std.f32.max(0.55 * c.seal(), 9.0 * k) }
+        snip(badge_from(b.side(l.was.owner), 1), around(p, 1.1 * r), glass(0xffffff, clear))
+        etched(words, p.x, p.y, r * if words.len() == 1 { 1.5 } else if words.len() == 2 { 1.2 } else { 0.9 }, clear)
+    }
+}
+
+/// Crossed swords with rings of sound around them, on no badge: nobody knows whose they are.
+fn Battle.draw_din(b: Battle, c: Camera, small: bool) needs { raylib.RL, Lettering } {
+    let k = Lettering.sheet().scale
+    for d in b.stage.din {
+        let p = c.at(d.at.x.to_f32() + 0.5, d.at.y.to_f32() + 0.5)
+        let r = if small { 6.0 * k } else { std.f32.max(0.24 * c.tile, 9.0 * k) }
+        // Loud at first, then a slow pulse.
+        let age = b.stage.now - d.since
+        for n in 0..2 {
+            let far = std.f32.fract(age * (if age < 3.0 { 0.9 } else { 0.3 }) + n.to_f32() * 0.5)
+            let out = r * (1.0 + 0.95 * far)
+            let clear = 1.0 - far
+            raylib.RL.DrawRing(p, out - 1.5 * k, out + 2.0 * k, 0.0, 360.0, 40, tint(0x120c06, (150.0 * clear).to_u8()))
+            raylib.RL.DrawRing(p, out - 0.5 * k, out + k, 0.0, 360.0, 40, glass(0xffd79a, clear))
+        }
+        let sheet = Lettering.paints().sheet
+        for (grow, hex) in [(1.18f32, 0x120c06u32), (1.0, 0xffd79a)] {
+            raylib.RL.DrawTexturePro(sheet, icon_from(I_SWORDS), rect(p.x - r * grow, p.y - r * grow, 2.0 * r * grow, 2.0 * r * grow), point(0.0, 0.0), 0.0, rgb(hex))
+        }
+    }
+}
+
+test "question marks stand where enemies went out of sight, for a round, the same for host and guest" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let army: Vec<u64> = [u for u in 0..book.units.len() if u % 11 == 0]
+        let m = rules.Match.new(board, book, rules.Setup { armies: [army.clone(), army], teams: [0, 1], seed: 4 })
+        let g = rules.Match.new(board, book, rules.Setup { armies: [[], []], teams: [0, 1], seed: 0 })
+        let bots = [rules.Bot.new(m, 4 + p, .Normal) for p in 0..2u64]
+        let (host, guest) = (Stage.new(m, ["You", "They"]), Stage.new(g, ["You", "They"]))
+        let (marks, walked) = (0i32, 0i32)
+        for n in 0..240i32 {
+            if m.over { break }
+            bots[m.turn].play(mut m)?
+            g.show(m.view_for(0, board))?
+            let _ = host.absorb(mut m, book, 0, [])
+            let _ = guest.absorb(mut g, book, 0, [])
+            if n % 5 == 0 { host.skip(m, book, 0) }
+            while !host.still() { host.play(m, book, 0, 0.05) }
+            while !guest.still() { guest.play(g, book, 0, 0.05) }
+            // The last steps of a walk go on when the next order may already come.
+            for _ in 0..10 {
+                host.play(m, book, 0, 0.05)
+                guest.play(g, book, 0, 0.05)
+            }
+            assert [(l.squad, l.was.at) for l in host.lost] == [(l.squad, l.was.at) for l in guest.lost]
+            for l in host.lost {
+                marks += 1
+                assert !m.sees(0, l.squad) && !m.would_see(0, l.was) && !taken(m, 0, l.was.at) && l.was.owner == 1
+                // It says where the player lost it, not where it is.
+                if l.was.at != m.squads[l.squad].at { walked += 1 }
+                assert m.round <= l.round + 1
+            }
+        }
+        assert marks > 20 && walked > 5
+    }
+}
+
+test "the danger under the mouse gives no hidden squad away and is gone after an order" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let book = test_book()?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0, 1, 2], [0, 1, 2]], teams: [0, 1], seed: 4 })
+        let b = Battle.new(m, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        b.placing = false
+        let _ = b.show(book)
+        b.stage.skip(b.m, book, 0)
+        // Nobody sees the other side yet, and it is all the player's side goes by.
+        assert !b.m.sees(0, 3) && b.foresight().squads[3].hp == 0
+        b.alarmed = true
+        b.danger = b.dangers()
+        assert b.danger.len() == board.tiles.len()
+        b.m.follow(.Act { squad: 0, to: b.m.squads[0].at, target: .None, way: 0 })?
+        let _ = b.show(book)
+        assert !b.alarmed && b.danger.is_empty()
+    }
+}
+
+/// The cells the picked squad could stop on after exactly this many steps.
+fn Battle.reach_cells(b: Battle, cost: i32) -> Vec<u64> {
+    let r = b.reach ?? return []
+    [c for c in r.cells if r.cost[c] == cost && b.can_go(b.picked ?? 0, b.m.board.spot(c))]
+}
+
+test "after an order the next squad is picked, and nobody once all have acted" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let book = test_book()?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0, 1, 2], [0, 1, 2]], teams: [0, 1], seed: 4 })
+        m.order = [0, 1]
+        m.turn = 0
+        let b = Battle.new(m, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        b.half = (99.0, 99.0)
+        b.placing = false
+        let line = Line {}
+        // A squad with steps left stays picked, and Tab finds those who have done nothing first.
+        b.pick(book, 1)
+        let near = [b.m.board.spot(c) for c in b.reach_cells(1)]
+        b.to = .Some(near[0])
+        b.act(book, mut line, 1, .None)
+        b.stage.skip(b.m, book, 0)
+        b.move_on(book, false)
+        assert b.picked == .Some(1) && b.m.squads[1].spent == 1 && b.unmoved() == 2 && b.ready(1)
+        b.next_squad(book)
+        // It has begun this turn, so no other can.
+        assert b.picked == .Some(1) && b.waits(book, 2) == "End the turn of your ${b.called(book, 1)} first"
+        b.give(book, mut line, .EndTurn)
+        assert b.picked is .None && b.waits(book, 2) == "Wait for your turn"
+        while !b.my_turn() { b.m.end_turn() }
+        let _ = b.show(book)
+        b.stage.skip(b.m, book, 0)
+        // When the turn comes back the next one is picked.
+        b.move_on(book, false)
+        assert b.picked is .Some(k) && k != 1 && b.onward is .None
+        b.pick(book, 2)
+        // A way drawn by hand is the one that is ordered.
+        let from = b.m.squads[2].at
+        let drawn = b.m.board.spot(b.reach_cells(1)[0])
+        b.trail = [from, drawn]
+        b.to = .Some(drawn)
+        b.act(book, mut line, 2, .None)
+        assert b.m.orders[b.m.orders.len() - 1] == rules.Order.Act { squad: 2, to: drawn, target: .None, way: rules.way_of([from, drawn]) }
+        b.stage.skip(b.m, book, 0)
+        b.give(book, mut line, .EndTurn)
+        while !b.my_turn() { b.m.end_turn() }
+        b.move_on(book, false)
+        assert b.m.squads[1].done && b.m.squads[2].done && b.picked == .Some(0)
+    }
+}
+
+test "an enemy who arrives while a squad is picked can be attacked, and their tile is no place to go" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let book = test_book()?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0, 1, 2], [0, 1, 2]], teams: [0, 1], seed: 4 })
+        let b = Battle.new(m, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        b.placing = false
+        b.pick(book, 1)
+        let near = b.m.board.spot(b.reach_cells(1)[0])
+        let far = b.m.board.spot(b.reach_cells(2)[0])
+        assert b.can_go(1, near) && b.target_at(1, near) is .None
+        // The player had chosen where to stand. Then somebody else's squad comes and stands beside the picked one.
+        b.to = .Some(near)
+        b.m.set_at(b.m.squads[3].at, -1)
+        b.m.squads[3].at = near
+        b.m.set_at(near, 3)
+        for t in 0..2u64 { b.m.relook(t) }
+        let _ = b.show(book)
+        assert b.picked == .Some(1) && b.to is .None && !b.can_go(1, near)
+        assert b.target_at(1, near) == .Some(rules.Target.Squad(3)) && b.targets.contains(near)
+        // A place that is still free stays chosen.
+        if far != near && b.can_go(1, far) {
+            b.to = .Some(far)
+            let _ = b.show(book)
+            assert b.to == .Some(far)
+        }
+        // A picked squad that fell is let go.
+        b.m.squads[1].hp = 0
+        let _ = b.show(book)
+        assert b.picked is .None
+    }
+}
+
+test "a question mark stays until all squads of its side have played in the next round" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let m = rules.Match.new(board, test_book()?, rules.Setup { armies: [[0], [0, 0]], teams: [0, 1], seed: 4 })
+        let l = Lost { squad: 1, was: rules.Squad { kind: 0, owner: 1, at: rules.Spot { x: 0, y: 0 }, hp: 1 }, round: 2, since: 0.0 }
+        m.round = 2
+        assert !l.had_turn(m)
+        // Which of the two has played nobody is told.
+        m.round = 3
+        m.squads[1].done = true
+        assert !l.had_turn(m)
+        m.squads[2].done = true
+        assert l.had_turn(m)
+        m.squads[1].done = false
+        m.round = 4
+        assert l.had_turn(m)
+    }
+}
+
+test "a fight out of sight shows and sounds only to whoever has keen ears near it, the same for host and guest" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let foot = book.find("footmen") ?? 0
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        for t in mut board.tiles { t = rules.Tile { ground: .Plain } }
+        // A wall keeps the listener from seeing them.
+        for y in 0..board.h { board.tiles[board.tile_index(5, y)] = rules.Tile { ground: .Rocks } }
+        for (listener, hears) in [("harekin", true), ("footmen", false)] {
+            let m = rules.Match.new(board, book, rules.Setup { armies: [[foot], [foot], [book.find(listener) ?? 0]], teams: [0, 1, 2], seed: 4 })
+            for q in m.squads { m.set_at(q.at, -1) }
+            for (i, x) in [(0u64, 1i32), (1, 2), (2, 8)] {
+                m.squads[i].at = rules.Spot { x, y: 3 }
+                m.set_at(m.squads[i].at, i.to_i32())
+            }
+            for t in 0..3u64 { m.relook(t) }
+            while m.turn != 0 { m.follow(.EndTurn)? }
+            m.events.clear()
+            m.follow(.Act { squad: 0, to: m.squads[0].at, target: .Some(.Squad(1)), way: 0 })?
+            let g = rules.Match.new(board, book, rules.Setup { armies: [[], [], []], teams: [0, 1, 2], seed: 0 })
+            g.show(std.json.decode<rules.View>(std.json.encode(m.view_for(2, board)))?)?
+            // A replay that hides nothing shows the fight itself.
+            let (all, open) = (m.clone(), Stage.new(m, ["Ada", "Ben", "You"]))
+            assert open.absorb(mut all, book, rules.EVERYONE, []) && !open.queue.any({ c => c is .Hark { .. } }) && open.queue.any({ c => c is .Blow { .. } })
+            let both = [m.clone(), g.clone()]
+            for now in mut both {
+                let s = Stage.new(now, ["Ada", "Ben", "You"])
+                assert s.absorb(mut now, book, 2, []) == hears
+                s.skip(now, book, 2)
+                assert [l.0.clone() for l in s.log] == (if hears { ["You hear a fight"] } else { Vec<str>.new() })
+                assert [n.name.clone() for n in s.noises] == (if hears { ["fight-far"] } else { Vec<str>.new() })
+                assert [d.at for d in s.din] == (if hears { [rules.Spot { x: 2, y: 3 }] } else { Vec<rules.Spot>.new() })
+                assert !s.actors[0].seen && !s.actors[1].seen && s.lost.is_empty() && s.pops.is_empty()
+                // It stays for the next round and goes with the one after, or when somebody looks.
+                now.round += 1
+                s.forget(now, 2)
+                assert s.din.len() == (if hears { 1u64 } else { 0 })
+                let far = s.din.clone()
+                now.round += 1
+                s.forget(now, 2)
+                assert s.din.is_empty()
+                now.round -= 1
+                s.din = far
+                now.squads[2].at = rules.Spot { x: 3, y: 4 }
+                now.relook(2)
+                s.forget(now, 2)
+                assert s.din.is_empty()
+            }
+        }
+    }
+}
+
+/// What `Battle.give` and `Battle.act` do on a guest's computer: the order goes to the host, and nothing changes yet.
+fn Battle.asked_as_guest(mut b: Battle, i: u64) {
+    b.drop_choice()
+    b.ending = false
+    b.onward = .Some(i)
+}
+
+test "a guest's squad is picked again with the reach of where it stands" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let book = test_book()?
+        let host = rules.Match.new(board, book, rules.Setup { armies: [[0, 1, 2], [0, 1, 2]], teams: [0, 1], seed: 4 })
+        // In the first round the squad would have no steps left after two pieces.
+        host.round = 2
+        let g = rules.Match.new(board, book, rules.Setup { armies: [[], []], teams: [0, 1], seed: 0 })
+        let b = Battle.new(g, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        b.placing = false
+        b.m.show(host.view_for(0, board))?
+        let _ = b.show(book)
+        b.stage.skip(b.m, book, 0)
+        assert b.my_turn()
+        // The first piece: one step. The squad is picked again only when the host's answer is there.
+        b.pick(book, 1)
+        let first = b.m.board.spot(b.reach_cells(1)[0])
+        b.asked_as_guest(1)
+        b.move_on(book, true)
+        assert b.picked is .None && b.onward == .Some(1)
+        host.follow(.Act { squad: 1, to: first, target: .None, way: 0 })?
+        b.m.show(host.view_for(0, board))?
+        host.events.clear()
+        let _ = b.show(book)
+        b.stage.skip(b.m, book, 0)
+        b.move_on(book, false)
+        let r = b.reach ?? return
+        assert b.picked == .Some(1) && r.cells[0] == b.m.board.cell(first) && b.m.squads[1].spent == 1
+        // The second piece: the same again.
+        let second = b.m.board.spot(b.reach_cells(1)[0])
+        assert second != first
+        b.asked_as_guest(1)
+        // The same frame, before the host has answered.
+        b.move_on(book, true)
+        host.follow(.Act { squad: 1, to: second, target: .None, way: 0 })?
+        b.m.show(host.view_for(0, board))?
+        let _ = b.show(book)
+        b.stage.skip(b.m, book, 0)
+        b.move_on(book, false)
+        assert b.m.squads[1].at == second
+        let now = b.reach ?? return
+        assert b.picked == .Some(1) && now.cells[0] == b.m.board.cell(second)
+    }
+}
+
+test "a squad without steps is offered again while it can hit a wall or use a skill on the ground" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = lesson_battle(book, 5)?
+        // The footmen walk up to the tower and have no steps left.
+        b.m.act(1, rules.Spot { x: 13, y: 3 }, .None)?
+        b.m.squads[1].spent = b.m.moves_of(1)
+        assert b.m.steps_left(1, b.m.known_to(0)) == 0 && b.ready(1)
+        // In the open they have nothing left to do, but engineers could still raise a wall.
+        let open = lesson_battle(book, 5)?
+        open.m.act(1, rules.Spot { x: 11, y: 5 }, .None)?
+        open.m.squads[1].spent = open.m.moves_of(1)
+        assert !open.ready(1)
+        open.m.squads[1].kind = book.find("engineers") ?? 0
+        open.m.squads[1].spent = open.m.moves_of(1)
+        assert open.ready(1)
+        open.m.squads[1].wait = 1
+        assert !open.ready(1)
+    }
+}
+
+test "whoever is left to play and who can attack are known, and the end of one squad's go doesn't ask" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        // The third lesson: archers, and goblin bows in sight.
+        let b = lesson_battle(book, 2)?
+        b.stage.now = 9.0
+        let line = Line {}
+        let _ = b.show(book)
+        assert b.left == [0] && b.armed == [0] && b.is_left(0) && !b.is_left(1)
+        b.give(book, mut line, .Act { squad: 0, to: rules.Spot { x: 2, y: 6 }, target: .None, way: 0 })
+        assert b.m.squads[0].spent == 1 && b.unmoved() == 0 && b.close_words(book).1.ends_with("can still attack") && b.m.turn == 0
+        b.stage.now += 9.0
+        b.age += 9.0
+        b.stage.skip(b.m, book, 0)
+        // The end of one squad's turn is no surprise: it had its orders.
+        b.end_turn(book, mut line)
+        assert !b.ending && b.m.turn == 1
+        let shot = lesson_battle(book, 2)?
+        shot.give(book, mut line, .Act { squad: 0, to: rules.Spot { x: 2, y: 6 }, target: .Some(.Squad(1)), way: 0 })
+        // Who has struck and kept steps can still move, and the words, the edge and Tab all say so.
+        assert !shot.m.squads[0].done && shot.close_words(book).1.ends_with("can still move") && shot.is_left(0) && !shot.is_left(1) && shot.ready(0)
+        let idle = lesson_battle(book, 0)?
+        idle.stage.now = 9.0
+        let _ = idle.show(book)
+        assert idle.left == [0] && idle.armed.is_empty() && idle.is_left(0)
+        // While a place for the oath is chosen the button is grey, and its keys do nothing.
+        idle.age = 9.0
+        idle.take_up(0)
+        idle.swearing = true
+        idle.end_turn(book, mut line)
+        assert idle.m.turn == 0
+        idle.swearing = false
+        idle.end_turn(book, mut line)
+        assert idle.m.turn == 1
+    }
+}
+
+test "between two people a guest's small map shows the other army only by a scout's report: squads in round 1, question marks after that" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        for extras in [0u32, rules.EXTRA_SCOUT] {
+            let army: Vec<u64> = [0, 1, 2, 3]
+            let host = rules.Match.new(board, book, rules.Setup { armies: [army.clone(), army.clone()], extras: [0, extras], teams: [0, 1], seed: 4, people: [0, 1] })
+            let g = Battle.new(rules.Match.new(board, book, rules.Setup { armies: [[], []], teams: [0, 1], seed: 0 }), 1, ["Ann", "Ben"], mut std.rand.seeded(1))
+            // Placing, and the first four rounds, in which nobody comes near.
+            for step in 0..5 {
+                if step > 1 {
+                    let round = host.round
+                    while host.round == round { host.follow_from(host.turn, .EndTurn)? }
+                }
+                if step == 1 { g.begin() }
+                g.m.show(host.view_for(1, board))?
+                host.events.clear()
+                let _ = g.show(book)
+                for _ in 0..30 { g.stage.play(g.m, book, 1, 0.1) }
+                let told = [q.kind for q in g.m.squads if q.owner == 0 && q.hp > 0].len()
+                let drawn = [a.kind for a in g.stage.actors if a.owner == 0 && a.clear > 0.0 && !a.fighters.is_empty()].len()
+                let scouted = extras != 0
+                assert told == (if scouted && step < 2 { 4u64 } else { 0 }) && drawn == told
+                assert g.stage.lost.len() == (if scouted && step is 2 | 3 { 4u64 } else { 0 })
+                assert g.stage.log.any({ l => l.0.starts_with("Your scout's report") }) == (scouted && step > 0)
+            }
+        }
+    }
+}
+
+test "a round that ends without someone whose line is lost says so, and one whose time is up says that" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = lesson_battle(book, 0)?
+        b.stage.names = ["You", "Ada"]
+        for away in [false, true] {
+            b.stage.away = if away { [1] } else { [] }
+            b.stage.queue.clear()
+            b.m.events.push(.OutOfTime { player: 1 })
+            let _ = b.show(book)
+            let said = [line.clone() for c in b.stage.queue if c is .Say { line }]
+            assert said == [if away { "Ada's connection is lost, their squads wait this round" } else { "Ada ran out of time" }]
+        }
+    }
+}
+
+test "a window at the edge of the map leads nowhere" {
+    provide { std.sys.Host } {
+        let b = rules.parse_board("the-long-wall", std.sys.Fs.read_text("data/maps/the-long-wall.txt")?)?
+        assert !(b.opening(21, 0, .North) is .Wall) && !leads_out(b, 21, 0, .North)
+        assert b.houses.any({ h => leads_out(b, h.x, h.y, .North) || leads_out(b, h.x, h.y, .South) || leads_out(b, h.x, h.y, .West) })
+    }
+}
+
+test "a go shown at once leaves every squad where it is, also one that walked and struck" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let army: Vec<u64> = [u for u in 0..book.units.len() if u % 11 == 0]
+        let m = rules.Match.new(board, book, rules.Setup { armies: [army.clone(), army], teams: [0, 1], seed: 4 })
+        let bots = [rules.Bot.new(m, 4 + p, .Normal) for p in 0..2u64]
+        let s = Stage.new(m, ["You", "They"])
+        let struck = 0i32
+        for _ in 0..240i32 {
+            if m.over { break }
+            bots[m.turn].play(mut m)?
+            let _ = s.absorb(mut m, book, 0, [])
+            s.play(m, book, 0, 0.03)
+            s.skip(m, book, 0)
+            for i in 0..m.squads.len() {
+                let a = s.actors[i]
+                if m.squads[i].hp <= 0 || !a.seen || !m.sees(0, i) || a.at != m.squads[i].at { continue }
+                if a.doing == STRIKE { struck += 1 }
+                let (x, y) = home(a.at)
+                assert (a.x - x).abs() < 0.1 && (a.y - y).abs() < 0.1
+            }
+            for _ in 0..40 { s.play(m, book, 0, 0.05) }
+        }
+        assert struck > 10
+    }
+}

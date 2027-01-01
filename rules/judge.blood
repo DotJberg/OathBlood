@@ -1,0 +1,279 @@
+namespace rules
+
+/// What a position looks like to `me` as a round begins, in numbers that mean the same for every size of army:
+/// shares of what its team brought, and turns, both times a thousand. `waiting` says which squads still had their go in
+/// the round before when the trial stopped: those strike first. Empty if none did.
+fn Match.features(d: Match, me: u64, waiting: Vec<bool>, fields: Vec<Vec<i32>>, gates: Vec<Option<(Spot, i32)>>, roads: Vec<Vec<i32>>) -> Vec<i64> {
+    let team = d.players[me].team
+    let f: Vec<i64> = Vec.filled(FEATURES, 0)
+    let army: i64 = 0
+    for p in d.players { if p.team == team { army += p.brought.to_i64() } }
+    army = std.num.max(army, 1)
+    let teams = d.score.len()
+    let whole: Vec<i64> = Vec.filled(teams, 0)
+    let alive: Vec<i64> = Vec.filled(teams, 0)
+    for p in 0..d.players.len() { if !d.unseen.is_empty() { whole[d.players[p].team] += d.unseen[p].to_i64(); alive[d.players[p].team] += d.unseen[p].to_i64() } }
+    let near_goal: i32 = 10_000
+    let (near_base, near_home) = (10_000i32, 10_000i32)
+    let top = [0i64, 0]
+    // The middle of its army, by points.
+    let (mx, my, mass) = (0i64, 0i64, 0i64)
+    for q in d.squads {
+        if q.owner != me || q.hp == 0 { continue }
+        let points = d.stats[q.kind].cost.to_i64()
+        mx += points * q.at.x.to_i64()
+        my += points * q.at.y.to_i64()
+        mass += points
+    }
+    let middle = Spot { x: (mx / std.num.max(mass, 1)).to_i32(), y: (my / std.num.max(mass, 1)).to_i32() }
+    // For each base, the points of each team that could soon be there.
+    let bases = d.goal is .Base | .Siege | .Waves
+    let soon: Vec<i64> = Vec.filled(d.players.len() * teams, 0)
+    for i in 0..d.squads.len() {
+        let q = d.squads[i]
+        if q.hp == 0 { continue }
+        let u = d.stats[q.kind]
+        let t = d.team_of(i)
+        let ours = t == team
+        let points = u.cost.to_i64() * q.hp.to_i64() / u.hp.to_i64()
+        whole[t] += points
+        alive[t] += u.cost.to_i64()
+        let side: u64 = if ours { 0 } else { 1 }
+        let ground = d.board.tile(q.at.x, q.at.y).ground
+        if u.far > 1 && u.gait != FLY && (q.at.floor > 0 || ground is .Hill) { f[F_HIGH + side] += points }
+        if ground is .Building | .Forest | .Trench | .Rocks && u.gait != FLY { f[F_COVER + side] += points }
+        let kind: i64 = if u.class == ENGINE { 3 } else if u.gait == FLY { 2 } else if u.far > 1 { 0 } else if u.gait == HOOF { 1 } else { -1 }
+        if kind >= 0 { f[F_KIND + side * 4 + kind.to_u64()] += points }
+        if q.owner == me {
+            let far = std.num.min(fields[i][d.board.tile_index(q.at.x, q.at.y)], 200)
+            // A wall that has come nearer to falling is some way behind it.
+            if gates[i] is .Some(g) {
+                let t = d.board.tile(g.0.x, g.0.y)
+                far -= BREACH * (g.1 - if t.ground is .Wall { t.hp } else { 0 }) / WALL_HP
+            }
+            if d.defends(me) { far = std.num.max(far - INSIDE, 0) }
+            let turns = std.num.min(far * 1000 / d.pace(i), 10_000)
+            f[F_WAY] += u.cost.to_i64() * turns.to_i64()
+            if d.holds_ground(i) { near_goal = std.num.min(near_goal, turns) }
+            f[F_SPREAD] += (u.cost * q.at.steps_to(middle) / u.moves).to_i64()
+        }
+        if bases {
+            for p in 0..d.players.len() {
+                // Whoever comes has a turn more than whoever is there to stop them.
+                let turns: i32 = if d.players[p].team == t { 2 } else { 3 }
+                if q.at.steps_to(d.board.starts[d.players[p].start].base) <= turns * u.moves { soon[p * teams + t] += points }
+            }
+        }
+        if d.goal is .Base | .Siege | .Waves && d.holds_ground(i) {
+            if d.base_at(t, q.at) is .Some(p) && (ours || d.players[p].team == team) { f[F_BASE + side] = 1000 }
+            for p in d.players {
+                if !p.playing || p.team == t || !ours && p.team != team { continue }
+                let turns = std.num.min(q.at.steps_to(d.board.starts[p.start].base) * 1000 / u.moves, 10_000)
+                if ours { near_base = std.num.min(near_base, turns) } else { near_home = std.num.min(near_home, turns) }
+            }
+        }
+        // What could be struck down now, and what they could strike down.
+        let (hit, soon) = (0i32, 0i32)
+        let (alone, aims) = (true, false)
+        let (friends, foes) = (points, 0i64)
+        for j in 0..d.squads.len() {
+            let a = d.squads[j]
+            if a.hp == 0 { continue }
+            let steps = a.at.steps_to(q.at)
+            let close = steps <= 2 * d.stats[a.kind].moves + d.stats[a.kind].far
+            if d.team_of(j) == t {
+                if j != i && close { friends += d.stats[a.kind].cost.to_i64() * a.hp.to_i64() / d.stats[a.kind].hp.to_i64() }
+                if j != i && steps <= COMPANY { alone = false }
+                continue
+            }
+            if (d.team_of(j) == team) == ours { continue }
+            if close { foes += d.stats[a.kind].cost.to_i64() * a.hp.to_i64() / d.stats[a.kind].hp.to_i64() }
+            if steps >= u.near && steps <= u.far { aims = true }
+            let v = d.stats[a.kind]
+            if if v.attack == SIEGE { steps >= v.near && steps <= v.far } else { steps <= d.pace(j) + v.far } {
+                let blow = d.rough(a, q)
+                hit += blow
+                if j < waiting.len() && waiting[j] { soon += blow }
+            }
+        }
+        f[F_THREAT + side] += points * std.num.min(hit, q.hp).to_i64() / q.hp.to_i64()
+        f[F_SOON + side] += points * std.num.min(soon, q.hp).to_i64() / q.hp.to_i64()
+        if foes > friends { f[F_FEWER + side] += points * (foes - friends) / (foes + friends) }
+        if alone { f[F_ALONE + side] += points }
+        f[F_SHIELD + side] += u.cost.to_i64() * (q.shield + q.barrier).to_i64() / u.hp.to_i64()
+        if hit >= q.hp + q.shield + q.barrier && !q.has(DEATHLESS) {
+            f[F_KILL + side] += u.cost.to_i64()
+            top[side] = std.num.max(top[side], u.cost.to_i64())
+        }
+        if u.skill != NO_SKILL && q.wait == 0 { f[F_READY + side] += points }
+        if aims && u.class == ENGINE { f[F_AIMS + side] += points }
+        if d.board.tile(q.at.x, q.at.y).ground is .Shrine && q.at.floor == 0 && d.holds_ground(i) { f[F_STANDS + side] += points }
+        for p in d.players {
+            if (p.team == team) != ours && p.playing && q.at.steps_to(d.board.starts[p.start].base) <= 6 { f[F_INSIDE + side] += points }
+        }
+        if ours { for e in 0..teams { if e != team && d.sees(e, i) { f[F_SEEN] += points; break } } }
+    }
+    let rival: u64 = if team == 0 { 1 } else { 0 }
+    for t in 0..teams { if t != team && whole[t] > whole[rival] { rival = t } }
+    f[F_ARMY] = whole[team]
+    f[F_ARMY + 1] = whole[rival]
+    f[F_ALIVE] = alive[team]
+    f[F_ALIVE + 1] = alive[rival]
+    for t in 0..teams { if t != team && t != rival { f[F_OTHERS] += whole[t] } }
+    for p in 0..d.unseen.len() { if d.players[p].team != team { f[F_SEEN + 1] += d.unseen[p].to_i64() } }
+    if bases {
+        let best: i64 = -army
+        for p in 0..d.players.len() {
+            let t = d.players[p].team
+            if !d.players[p].playing { continue }
+            if p == me {
+                for e in 0..teams { if e != team { f[F_GUARD] = std.num.max(f[F_GUARD], soon[p * teams + e] - soon[p * teams + team]) } }
+            } else if t != team { best = std.num.max(best, soon[p * teams + team] - soon[p * teams + t]) }
+        }
+        f[F_WEAK] = best
+    }
+    f[F_TOP] = top[0]
+    f[F_TOP + 1] = top[1]
+    for k in 0..SHARES { f[k] = f[k] * 1000 / army }
+    for k in F_ALONE..FEATURES { f[k] = f[k] * 1000 / army }
+    f[F_WAY] = f[F_WAY] / army
+    f[F_NEAR] = near_goal.to_i64()
+    let best: i32 = 0
+    for t in 0..teams { if t != team { best = std.num.max(best, d.score[t]) } }
+    let held: Vec<i64> = Vec.filled(teams, 0)
+    for q in d.shrines { if q.team is .Some(t) { held[t] += 1 } }
+    let most: i64 = 0
+    for t in 0..teams { if t != team { most = std.num.max(most, held[t]) } }
+    f[F_HELD] = held[team] * 1000
+    f[F_HELD + 1] = most * 1000
+    if held[team] > most { f[F_MOST] = 1000 } else if held[team] < most { f[F_MOST + 1] = 1000 }
+    match d.goal {
+        .Shrines => {
+            let goal = shrine_goal(d.players.len())
+            for k in 0..3i32 {
+                if goal - d.score[team] == k + 1 { f[F_LADDER + k.to_u64()] = 1000 }
+                if goal - best == k + 1 { f[F_LADDER + 3 + k.to_u64()] = 1000 }
+            }
+            // The race: how many turns until each side holds the most, and who would then be done first.
+            let lead: u64 = if team == 0 { 1 } else { 0 }
+            for t in 0..teams { if t != team && held[t] * 100 + d.score[t].to_i64() > held[lead] * 100 + d.score[lead].to_i64() { lead = t } }
+            let (ours, theirs) = (d.turns_to_most(team, roads), d.turns_to_most(lead, roads))
+            f[F_RACE] = ours.to_i64() * 1000
+            f[F_RACE + 1] = theirs.to_i64() * 1000
+            let ahead = (goal - d.score[lead] + theirs) - (goal - d.score[team] + ours)
+            f[F_RACE + 2] = std.num.clamp(ahead, -4, 4).to_i64() * 1000
+            if ours >= goal - d.score[lead] && theirs == 0 { f[F_RACE + 3] = 1000 }
+            if theirs >= goal - d.score[team] && ours == 0 { f[F_RACE + 4] = 1000 }
+        }
+        .Rout => if d.hunts() {
+            f[F_SCORE] = d.score[team].to_i64() * 1000 / std.num.max(d.rout_goal(), 1).to_i64()
+            f[F_SCORE + 1] = best.to_i64() * 1000 / std.num.max(d.rout_goal(), 1).to_i64()
+        }
+        _ => { f[F_BASE + 2] = near_base.to_i64(); f[F_BASE + 3] = near_home.to_i64() }
+    }
+    f[F_ROUND] = d.round.to_i64() * 1000 / d.last.to_i64()
+    f[F_ONE] = 1000
+    if d.defends(me) { f[F_DEFENDS] = 1000 }
+    f
+}
+
+/// How many turns a team needs until it holds more shrines than any other, if nobody stops it. 6 for many.
+fn Match.turns_to_most(d: Match, team: u64, roads: Vec<Vec<i32>>) -> i32 {
+    let held: Vec<i32> = Vec.filled(d.score.len(), 0)
+    let way: Vec<(i32, u64)> = []
+    for k in 0..d.shrines.len() {
+        if d.shrines[k].team is .Some(t) { held[t] += 1 }
+        if d.shrines[k].team == .Some(team) { continue }
+        let soon: i32 = 6
+        for i in 0..d.squads.len() {
+            let q = d.squads[i]
+            if q.hp == 0 || d.team_of(i) != team || !d.holds_ground(i) { continue }
+            soon = std.num.min(soon, (roads[k][d.board.tile_index(q.at.x, q.at.y)] + d.stats[q.kind].moves - 1) / d.stats[q.kind].moves)
+        }
+        way.push((std.num.max(soon, 1), k))
+    }
+    way.sort_by { a, b => if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) } }
+    let turns: i32 = 0
+    for step in 0..way.len() + 1 {
+        let most: i32 = 0
+        for t in 0..held.len() { if t != team { most = std.num.max(most, held[t]) } }
+        if held[team] > most { return turns }
+        if step == way.len() { return 6 }
+        turns = way[step].0
+        held[team] += 1
+        if d.shrines[way[step].1].team is .Some(t) { held[t] -= 1 }
+    }
+    6
+}
+
+// Where each number stands. Shares of the army come first, with ours before theirs.
+const F_ARMY: u64 = 0
+const F_ALIVE: u64 = 2
+const F_OTHERS: u64 = 4
+const F_HIGH: u64 = 5
+const F_COVER: u64 = 7
+const F_KIND: u64 = 9
+const F_THREAT: u64 = 17
+const SHARES: u64 = 19
+const F_WAY: u64 = 19
+const F_NEAR: u64 = 20
+const F_HELD: u64 = 21
+const F_MOST: u64 = 23
+const F_LADDER: u64 = 25
+const F_SCORE: u64 = 31
+const F_BASE: u64 = 33
+const F_ROUND: u64 = 37
+const F_ONE: u64 = 38
+const F_DEFENDS: u64 = 39
+const F_RACE: u64 = 40
+const F_ALONE: u64 = 45
+const F_SHIELD: u64 = 47
+const F_KILL: u64 = 49
+const F_TOP: u64 = 51
+const F_READY: u64 = 53
+const F_AIMS: u64 = 55
+const F_STANDS: u64 = 57
+const F_INSIDE: u64 = 59
+const F_SEEN: u64 = 61
+/// Enemies that could soon be at home, less who could be there to stop them, and the same for the weakest enemy base.
+const F_GUARD: u64 = 63
+const F_WEAK: u64 = 64
+/// How many turns its squads are from the middle of their army.
+const F_SPREAD: u64 = 65
+/// Squads with more enemies than friends around them.
+const F_FEWER: u64 = 66
+/// The same as `F_THREAT`, but only by those who still had their go when the trial stopped.
+const F_SOON: u64 = 68
+pub const FEATURES: u64 = 70
+
+/// How likely `me` is to win from here, as a number that grows with it. What counts shifts from the first round to the last.
+fn Match.worth_of(d: Match, me: u64, waiting: Vec<bool>, fields: Vec<Vec<i32>>, gates: Vec<Option<(Spot, i32)>>, roads: Vec<Vec<i32>>, tilt: Vec<i64>) -> i64 {
+    let many = d.score.len() > 2
+    let w = if d.defends(me) { if d.goal is .Waves { FRIENDS } else { DEFEND } } else { match d.goal {
+        .Siege => ATTACK
+        .Waves => RAID
+        .Base => if many { GRAB } else { BASES }
+        .Rout => if many { HUNT } else { ROUT }
+        .Shrines => if many { RACE } else { SHRINES }
+    } }
+    let f = d.features(me, waiting, fields, gates, roads)
+    let sum: i64 = 0
+    if !tilt.is_empty() { for n in 0..FEATURES { sum += tilt[n] * f[n] } }
+    for n in 0..FEATURES { sum += (w[n] + w[FEATURES + n] * f[F_ROUND] / 1000) * f[n] }
+    sum
+}
+
+// What each number adds to the chance to win, in thousandths: first as the match begins, then what is added to that by
+// its last round. A first guess came from who won thousands of matches. Then thousands more, in which each player
+// judged by slightly different weights, told which of them win: `sim/tune.py` does that. After a change to the rules or
+// the soldiers that shifts what wins, it is worth another go.
+const ROUT: [i64; 140] = [10275, -9089, 3794, -3154, 0, -1111, 683, 58, -433, -2501, -190, -1906, 930, 1609, 208, 1504, -195, 1273, -2152, -1215, 109, 91, 154, 64, -80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -290, -358, 0, 0, 0, 0, 0, 0, -404, 497, -2618, 1480, 116, 507, -1453, 557, -161, -54, 2238, -1669, -10, -185, -322, 1861, 295, 3317, 0, 0, -633, -6404, 1698, -431, 365, 3183, -3266, 2360, -434, 0, 2510, -7808, 132, -723, -1982, -3013, 5270, 2037, 2529, 2734, -4434, 1029, -585, 3440, 1619, -127, 130, -290, -68, 46, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, -571, -424, 0, 0, 0, 0, 0, 0, 944, -174, 15180, -16061, -3462, 2515, -2102, 247, -396, -125, -1936, 5206, -672, -539, -177, -5738, -1566, -16430, 0, 0, 1327, -3006, 136, -462, 921]
+const SHRINES: [i64; 140] = [17663, -13603, 12252, -8841, 0, -176, -5250, 1185, -2871, -7357, -1029, -10315, 1867, 6055, 484, 10270, -155, 5617, -5875, -4580, -198, 432, -94, 507, 871, 2477, -480, -120, -4570, -1402, 336, 0, 0, 0, 0, 0, 0, 553, -508, 0, 377, -157, 464, -1107, 175, -2422, 327, -1733, 721, -971, 1565, -3195, 1409, -358, -763, 5453, -3242, 1286, 542, 2816, -852, 1265, -14447, 0, 0, -56, -23108, 13885, -531, 722, -6249, 1001, -7183, 1974, 0, -8412, 11732, -4290, 9498, -7364, 1432, -8063, -2518, 8781, -7925, -2820, 10681, -5930, 4907, 6999, 596, -641, -404, 431, -6225, 1621, 2829, 731, 914, -1556, -3338, 0, 0, 0, 0, 0, 0, -341, -620, 0, -948, -717, 815, -1958, 470, 9150, -1656, -6246, -376, -3251, 1863, 2415, -2735, -1909, 4426, -9551, 9146, -614, -7157, -7298, 4588, -1452, -2046, 0, 0, 2313, 1812, -4870, -1396, 3776]
+const BASES: [i64; 140] = [4640, -3779, 2135, -1578, -181, -327, 383, 253, -245, -582, 137, -1390, 331, 1135, -189, 1617, -98, 917, -1085, -206, -10, 177, -160, 0, -64, 0, 0, 0, 0, 0, 0, 0, 0, 263, -685, -60, -33, 904, 272, 0, 0, 0, 0, 0, 0, -196, 362, 1557, -1518, -200, 402, -71, 209, 5, -216, 298, -376, 173, -78, 291, -686, 162, -509, -59, 167, -70, -2691, 304, 287, 312, -2657, 1563, -892, 1021, 268, 22, -1789, -1012, 814, -3128, -1475, -2621, -797, 697, 739, 1451, 1335, -720, 1674, -91, -86, -290, 259, 230, 10, 0, 0, 0, 0, 0, 0, 0, 0, 213, -433, -138, 62, 590, 807, 0, 0, 0, 0, 0, 0, 565, -543, -2269, 1551, -1382, 826, -1008, 336, -435, 1308, -282, 666, -1016, -265, -1085, -51, -834, -155, -499, -974, 354, 155, 1283, -2063, -1066]
+const GRAB: [i64; 140] = [5189, -2942, 4125, -3423, -440, -240, 1502, -51, -138, -240, -378, 268, 313, 51, 307, 70, -101, 207, -1330, -698, -521, 824, -285, 67, 121, 0, 0, 0, 0, 0, 0, 0, 0, 2407, -1669, -146, 111, 234, 661, 0, 0, 0, 0, 0, 0, -344, 285, 716, -281, -249, 884, -590, -405, -250, -163, 88, -97, 174, 2, 280, -782, 110, -549, 0, 0, 0, 0, 0, 0, 0, 217, 737, 441, 149, 651, 13, -3627, -739, 428, 534, -302, -2638, -2216, 372, 269, 414, 1298, 53, -849, -46, -40, -169, -147, -227, 32, 0, 0, 0, 0, 0, 0, 0, 0, -891, -736, -87, -60, 339, 0, 0, 0, 0, 0, 0, 0, 896, -543, -5648, 4197, -691, 214, -1076, 1842, -54, 358, 3050, -80, -1718, 72, -2416, 519, -716, -188, 0, 0, 0, 0, 0, 0, 0]
+const ATTACK: [i64; 140] = [6473, -6024, 3455, -4203, 0, -10954, -1865, 361, -1026, 200, -1856, 211, 2817, -2135, -490, 593, -1568, 1072, -618, -499, -100, 510, 1426, 1021, -641, 0, 0, 0, 0, 0, 0, 0, 0, 1641, -387, 180, 166, -2457, 2437, 0, 0, 0, 0, 0, 0, -583, 218, 3891, 1894, -1418, 1172, -77, 1244, 235, -221, 3029, 72, -3392, -88814, 2218, 822, 358, -2791, 1113, 2180, -301, -3675, 4082, 333, -1043, 3424, -492, 2243, -495, 0, 11537, 1572, 885, 91, -185, 1710, 176, 1138, 2050, 2147, -1099, -1621, -39, -283, -310, -190, -218, 65, -410, -654, 0, 0, 0, 0, 0, 0, 0, 0, -589, 0, -167, -70, -1532, -175, 0, 0, 0, 0, 0, 0, 344, 1192, -8655, -10391, -1688, 1604, -980, 1103, -180, 1117, -2819, 1107, -206, 66104, 424, -9291, -1460, 6699, 264, 2071, -23, -1424, 1326, 177, -317]
+const RAID: [i64; 140] = [6253, -3816, 3711, -3149, 0, -13106, -2185, -656, -484, 575, -1172, 1723, -136, -673, -20, 39, -241, 3183, -124, -1719, -202, 720, 1590, 1139, -715, 0, 0, 0, 0, 0, 0, 0, 0, 3406, -432, 105, 226, -2545, 2718, 0, 0, 0, 0, 0, 0, -2619, 911, 3803, 1979, -1190, 484, 684, 811, 111, -18, 2274, 504, -3783, -99053, 2015, 23, 1901, -2952, 0, 1201, -268, 0, 0, 0, 0, 2482, 1281, 1527, 556, 0, 12510, 1800, 844, 513, -57, 2310, 1535, 515, 2675, 2473, -1505, -1417, 375, 490, -405, -256, -243, 72, -457, -729, 0, 0, 0, 0, 0, 0, 0, 0, 480, 0, -246, -248, -1575, 0, 0, 0, 0, 0, 0, 0, -27, 1396, -9762, -11713, -603, 251, -350, 801, -324, 489, -3597, 1905, -230, 73724, 106, -10798, -1031, 7513, 0, 0, 0, 0, 0, 0, 0]
+const DEFEND: [i64; 140] = [6947, -5212, 4304, -3121, 0, 446, -5643, 526, 307, 2244, 91, 282, 3484, 152, 1933, -119, -1373, 429, -1057, -1183, -237, -748, -70, -404, -590, 0, 0, 0, 0, 0, 0, 0, 0, 0, -1187, -14, 15, 3373, -2943, 0, 0, 0, 0, 0, 0, -381, 4, 4544, -1963, -644, 546, 44, 948, 263, -186, -539, -873, -7000, 1862, 2086, -598, 305, -497, -3540, -168, -70, -2887, 3310, 250, 175, -1191, -2197, -718, -1506, 0, -653, 8244, -1227, -711, -1848, -1961, 2990, -214, 1439, -519, -484, 2434, 838, -874, 858, 468, 210, 47, 976, 87, 0, 0, 0, 0, 0, 0, 0, 0, 0, -722, 102, 27, 2096, 52, 52, 0, 0, 0, 0, 0, -421, 1080, 1199, 2460, -550, 2675, -2284, 2667, -429, 406, 3902, -756, 4752, -13059, -591, -2171, -622, 1544, -1670, -1612, -122, -865, 1321, 390, 52]
+const FRIENDS: [i64; 140] = [7649, -5065, 5472, -3657, 0, 422, -7547, 1056, 326, 1574, -211, 767, 3621, -189, 830, -248, -1064, 1206, -1201, -1773, -669, -866, -81, -468, -683, 0, 0, 0, 0, 0, 0, 788, -394, 0, -1587, -65, 137, 3847, -3409, 0, 0, 0, 0, 0, 0, -676, -1026, 5400, -2349, -176, 303, 390, 201, 733, 31, -475, 1503, -8108, 2157, 4607, 235, 613, -578, 0, 0, 0, 0, 339, 0, 0, -940, -2065, -519, -1798, 0, -910, 9375, -1440, -1119, -2358, -2197, 3957, -128, 1176, -1261, -803, 2720, 640, -1868, 492, 477, 243, 54, 1131, 101, 0, 0, 0, 0, 0, 0, 0, 0, 0, -36, 155, 179, 2386, 0, 0, 0, 0, 0, 0, 0, -441, 746, 1462, 2954, -146, 1679, -2721, 1663, -30, 452, 4583, 294, 5504, -15126, 330, -984, 148, 1787, 0, 0, 0, 0, 0, 0, 0]
+const HUNT: [i64; 140] = [5641, -1488, 1348, -1885, -1600, 214, 1834, 441, -195, -97, -598, 2361, 636, 28, -276, 32, -601, 1309, -735, 90, -155, 16, 84, -8, 98, 0, 0, 0, 0, 0, 0, 6480, -2893, 0, 0, 0, 0, -2506, -2333, 0, 0, 0, 0, 0, 0, -406, 206, 17, -655, -427, 359, -894, 1204, 337, -396, 890, -924, -373, 363, 1041, -799, 235, -172, 0, 0, -349, -1578, 1612, -210, -230, -3452, 1410, 1818, 478, -339, -2733, -7353, -886, -455, -1287, -243, -271, 1562, 1552, -202, -1886, 2021, -934, 2044, -34, 35, -101, -367, -862, -512, 0, 0, 0, 0, 0, 0, 11047, -11100, 0, 0, 0, 0, 2199, -0, 0, 0, 0, 0, 0, 0, -445, -82, -41, 1729, 114, 97, 229, 726, -92, 226, 496, -519, -1526, -1710, -503, 289, 36, 1510, 0, 0, 397, -532, 596, -178, -425]
+const RACE: [i64; 140] = [2412, -1544, 1707, -448, -677, 203, 428, -218, 20, -1040, -591, -435, -1894, -125, 162, -192, -111, 368, -415, 30, -137, 218, -213, 105, 207, -393, -166, 288, 264, 43, -213, 0, 0, 0, 0, 0, 0, 239, -1337, 0, 0, -41, 13, 71, 296, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 3800, -41, -43, -282, 62, -3077, -826, 802, -31, 308, 4318, -57, 1152, 1603, -592, 1074, 3444, -664, -93, -557, -77, 685, -331, -363, -475, 1733, 172, -1061, -382, 423, 736, 0, 0, 0, 0, 0, 0, -564, 0, 0, -99, -186, 489, -1015, -337, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]

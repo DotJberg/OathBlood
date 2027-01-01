@@ -1,0 +1,307 @@
+namespace online
+
+// One squad each in turn: the clock of a go, and who is passed over.
+
+/// The order that tells a squad to stay.
+fn stay(m: rules.Match, squad: u64) -> rules.Order { .Act { squad, to: m.squads[squad].at, target: .None, way: 0 } }
+
+/// The first squad of a player.
+fn World.squad_of(w: World, player: u64) -> u64 { [i for i in 0..w.m[0].squads.len() if w.m[0].squads[i].owner == player][0] }
+
+fn World.log(w: World) -> str { std.text.join([l.1.clone() for l in w.table.diary.lines], "\n") }
+
+/// A squad takes one step, if it can.
+fn World.step(mut w: World, squad: u64, x: i32, y: i32) -> bool {
+    let at = w.m[0].squads[squad].at
+    w.order(w.m[0].squads[squad].owner, .Act { squad, to: rules.Spot { x: at.x + x, y: at.y + y, floor: at.floor }, target: .None, way: 0 })
+}
+
+
+test "each go has its own clock, and it waits while the go before is shown" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.duel(30)?
+        let first = w.m[0].turn
+        let second = if first == w.table.me() { w.player(0) } else { w.table.me() }
+        // Nothing was shown before the first go: its clock ran from the start.
+        assert w.table.still_until() is .None && (w.table.deadline() ?? 0) <= w.now + 30 * SECOND
+        w.wait(5)
+        assert w.order(first, stay(w.m[0], w.squad_of(first))) && w.m[0].turn == second
+        // The new go has all its time, after a moment for looking.
+        assert w.table.still_until() == .Some(w.now + SHOWN) && w.table.deadline() == .Some(w.now + SHOWN + 30 * SECOND)
+        let end = w.table.deadline() ?? 0
+        w.wait(1)
+        let hers = w.guests[0].deadline ?? 0
+        assert hers + SECOND > end && hers < end + SECOND && w.guests[0].still is .Some(_)
+        // Orders count at once: the wait is only for the clock.
+        assert w.order(second, stay(w.m[0], w.squad_of(second))) && w.m[0].turn == first
+        w.close()
+    }
+}
+
+test "the clock waits longer for whoever was hit, because their game shows that slowly" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        for blows in 0..6u64 {
+            let w = World.duel(30)?
+            let m = w.m[0].clone()
+            let first = m.turn
+            let mine = [i for i in 0..m.squads.len() if m.squads[i].owner == first]
+            let theirs = [i for i in 0..m.squads.len() if m.squads[i].owner != first]
+            m.follow(stay(m, mine[0]))?
+            assert m.turn != first
+            // Everybody one squad hits falls under one blow, and what the other side did in answer is not counted.
+            m.events.clear()
+            for n in 0..blows {
+                for on in theirs { m.events.push(.Hit { by: mine[n % mine.len()], squad: on, at: m.squads[on].at, damage: 5, soaked: 0, teams: 3 }) }
+                m.events.push(.Hit { by: theirs[0], squad: mine[0], at: m.squads[mine[0]].at, damage: 5, soaked: 0, teams: 3 })
+            }
+            w.table.publish(m)
+            let counted = std.num.min(std.num.min(blows, mine.len()), 3)
+            assert w.table.still_until() == .Some(w.now + SHOWN + counted * DWELT) && w.table.deadline() == .Some(w.now + SHOWN + counted * DWELT + 30 * SECOND)
+            w.close()
+        }
+    }
+}
+
+test "when the time is up the squad of the go stops, and whoever chose none is passed over" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.duel(15)?
+        let first = w.m[0].turn
+        let squad = w.squad_of(first)
+        let stepped = false
+        for (x, y) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] { if !stepped { stepped = w.step(squad, x, y) } }
+        assert stepped && w.m[0].turn == first && w.m[0].can_act(squad)
+        w.wait(15 + SLACK / SECOND + 1)
+        assert w.m[0].turn != first && !w.m[0].can_act(squad) && w.log().contains("time is up")
+        // The other one only looks on. They keep their squads, and the go is the first one's again.
+        let other = w.m[0].turn
+        let n = w.m[0].orders.len()
+        w.wait(SHOWN / SECOND + 15 + SLACK / SECOND + 1)
+        assert w.m[0].orders.len() == n + 1 && w.m[0].orders[n] is .TimeUp && w.m[0].turn == first && w.m[0].round == 1
+        assert w.m[0].can_act(w.squad_of(other))
+        w.close()
+    }
+}
+
+test "the clock doesn't run during a computer player's go" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let book = book()?
+        let t = Table.open(small()?, book, "Ann", false, "")?
+        t.set_timer(60)
+        t.bring([0])
+        let (m, _) = t.start(book, [[0], [0]])
+        t.ready()
+        let now = 5000 * SECOND
+        assert t.pump(book, now).is_empty()
+        if m.turn != t.me() {
+            assert t.deadline() is .None && t.pump(book, now + 500 * SECOND).is_empty()
+            assert !t.obey(mut m, t.me(), .EndTurn) && t.refusal == .Some("it's not your turn")
+            assert t.obey(mut m, m.turn, .EndTurn)
+        }
+        // Alone nothing is shown first: the clock runs at once, and when it is up the host hears why an order is late.
+        let end = t.deadline() ?? 0
+        assert m.turn == t.me() && end > 0 && t.still_until() is .None
+        let orders = t.pump(book, end + SLACK + 1)
+        assert orders.len() == 1 && orders[0].1 is .TimeUp && t.now > end
+        assert !t.obey(mut m, t.me(), .EndTurn) && t.refusal == .Some("the time was up")
+        assert t.obey(mut m, orders[0].0, orders[0].1)
+        t.close()
+    }
+}
+
+test "somebody whose line is gone gets a moment, is passed over after that, and not when they are back" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.duel(60)?
+        let (ann, me) = (w.player(0), w.table.me())
+        w.until_open(me)
+        w.cut(0)
+        w.wait(1)
+        assert w.table.away().len() == 1 && w.order(me, stay(w.m[0], w.squad_of(me)))
+        w.pump()
+        // Her go waits for her, and she is back in time.
+        assert w.m[0].turn == ann && w.table.away()[0].patience() > 25_000
+        w.wait(10)
+        assert w.table.away().is_empty() && w.m[0].turn == ann && w.m[0].can_act(w.squad_of(ann))
+        w.done(ann)
+        w.until_open(ann)
+        // This time she stays away: her go waits once, and the next is passed over at once.
+        w.guests[0].way = .Near { ip: 0x7f000001, port: 1 }
+        w.cut(0)
+        w.wait(PATIENCE / SECOND - 2)
+        assert w.m[0].turn == ann && w.table.away()[0].patience() > 0
+        w.wait(4)
+        assert w.m[0].turn == me && w.table.away()[0].patience() == 0 && w.m[0].orders[w.m[0].orders.len() - 1] is .TimeUp && w.log().contains("Ann is away and is passed over")
+        assert w.order(me, stay(w.m[0], w.squad_of(me)))
+        w.wait(1)
+        assert w.m[0].turn != ann && w.table.away().len() == 1
+        w.close()
+
+        // The clock may be shorter than that, and nobody waits past its end.
+        w = World.duel(15)?
+        ann = w.player(0)
+        w.until_open(ann)
+        w.cut(0)
+        w.guests[0].way = .Near { ip: 0x7f000001, port: 1 }
+        let end = w.table.deadline() ?? 0
+        while w.m[0].turn == ann && w.now < end + SLACK { w.wait(1) }
+        assert w.now > end && w.now <= end + 2 * SECOND && w.table.away()[0].patience() > 0
+        w.close()
+    }
+}
+
+test "an order out of turn or for a second squad in one go is refused" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.duel(60)?
+        let (ann, me) = (w.player(0), w.table.me())
+        w.until_open(me)
+        w.wait(1)
+        let n = w.m[0].orders.len()
+        let hers = [i for i in 0..w.m[0].squads.len() if w.m[0].squads[i].owner == ann]
+        w.guests[0].order(stay(w.m[0], hers[0]))
+        w.wait(1)
+        assert w.guests[0].refusal == .Some("it's not your turn") && w.m[0].orders.len() == n && w.m[0].can_act(hers[0])
+        w.until_turn(ann)
+        w.wait(1)
+        // One squad takes a step, and then another one is told to: the go belongs to the first.
+        let stepped = false
+        for (x, y) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            if stepped { continue }
+            let at = w.m[0].squads[hers[0]].at
+            w.guests[0].refusal = .None
+            w.guests[0].order(.Act { squad: hers[0], to: rules.Spot { x: at.x + x, y: at.y + y, floor: at.floor }, target: .None, way: 0 })
+            w.wait(1)
+            stepped = w.guests[0].refusal is .None
+        }
+        assert stepped && w.m[0].turn == ann
+        let n = w.m[0].orders.len()
+        w.guests[0].order(stay(w.m[0], hers[1]))
+        w.wait(1)
+        assert w.guests[0].refusal is .Some(_) && w.m[0].orders.len() == n && w.m[0].can_act(hers[1]) && w.guests[0].ended is .None
+        w.close()
+    }
+}
+
+test "an order aimed at a squad nobody of the team sees tells nothing about it" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        // Two players at opposite edges, whichever start each is dealt: neither sees the other.
+        let w = World.duel(60)?
+        let (ann, me) = (w.player(0), w.table.me())
+        let (hers, mine) = (w.squad_of(ann), w.squad_of(me))
+        assert !w.m[0].sees(w.m[0].players[ann].team, mine)
+        w.until_turn(ann)
+        w.wait(1)
+        let n = w.m[0].orders.len()
+        // Where it stands, and a field where nothing stands: the answer is the same.
+        let whys: Vec<str> = []
+        for target in [rules.Target.Squad(mine), .Squad(w.m[0].squads.len() + 3)] {
+            w.guests[0].refusal = .None
+            w.guests[0].order(.Act { squad: hers, to: w.m[0].squads[hers].at, target: .Some(target), way: 0 })
+            w.wait(1)
+            whys.push((w.guests[0].refusal ?? "").clone())
+        }
+        assert !whys[0].is_empty() && whys[0] == whys[1] && w.m[0].orders.len() == n
+        w.close()
+    }
+}
+
+test "an order that doesn't say what its sender saw, or says more than there is, doesn't count" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.duel(60)?
+        let ann = w.player(0)
+        w.until_turn(ann)
+        w.wait(1)
+        let n = w.m[0].orders.len()
+        for seen in [Option<u64>.None, .Some(100_000)] {
+            w.guests[0].refusal = .None
+            w.guests[0].ask(.Order { order: .EndTurn, seen })
+            w.wait(1)
+            assert w.guests[0].refusal == .Some("your game is out of step") && w.m[0].orders.len() == n
+        }
+        w.guests[0].refusal = .None
+        w.guests[0].order(.EndTurn)
+        w.wait(1)
+        assert w.guests[0].refusal is .None && w.m[0].orders.len() > n
+        w.close()
+    }
+}
+
+test "the first guest who sits down brings a clock to a room that had none" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .Some(""))?
+        w.wait(2)
+        w.table.set_timer(0)
+        assert w.table.game.timer == 0
+        w.join("Ann")?
+        w.wait(2)
+        assert w.table.game.timer == USUAL_TIMER && w.guests[0].game is .Some(g) && g.timer == USUAL_TIMER
+        // With a friend in the room the clock can't be turned off.
+        w.table.set_timer(0)
+        assert w.table.game.timer == USUAL_TIMER
+        w.close()
+    }
+}
+
+test "the last order comes in the moment the time is up, and the go ends once" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.duel(60)?
+        let ann = w.player(0)
+        w.until_open(ann)
+        w.wait(SHOWN / SECOND + 1)
+        w.guests[0].order(stay(w.m[0], w.squad_of(ann)))
+        for _ in 0..8u64 {
+            w.guests[0].wire.pump(w.now)
+            for r in mut w.relay { r.pump(w.now) }
+        }
+        w.table.ends = w.now - SLACK - SECOND
+        let orders = w.table.pump(w.book, w.now)
+        assert orders.len() == 2 && orders[0].0 == ann && orders[0].1 is .Act { .. } && orders[1].1 is .TimeUp
+        let goes = w.m[0].goes
+        assert w.order(orders[0].0, orders[0].1) && !w.order(orders[1].0, orders[1].1)
+        // The clock's order was for the go that is over. The new one has all its time.
+        assert w.m[0].goes == goes + 1 && w.m[0].turn != ann && (w.table.deadline() ?? 0) >= w.now + 60 * SECOND
+        w.close()
+    }
+}
+
+test "the clock for placing begins when the map is on every screen, and nobody holds it up for long" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        for shows in [true, false] {
+            let w = World.new(small()?, .Some(""))?
+            w.wait(2)
+            w.table.set_timer(60)
+            w.join("Ann")?
+            w.table.bring([0, 1])
+            w.guests[0].bring([0, 1])
+            w.wait(2)
+            let _ = w.table.start(w.book, [[0, 1] for _ in w.table.chairs()])
+            w.table.await_sight()
+            w.table.sees()
+            w.wait(10)
+            assert w.table.phase == .Placing && w.table.deadline() is .None && w.guests[0].deadline is .None
+            if shows { w.guests[0].sees() }
+            w.wait(if shows { 2 } else { 16 })
+            // Placing has its own, longer time, whatever a go gets.
+            let all = placing_time(w.table.game.points) * SECOND
+            let left = (w.table.deadline() ?? 0) - w.now
+            assert left > all - 3 * SECOND && left <= all
+            let hers = w.guests[0].deadline ?? 0
+            assert hers + SECOND > w.now + left && hers < w.now + left + SECOND
+            w.close()
+        }
+    }
+}
+
+test "the clock of a match alone stands still while its board isn't there" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.duel(60)?
+        w.until_turn(w.table.me())
+        let end = w.table.deadline() ?? 0
+        // Not for one among several.
+        w.table.hold(w.now + 5 * SECOND)
+        assert w.table.deadline() == .Some(end)
+        w.table.seats[1].taken = false
+        w.table.hold(w.now + 5 * SECOND)
+        assert w.table.deadline() == .Some(end + 5 * SECOND)
+        w.table.seats[1].taken = true
+        w.close()
+    }
+}

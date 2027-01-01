@@ -1,0 +1,65 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .58 .63 .72 sun .13 .11 .09 long .8 clouds .5 haze .70 .75 .80 thick .06 lamps .9 water .15 glitter 1 rain .45
+name: The Drowning
+points: 1500
+mode: shrines
+mode: rout
+land: humans
+land: gnawers 16 0 17 16
+land: saurians 16 16 17 17
+land: water-elves 0 16 16 17
+start: 0 0 8 8 2 2
+start: 25 0 8 8 30 2
+start: 25 25 8 8 30 30
+start: 0 25 8 8 2 30
+story: The dam held because the water elves asked it to. After the seal broke they stopped asking. Four villages had until the fifth morning.
+event: 5 - 9 7 5 3 The dam breaks. The low fields go under.
+event: 5 - 23 9 3 5 The dam breaks. The low fields go under.
+event: 5 - 19 23 5 3 The dam breaks. The low fields go under.
+event: 5 - 7 19 3 5 The dam breaks. The low fields go under.
+event: 5 - 11 11 3 3 The dam breaks. The low fields go under.
+event: 5 - 19 11 3 3 The dam breaks. The low fields go under.
+event: 5 - 19 19 3 3 The dam breaks. The low fields go under.
+event: 5 - 11 19 3 3 The dam breaks. The low fields go under.
+event: 8 ~ 12 8 2 2 The water is still rising.
+event: 8 ~ 23 12 2 2 The water is still rising.
+event: 8 ~ 19 23 2 2 The water is still rising.
+event: 8 ~ 8 19 2 2 The water is still rising.
+event: 8 ~ 12 12 2 2 The water is still rising.
+event: 8 ~ 19 12 2 2 The water is still rising.
+event: 8 ~ 19 19 2 2 The water is still rising.
+event: 8 ~ 12 19 2 2 The water is still rising.
+map:
+........TTT.....~oo......f.f.....
+......f.TTT.....~...f..c.ff......
+..==....TTT.w...-..fff........=..
+...==......w11.........hhh...==..
+....==.h...w11......w....h..==...
+f....===========B============....
+.f...=.....ww...~......11..=...f.
+ff.hh=...ggggg..~TTf...11..=h....
+...h.=111ggggg.S~TT11p.11..=..TTT
+.c.h.=111ggggg..-..11..ggg.=..TTT
+.....=........oo~..c...ggg.=..TTT
+..f..=..p..gggoo~..ggg.gggw=ww...
+.ff.w=..11.gggf.~..ggg.gggw=11w..
+..f..=.f11cggg..-..ggg.ggg.=11...
+o....=.TT......-~-..foo....=.....
+o....=.TT.....-----..oo.S..=.....
+~~-..B~~~-~~~-~-S-~-~~~-~~~B..-~~
+.....=..S.oo..-----.....TT.=....o
+.....=....oof..-~-......TT.=....o
+...11=.ggg.ggg..-..gggc11f.=..f..
+..w11=wggg.ggg..~.fggg.11..=w.ff.
+...ww=wggg.ggg..~ooggg..p..=..f..
+TTT..=.ggg...c..~oo........=.....
+TTT..=.ggg..11..-..ggggg111=.h.c.
+TTT..=..11.p11TT~S.ggggg111=.h...
+....h=..11...fTT~..ggggg...=hh.ff
+.f...=..11......~...ww.....=...f.
+....============B===========....f
+...==..h....w......11w...h.==....
+..==...hhh.........11w......==...
+..=........fff..-...w.TTT....==..
+......ff.c..f...~.....TTT.f......
+.....f.f......oo~.....TTT........

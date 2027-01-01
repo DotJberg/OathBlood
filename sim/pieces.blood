@@ -1,0 +1,311 @@
+namespace sim.outliers
+
+// One squad alone against typical ones, led as well as one can: it looks at everything it could do this turn, plays each
+// out on a copy, and weighs what it destroys against what it loses and against the worst blows it could get afterwards.
+// It tries out a bold, a sensible and a careful way of playing, and the best of them counts. Its foes are led twice: by a
+// normal computer player, and by one that always runs at it and strikes as hard as it can.
+// shortcut: it thinks one turn ahead, has no friends, and does not use tunnels to get away. Whoever only works with
+// friends (rally, surge, gate) is seen in whole matches alone.
+
+/// The squads that everyone meets, of each class and of most prices.
+const TYPICAL: [str; 12] = ["footmen", "spearmen", "archers", "knights", "axe-guard", "wolf-riders", "wardblades", "troll", "griffon-riders", "ballista", "leaf-wardens", "storm-mages"]
+const THREES: [str; 3] = ["footmen,spearmen,archers", "knights,axe-guard,storm-mages", "wolf-riders,troll,crossbows"]
+
+/// Open ground, and ground with cover on it. Both are the same from either side.
+const FIELDS: [(str, str); 2] = [
+    ("open", """
+    .................
+    .................
+    .................
+    .................
+    .................
+    .................
+    .................
+    .................
+    .................
+    .................
+    .................
+    """)
+    ("broken", """
+    .................
+    ....ff.....ff....
+    ....f..^^^..f....
+    ......w...w......
+    ...r....o....r...
+    ........o........
+    ...r....o....r...
+    ......w...w......
+    ....f..^^^..f....
+    ....ff.....ff....
+    .................
+    """)
+]
+
+/// How much worse a point lost is than a point won.
+const STYLES: [f64; 3] = [0.3, 1.0, 3.0]
+
+fn field(n: u64) -> rules.Board fails { rules.BadData } { rules.parse_board(FIELDS[n].0, "name: ${FIELDS[n].0}\npoints: 1000\nmode: rout\nstart: 1 3 2 5 1 5\nstart: 14 3 2 5 15 5\nmap:\n${FIELDS[n].1}")? }
+
+struct Fight { won: bool = false, hurt: f64 = 0.0, touched: bool = false, blows: i32 = 0, first: bool = false, rounds: i32 = 0 }
+
+/// Against whom, by name, and as positions in the book.
+struct Trial { name: str, foes: Vec<u64> }
+
+fn trials_of(book: rules.Book, only: str) -> Vec<Trial> fails { BadOption } {
+    let names: Vec<str> = if only.is_empty() { [n.clone() for n in TYPICAL] } else { [only.clone()] }
+    if only.is_empty() { for n in THREES { names.push(n.clone()) } }
+    let out: Vec<Trial> = []
+    for name in names {
+        let foes: Vec<u64> = []
+        for id in name.split(",") { foes.push(book.find(id) ?? fail BadOption { why: "no unit $id" }) }
+        out.push(Trial { name: name.clone(), foes })
+    }
+    out
+}
+
+fn piece_file(o: OutlierOptions, book: rules.Book, u: u64) -> str { "${o.to}/piece_${book.units[u].id}_${o.seed}_${o.games}.tsv" }
+
+/// Everything about one unit alone.
+fn pieces(boards: Vec<rules.Board>, book: rules.Book, u: u64, trials: Vec<Trial>, games: u64, seed: u64) -> Log needs { std.sys.Stdio } fails { rules.Illegal } {
+    let log = Log {}
+    for f in 0..boards.len() {
+        let board = boards[f]
+        for t in trials { for charging in [true, false] { for game in 0..games {
+            let best = Fight {}
+            let style: u64 = 0
+            for k in 0..STYLES.len() {
+                let one = duel_alone(board, book, u, t.foes, charging, STYLES[k], seed * 1000 + game, false)?
+                if k == 0 || one.won && !best.won || one.won == best.won && one.hurt < best.hurt { best = one; style = k }
+            }
+            // The example says which way of playing it was: match 7 is game 2 in style 1.
+            let at = Place { game: game * STYLES.len() + style, round: best.rounds }
+            let key = "piece/${book.units[u].id}/${t.name}/${FIELDS[f].0}/${if charging { "charging" } else { "computer" }}"
+            log.yes("$key/won", best.won, at)
+            log.note("$key/hurt", best.hurt, at)
+            log.yes("$key/untouched", best.won && !best.touched, at)
+            log.yes("$key/first blow fells", best.first, at)
+            log.yes("$key/every blow fells", best.won && best.blows.to_u64() <= t.foes.len(), at)
+            log.note("$key/rounds", best.rounds.to_f64(), at)
+        } } }
+    }
+    log
+}
+
+fn show_piece(book: rules.Book, o: OutlierOptions) -> str needs { std.sys.Stdio } fails { rules.Illegal, rules.BadData, BadOption } {
+    let u = book.find(o.unit) ?? fail BadOption { why: "say which --unit and --foes" }
+    let trials = trials_of(book, if o.foes.is_empty() { TYPICAL[0] } else { o.foes })?
+    let f = FIELDS.find_index({ f => f.0 == o.map }) ?? 0
+    let n = o.show.to_u64()
+    // An easy level stands for the ones that always run at it.
+    let r = duel_alone(field(f)?, book, u, trials[0].foes, o.level == "easy", STYLES[n % STYLES.len()], o.seed * 1000 + n / STYLES.len(), true)?
+    "${if r.won { "won" } else { "not won" }} in round ${r.rounds}, lost ${fixed(r.hurt)}% of its health, attacked ${r.blows} times\n"
+}
+
+fn duel_alone(board: rules.Board, book: rules.Book, u: u64, foes: Vec<u64>, charging: bool, care: f64, seed: u64, show: bool) -> Fight needs { std.sys.Stdio } fails { rules.Illegal } {
+    let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[u], foes.clone()], teams: [0, 1], seed, bowl: 0 })
+    let bot = rules.Bot.new(m, seed, .Normal)
+    let out = Fight {}
+    let shown: i32 = 0
+    while !m.over {
+        let was = m.clone()
+        let p = m.turn
+        if p == 0 { lead_well(mut m, care)? } else if charging { run_at_it(mut m)? } else { bot.play(mut m)? }
+        if show {
+            if shown != was.round { std.sys.Stdio.write_out("\n== round ${was.round} ==\n${sim.duel.picture(was, book)}") catch { _ => {} } }
+            shown = was.round
+            std.sys.Stdio.write_out(sim.duel.told(m, book, p)) catch { _ => {} }
+        }
+        for e in m.events { if e is .Hit { squad, damage, soaked, .. } {
+            if squad == 0 && damage + soaked > 0 {
+                out.touched = true
+                out.hurt += damage.to_f64() * 100.0 / m.stats[u].hp.to_f64()
+            }
+        } }
+        if p == 0 && m.orders[m.orders.len() - 1] is .Act { target: .Some(t), .. } {
+            let felled = [d for d in 1..m.squads.len() if was.squads[d].hp == was.stats[was.squads[d].kind].hp && m.events.any({ e => e is .Fell { squad, .. } && squad == d })]
+            if out.blows == 0 && !(t is .Tile(_)) { out.first = !felled.is_empty() }
+            out.blows += 1
+        }
+        m.events.clear()
+    }
+    out.won = m.winner == .Some(0) && [s for s in m.squads if s.owner == 1 && s.hp > 0].is_empty()
+    out.rounds = m.round
+    out
+}
+
+/// The places squad `i` could go to and stop, with where it stands.
+fn stops(m: rules.Match, i: u64, known: Vec<bool>) -> Vec<rules.Spot> { [m.board.spot(c) for c in m.reach(i, known).cells if m.can_stop(i, known, m.board.spot(c))] }
+
+/// What the worst blow of each foe would take from squad 0 at a place, in health, before squad 0 goes again. `twice`
+/// when a foe may have two goes until then: the last of this round and the first of the next.
+struct Dangers { then: rules.Match, ways: Vec<(u64, Vec<rules.Spot>)>, known: Map<u64, i32> = Map.new() }
+
+fn Dangers.new(m: rules.Match, twice: bool) -> Dangers {
+    let then = m.clone()
+    // shortcut: every foe walks twice as far then, though only one of them has two goes. Careful enough for one squad alone.
+    if twice { for k in 0..then.stats.len() { then.stats[k].moves *= 2 } }
+    // It will have left the place where it stands now, so that place is free for them.
+    let others = [i != 0 for i in 0..m.squads.len()]
+    let ways: Vec<(u64, Vec<rules.Spot>)> = []
+    for f in 1..m.squads.len() {
+        if m.squads[f].hp == 0 { continue }
+        // On its own turn it may walk again.
+        then.squads[f] = rules.Squad { spent: 0, struck: false, done: false, effects: m.squads[f].effects & ~rules.HALTED, ..m.squads[f] }
+        ways.push((f, if m.stats[m.squads[f].kind].attack == rules.SIEGE { [m.squads[f].at] } else { stops(then, f, others) }))
+    }
+    Dangers { then, ways }
+}
+
+fn Dangers.at(mut d: Dangers, at: rules.Spot) -> i32 {
+    let cell = d.then.board.cell(at)
+    if d.known.lookup(cell) is .Some(n) { return n }
+    d.then.squads[0].at = at
+    let me = d.then.stats[d.then.squads[0].kind]
+    let sum: i32 = 0
+    for w in d.ways {
+        let u = d.then.stats[d.then.squads[w.0].kind]
+        let worst: i32 = 0
+        for s in w.1 {
+            if s == at || s.steps_to(at) > u.far + 1 || !d.then.can_hit(u, s, at, me.class) { continue }
+            worst = std.num.max(worst, d.then.damage(w.0, s, d.then.swing(w.0, s, 0), 0))
+        }
+        sum += worst
+    }
+    let n = std.num.max(sum - d.then.squads[0].shield, 0)
+    d.known.insert(cell, n)
+    n
+}
+
+/// Everything worth trying from a place: enemies in reach, and what its skill can be aimed at.
+fn aims(m: rules.Match, to: rules.Spot, known: Vec<bool>) -> Vec<rules.Target> {
+    let foes = [f for f in 1..m.squads.len() if known[f]]
+    let out: Vec<rules.Target> = [rules.Target.Squad(f) for f in foes]
+    let u = m.stats[m.squads[0].kind]
+    let spots: Vec<rules.Spot> = match rules.SKILLS[u.skill].aim {
+        .Around => [to]
+        .Friend => []
+        .Way => [rules.Spot { x: to.x + s.0, y: to.y + s.1 } for s in AROUND]
+        .Enemy => [m.squads[f].at for f in foes]
+        .Ground => if u.skill == rules.TUNNEL { [] } else if u.skill == rules.FORTIFY { [rules.Spot { x: to.x + s.0, y: to.y + s.1 } for s in AROUND] } else { [m.squads[f].at for f in foes] }
+    }
+    if u.skill != rules.NO_SKILL { for s in spots { out.push(.Skill(s)) } }
+    [t for t in out if m.can_attack(0, to, t, known)]
+}
+
+const AROUND: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+
+/// Tiles from a place to the nearest foe.
+fn nearest(m: rules.Match, at: rules.Spot) -> i32 {
+    let near: i32 = 99
+    for f in 1..m.squads.len() { if m.squads[f].hp > 0 { near = std.num.min(near, at.steps_to(m.squads[f].at)) } }
+    near
+}
+
+/// One order for squad 0: the best attack and the best place after it, or the best place without an attack.
+fn lead_well(mut m: rules.Match, care: f64) fails { rules.Illegal } {
+    let me = m.squads[0]
+    if me.hp == 0 || me.done { return m.end_turn() }
+    let known = m.known_to(m.team_of(0))
+    let mine = m.army_left(0)
+    let theirs = m.army_left(1)
+    let ends = stops(m, 0, known)
+    // Whoever begins a round comes last in the next one, so the others have a go more before squad 0 goes again.
+    let twice = m.order[(m.round.to_u64() + m.order.len() - 1) % m.order.len()] == 0
+    let calm = Dangers.new(m, twice)
+    let hp = m.stats[me.kind].hp.to_f64()
+    let cost = m.stats[me.kind].cost.to_f64()
+    let best = me.at
+    let blow: Option<rules.Target> = .None
+    let most = -1e9f64
+    for to in ends {
+        let value = -care * cost * std.num.min(calm.at(to), me.hp).to_f64() / hp - 0.1 * nearest(m, to).to_f64()
+        if value > most { best = to; most = value; blow = .None }
+        if me.struck { continue }
+        for t in aims(m, to, known) {
+            let then = m.clone()
+            if !(try { then.act(0, to, .Some(t))?; true } catch { rules.Illegal { .. } => false }) { continue }
+            let won = (theirs - then.army_left(1)).to_f64()
+            let lost = (mine - then.army_left(0)).to_f64()
+            let value = won - care * lost
+            if then.over { value += if then.winner == .Some(0) { 10_000.0 } else { -10_000.0 } } else {
+                let danger = Dangers.new(then, twice)
+                let least = danger.at(then.squads[0].at)
+                if !then.squads[0].done && least > 0 { for s in stops(then, 0, then.known_to(0)) { least = std.num.min(least, danger.at(s)) } }
+                value -= care * cost * std.num.min(least, then.squads[0].hp).to_f64() / hp
+            }
+            // A blow for nothing is no better than none.
+            if value > most + 0.5 { best = to; most = value; blow = .Some(t) }
+        }
+    }
+    m.act(0, best, blow)?
+}
+
+/// One order for the foes: strike it as hard as possible, or walk at it. They always know where it is, but strike only what they see.
+fn run_at_it(mut m: rules.Match) fails { rules.Illegal } {
+    let .Some(f) = m.squads.find_index({ s => s.owner == 1 && s.hp > 0 && !s.done }) else { return m.end_turn() }
+    let known = m.known_to(m.team_of(f))
+    let prey = m.squads[0].at
+    let best = m.squads[f].at
+    let blow: Option<rules.Target> = .None
+    let most: i32 = 0
+    let near = 999
+    for to in stops(m, f, known) {
+        if known[0] && m.can_attack(f, to, .Squad(0), known) {
+            let n = m.damage(f, to, m.swing(f, to, 0), 0)
+            if n > most { most = n; best = to; blow = .Some(.Squad(0)) }
+        }
+        if most == 0 && to.steps_to(prey) < near { near = to.steps_to(prey); best = to }
+    }
+    // It has walked and struck, and stays.
+    if m.squads[f].struck && best != m.squads[f].at { best = m.squads[f].at }
+    m.act(f, best, blow)?
+}
+
+/// Who fells a full, dearer squad with one order in the open, by the forecast of the game: by hand it is the box over an enemy.
+fn blows(book: rules.Book) -> Log fails { rules.Illegal, rules.BadData } {
+    let log = Log {}
+    let board = rules.parse_board("blows", "name: blows\npoints: 1000\nmode: rout\nstart: 0 0 9 11 0 5\nstart: 9 0 8 11 16 5\nmap:\n${FIELDS[0].1}")?
+    for a in 0..book.units.len() { for d in 0..book.units.len() {
+        let (u, v) = (book.units[a].stats, book.units[d].stats)
+        if v.cost <= u.cost { continue }
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[a], [d]], teams: [0, 1], seed: 1, bowl: 0 })
+        // They stand as far apart as the attacker shoots, or as a charge needs.
+        let gap = if u.far > 1 { std.num.max(u.far, u.near) } else if u.skill == rules.LEAP { std.num.min(u.moves, 4) } else { std.num.min(u.moves + 1, 5) }
+        let left = m.players[0].start == 0
+        let foe = rules.Spot { x: if left { 9 } else { 8 }, y: 5 }
+        m.place(0, rules.Spot { x: if left { foe.x - gap } else { foe.x + gap }, y: 5 })?
+        m.place(1, foe)?
+        let from = if u.far > 1 || u.skill == rules.LEAP { m.squads[0].at } else { rules.Spot { x: if left { foe.x - 1 } else { foe.x + 1 }, y: 5 } }
+        for (n, skill) in [(0u64, rules.NO_SKILL), (1, u.skill)] {
+            if n == 1 && !(skill is rules.VOLLEY | rules.DEADEYE | rules.FLURRY | rules.LEAP | rules.FIRESTORM | rules.BREATH) { continue }
+            if n == 0 && (u.skill == rules.LEAP || rules.matchup(book.matchups, u.attack, v.class) == 0) { continue }
+            let f = m.forecast(0, from, 1, skill, 0)
+            let need = v.hp + v.soak()
+            if f.hit.1 < need { continue }
+            log.note("blow/${book.units[a].id}/${if skill == rules.NO_SKILL { "attack" } else { rules.SKILLS[skill].name.clone() }}/${book.units[d].id}", if f.hit.0 >= need { 2.0 } else if f.hit.0 + f.hit.1 >= 2 * need { 1.0 } else { 0.5 }, Place {})
+        }
+    } }
+    for u in 0..book.units.len() { log.note("away/${book.units[u].id}", away(board, book, u)?.to_f64(), Place {}) }
+    log
+}
+
+/// How many tiles from its enemy a squad can end the turn in which it came 2 tiles nearer and struck it. Both are made too tough to fall.
+/// Whoever is in contact already may always strike and walk off, so that tells nothing.
+fn away(board: rules.Board, book: rules.Book, unit: u64) -> i32 fails { rules.Illegal } {
+    let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[unit], [unit]], teams: [0, 1], seed: 1, bowl: 0 })
+    let left = m.players[0].start == 0
+    let foe = rules.Spot { x: if left { 9 } else { 8 }, y: 5 }
+    let side: i32 = if left { -1 } else { 1 }
+    let to = rules.Spot { x: foe.x + side * book.units[unit].stats.far, y: 5 }
+    let home = rules.Spot { x: to.x + side * 2, y: 5 }
+    // Engines don't come nearer and shoot.
+    if !m.board.has(home.x, home.y) || book.units[unit].stats.attack == rules.SIEGE { return 0 }
+    m.place(0, home)?
+    m.place(1, foe)?
+    for i in 0u64..2 { m.squads[i].hp = 100_000 }
+    if !stops(m, 0, m.known_to(0)).contains(to) || !m.can_attack(0, to, .Squad(1), m.known_to(0)) { return 0 }
+    m.act(0, to, .Some(.Squad(1)))?
+    let most = m.squads[0].at.steps_to(m.squads[1].at)
+    if !m.squads[0].done { for s in stops(m, 0, m.known_to(0)) { most = std.num.max(most, s.steps_to(m.squads[1].at)) } }
+    most
+}

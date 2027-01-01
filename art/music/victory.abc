@@ -1,0 +1,40 @@
+X:1
+T:The Oath Kept
+C:Blood Game
+%use we win
+% Victory. The main theme in the bright major, ending on the high home note.
+%once 12
+%tone -1 6
+%%MIDI beat 92 84 78 4
+M:4/4
+L:1/8
+Q:1/4=108
+K:D
+V:1 name="Recorder"
+%%MIDI channel 1
+!f! d4 a3 g | f2 g2 a2 d'2 | b3 a c'2 e'2 | d'8- | d'4 z4 |
+V:2 name="Horn"
+%%MIDI channel 2
+!f! D4 A3 G | F2 G2 A2 d2 | B3 A c2 e2 | d8- | d4 z4 |
+V:3 name="Strings"
+%%MIDI channel 3
+!f! [DFA]8 | [DFA]4 [DFB]4 | [DGB]4 [EAc]4 | [Adf]8- | [Adf]4 z4 |
+V:5 name="Bass"
+%%MIDI channel 5
+!f! D,,4 D,,2 A,,2 | D,,4 B,,4 | G,,4 A,,4 | D,,8- | D,,4 z4 |
+V:7 name="Harp"
+%%MIDI channel 7
+!f! D,A,DF Adfa | D,A,DF B,DFB | G,DGB A,EAc | D/F/A/d/ f/a/d'/f'/ a'4 | z8 |
+V:9 name="Choir"
+%%MIDI channel 9
+!mf! [FA]8 | [FA]4 [FB]4 | [GB]4 [Ac]4 | !f! [Adf]8- | [Adf]4 z4 |
+V:11 name="Bell"
+%%MIDI channel 11
+!f! d8 | z4 b4 | g4 a4 | [dd']8 | z8 |
+V:12 name="War drums"
+%%MIDI channel 12
+[K:C]
+!f! C2 FF C2 FF | C2 FF C2 FF | C2 FF F/F/F/F/ F/F/F/F/ | [CE]4 z2 FF | C4 z4 |
+V:14 name="Low brass"
+%%MIDI channel 14
+!f! [D,A,]4 [D,A,]4 | [D,A,]4 [B,,F,]4 | [G,,D,]4 [A,,E,]4 | [D,A,]8- | [D,A,]4 z4 |

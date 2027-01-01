@@ -1,0 +1,409 @@
+namespace game
+
+// The window: its mode, its size, its frame rate, and how big a unit of the interface is on it.
+
+/// Under this many frames in a second nobody notices, and a hidden game costs next to nothing.
+const HIDDEN_FPS: i32 = 20
+/// The most in menus, and in a game behind another window. They look no better with more.
+const CALM_FPS: i32 = 60
+/// While the player thinks, only fighters breathe and marks glow, and all of that is slow. It begins after this many
+/// seconds, and only if the player wants to save power.
+const RESTING_FPS: i32 = 30
+/// Menus on a computer that can't hold 60, and how many seconds in a row it has to fall short for that.
+const SLOW_FPS: i32 = 30
+const SHORT_FALLS: i32 = 5
+const REST_AFTER: f64 = 3.0
+/// The most frames in a second, where neither a limit nor Vsync says less.
+const MOST_FPS: i32 = 1000
+
+struct Window {
+    now: Settings
+    faces: Faces = Faces {}
+    /// The pace in force: what `beat` said, and the mode of the window.
+    paced: Option<(i32, i32, i32)> = .None
+    /// How many pictures in a second the screen shows, and when it was asked. A laptop shows fewer on its battery, and
+    /// the window may move to another screen.
+    hz: i32 = 0
+    rated: f64 = -1.0
+    /// The piece of the interface under the mouse.
+    under: Under
+    paints: Paints
+    /// The size of the monitor. A fullscreen window changes what the monitor says about itself.
+    screen: (i32, i32)
+    /// The size letters should have, and since when. Dragging the edge of the window would load them again and again.
+    letters: f32 = 0.0
+    asked: f64 = 0.0
+    meter: Meter = Meter {}
+    strain: Strain = Strain {}
+    /// The computer couldn't hold 60 frames in the menus, so they have 30 until the game is closed.
+    slow: bool = false
+    /// When to look once more whether the window fits its screen, or 0. Linux puts the frame around it a little later.
+    settles: f64 = 0.0
+    /// When something last moved or the player did something, and where the mouse and the view of the map were.
+    stirred: f64 = 0.0
+    seen: Vec<f32> = []
+    /// It draws less, because nothing happens.
+    resting: bool = false
+}
+
+/// There is no screen for a window, for example because a Mac's display is asleep.
+struct NoScreen {}
+
+fn Window.open(s: Settings) -> Window needs { raylib.RL, raylib.Pixels, std.tasks.Tasks } fails { NoScreen } {
+    raylib.RL.SetTraceLogLevel(raylib.LOG_ERROR)
+    // It keeps running when minimised, so an online match and the music go on.
+    let flags = raylib.FLAG_WINDOW_HIGHDPI | raylib.FLAG_WINDOW_RESIZABLE | raylib.FLAG_WINDOW_ALWAYS_RUN | raylib.FLAG_WINDOW_HIDDEN
+    if s.smooth { flags |= raylib.FLAG_MSAA_4X_HINT }
+    // Vsync is not one of them: `pace` sets it, and raylib would only set it back.
+    raylib.RL.SetConfigFlags(flags)
+    raylib.RL.InitWindow(s.width, s.height, c"OathBlood")
+    if !raylib.RL.IsWindowReady() { fail NoScreen {} }
+    raylib.RL.glfwSetInputMode(raylib.RL.glfwGetCurrentContext(), raylib.GLFW_STICKY_MOUSE_BUTTONS, 1)
+    load_shapes()
+    raylib.RL.SetWindowMinSize(1280, 720)
+    raylib.RL.SetExitKey(0)
+    let w = Window { now: Settings { mode: WINDOWED, ..s }, under: Under { piece: std.sync.Atomic.new(0), fence: std.sync.Atomic.new(0), overlay: std.sync.Atomic.new(0) }, paints: Paints.load(), screen: (s.width, s.height) }
+    w.measure()
+    // A Mac only fills the screen with a window that is there.
+    let mac = std.os.target() is .MacOs
+    if mac { show_dark() }
+    if s.mode == WINDOWED { raylib.RL.FitWindow(s.width, s.height) }
+    w.become(s)
+    if !mac { show_dark() }
+    w
+}
+
+/// Shows the window, dark until the first picture is there. Windows paints an empty one white.
+fn show_dark() needs { raylib.RL } {
+    for shown in [false, true] {
+        if shown { raylib.RL.glfwShowWindow(raylib.RL.glfwGetCurrentContext()) }
+        raylib.RL.BeginDrawing()
+        raylib.RL.ClearBackground(rgb(INK))
+        raylib.RL.EndDrawing()
+    }
+}
+
+fn Window.measure(mut w: Window) needs { raylib.RL } {
+    if raylib.RL.IsWindowState(raylib.FLAG_FULLSCREEN_MODE) { return }
+    let screen = raylib.RL.GetCurrentMonitor()
+    w.screen = (raylib.RL.GetMonitorWidth(screen), raylib.RL.GetMonitorHeight(screen))
+}
+
+fn Window.close(mut w: Window) needs { raylib.RL } {
+    w.faces.drop()
+    raylib.RL.CloseWindow()
+}
+
+/// Changes the window to match the settings.
+fn Window.become(mut w: Window, s: Settings) needs { raylib.RL } {
+    let old = w.now
+    w.now = s
+    let resized = s.width != old.width || s.height != old.height
+    if s.mode == old.mode && !(resized && s.mode != BORDERLESS) { return }
+    if s.mode != old.mode {
+        if std.os.target() is .MacOs {
+            let _ = raylib.RL.MacFullscreen(if s.mode == WINDOWED { 0 } else { 1 })
+            return
+        }
+        w.leave()
+        // A borderless window stays where it is when another one is clicked. A fullscreen one steps aside.
+        raylib.RL.glfwSetWindowAttrib(raylib.RL.glfwGetCurrentContext(), raylib.GLFW_AUTO_ICONIFY, if s.mode == FULLSCREEN { 1 } else { 0 })
+        if s.mode == BORDERLESS { return raylib.RL.ToggleBorderlessWindowed() }
+        if s.mode == FULLSCREEN {
+            raylib.RL.ToggleFullscreen()
+            // It takes the monitor's own size by itself. Asking for that once more would switch the screen twice.
+            if (s.width, s.height) == w.screen { return }
+        }
+    }
+    if s.mode == FULLSCREEN { raylib.RL.glfwSetWindowSize(raylib.RL.glfwGetCurrentContext(), s.width, s.height) } else if !covers_screen() {
+        raylib.RL.FitWindow(s.width, s.height)
+        w.settles = raylib.RL.GetTime() + 0.3
+    }
+}
+
+/// Back to an ordinary window.
+fn Window.leave(w: Window) needs { raylib.RL } {
+    if raylib.RL.IsWindowState(raylib.FLAG_BORDERLESS_WINDOWED_MODE) { raylib.RL.ToggleBorderlessWindowed() }
+    if raylib.RL.IsWindowState(raylib.FLAG_FULLSCREEN_MODE) { raylib.RL.ToggleFullscreen() }
+}
+
+fn covers_screen() -> bool needs { raylib.RL } {
+    raylib.RL.IsWindowState(raylib.FLAG_FULLSCREEN_MODE) || raylib.RL.IsWindowState(raylib.FLAG_BORDERLESS_WINDOWED_MODE) || raylib.RL.MacFullscreen(-1) == 1
+}
+
+/// The settings with the size the player dragged the window to, so it opens like that next time.
+fn Window.size_now(w: Window) -> Settings needs { raylib.RL } {
+    if w.now.mode != WINDOWED || covers_screen() || raylib.RL.IsWindowMinimized() { return w.now }
+    // Windows are asked for in pixels, only on a Mac in points.
+    let (width, height) = if std.os.target() is .MacOs { (raylib.RL.GetScreenWidth(), raylib.RL.GetScreenHeight()) } else { (raylib.RL.GetRenderWidth(), raylib.RL.GetRenderHeight()) }
+    Settings { width, height, ..w.now }.sane()
+}
+
+/// How many frames in a second there should be, or 0 for as many as there can be. `play` is whether a match is on the
+/// screen and no menu covers it, `front` whether the player is in this window, `still` whether nothing has happened for a while,
+/// `slow` whether 60 are too many for this computer.
+fn Settings.frames(s: Settings, play: bool, front: bool, still: bool, slow: bool) -> i32 {
+    if still && s.saving { return RESTING_FPS }
+    if play && front { return s.limit }
+    let most = if slow && !play { SLOW_FPS } else { CALM_FPS }
+    if s.limit > 0 { std.num.min(s.limit, most) } else { most }
+}
+
+/// The menu timer stays at 60; dividing a 165 Hz screen into whole refreshes made it 57.
+fn pace_for(hz: i32, frames: i32, synced: bool, play: bool) -> (i32, i32) {
+    if !synced { (0, frames) } else if !play { (1, frames) } else { beat(hz, frames, frames != 0) }
+}
+
+/// With Vsync on, how many pictures of a screen with `hz` each frame stays, and how many frames the timer allows. A
+/// timer of 60 on a screen with 144 shows some frames for two pictures and some for three, which looks jerky. So the
+/// screen keeps the time where it can: if that gives `frames`, and with `most` also if it gives a little less. More than
+/// `frames` there never are then, on any screen.
+fn beat(hz: i32, frames: i32, most: bool) -> (i32, i32) {
+    // Windows says 0 or 1 for a screen it doesn't know, for example over remote desktop.
+    if hz < 30 { return (1, frames) }
+    if most && frames > 0 {
+        let n = std.num.max((hz + frames - 1) / frames, 1)
+        if n == 1 || n <= 4 && hz * 4 >= 3 * frames * n && !(std.os.target() is .MacOs) { return (n, std.num.min(hz * 105 / (100 * n), frames)) }
+        return (1, frames)
+    }
+    // Without a limit too: a Mac lets two frames through at once and then waits for two pictures.
+    if frames == 0 || frames > hz { return beat(hz, hz, false) }
+    let n = std.num.max((hz + frames / 2) / frames, 1)
+    let fits = (hz - n * frames).abs() * 50 <= n * frames
+    // shortcut: a Mac may ignore more than one picture, so its timer does that, uneven on an outer screen with 144.
+    // Try it there when somebody sees it.
+    if !fits || n > 4 || n > 1 && std.os.target() is .MacOs { return (1, frames) }
+    // The timer is a little faster than the screen, so it only acts where Vsync doesn't work.
+    (n, hz * 105 / (100 * n))
+}
+
+/// Sets how fast frames come. `lively` is whether something moves, `loading` whether frames may be slow for another reason,
+/// `view` what the player sees of the map. While frames are `timed` nothing may hold them back.
+fn Window.pace(mut w: Window, play: bool, lively: bool, loading: bool, view: Vec<f32>, timed: bool) needs { raylib.RL } {
+    if w.settles > 0.0 && raylib.RL.GetTime() > w.settles {
+        w.settles = 0.0
+        if !covers_screen() { raylib.RL.FitWindow(w.now.width, w.now.height) }
+    }
+    let p = raylib.RL.GetMousePosition()
+    let seen: Vec<f32> = [p.x, p.y]
+    seen.append_copy(view)
+    let touched = raylib.RL.GetKeyPressed() != 0 || raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT) || raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_RIGHT) || raylib.RL.GetMouseWheelMove() != 0.0
+    if lively || touched || seen != w.seen { w.stirred = raylib.RL.GetTime() }
+    w.seen = seen
+    let s = w.now
+    let still = raylib.RL.GetTime() - w.stirred > REST_AFTER
+    w.resting = still && s.saving
+    let small = raylib.RL.IsWindowMinimized()
+    let front = raylib.RL.IsWindowFocused()
+    let frames = if small { HIDDEN_FPS } else { s.frames(play, front, still, w.slow) }
+    let synced = s.vsync && !small
+    // Asking takes too long for every frame.
+    if synced && raylib.RL.GetTime() - w.rated >= 1.0 {
+        w.rated = raylib.RL.GetTime()
+        w.hz = raylib.RL.GetMonitorRefreshRate(raylib.RL.GetCurrentMonitor())
+    }
+    let (stay, timer) = pace_for(w.hz, frames, synced, play)
+    let wish = if timed { (0i32, MOST_FPS, s.mode) } else { (stay, if timer == 0 { MOST_FPS } else { timer }, s.mode) }
+    if w.paced == .Some(wish) {
+        if play || small || !front || loading || frames != CALM_FPS { w.strain = Strain {} }
+        // A screen with 144 pictures shows 48 of these frames, and that is no fault of the computer.
+        if w.strain.add(raylib.RL.GetFrameTime(), if stay > 0 && w.hz >= 30 { std.num.min(w.hz / stay, timer) } else { frames }) { w.slow = true }
+        return
+    }
+    w.strain = Strain {}
+    w.paced = .Some(wish)
+    raylib.RL.glfwSwapInterval(wish.0)
+    raylib.RL.SetTargetFPS(wish.1)
+}
+
+/// Whether the menus come as fast as they should: this second's frames and their time, and how many seconds in a row
+/// were clearly too slow.
+struct Strain { frames: f32 = 0.0, time: f32 = 0.0, short: i32 = 0 }
+
+/// True once a computer has given clearly fewer frames than are `due` for some seconds: under 55 where 60 are due.
+fn Strain.add(mut s: Strain, time: f32, due: i32) -> bool {
+    s.frames += 1.0
+    s.time += time
+    if s.time < 1.0 { return false }
+    s = Strain { short: if s.frames * 60.0 < s.time * 55.0 * due.to_f32() { s.short + 1 } else { 0 } }
+    s.short >= SHORT_FALLS
+}
+
+/// Counts frames. What it says changes twice a second, so that it can be read.
+struct Meter {
+    /// This half second: its frames, their time and the slowest, in seconds. Then the slowest of the half before.
+    frames: f32 = 0.0
+    time: f32 = 0.0
+    slowest: f32 = 0.0
+    before: f32 = 0.0
+    /// Frames in a second, and the slowest frame of the last second in milliseconds.
+    fps: i32 = 0
+    worst: i32 = 0
+    resting: bool = false
+}
+
+fn Meter.add(mut m: Meter, time: f32, resting: bool) {
+    m.frames += 1.0
+    m.time += time
+    m.slowest = std.f32.max(m.slowest, time)
+    if m.time < 0.5 { return }
+    m = Meter {
+        before: m.slowest
+        fps: std.f32.round(m.frames / m.time).to_i32()
+        worst: std.f32.round(std.f32.max(m.slowest, m.before) * 1000.0).to_i32()
+        resting
+    }
+}
+
+/// Says that it saves power, or fewer frames would look like a fault.
+fn Meter.words(m: Meter) -> str { if m.resting { "${m.fps} fps, saving power" } else { "${m.fps} fps, ${m.worst} ms" } }
+
+/// In the lower right corner, above everything, in the strip that every screen leaves free below its buttons.
+fn Meter.show(m: Meter) needs { raylib.RL, Lettering } {
+    let words = m.words()
+    let wide = width(words, 16) + 12
+    let a = Area { x: Lettering.sheet().w - wide, y: Lettering.sheet().h - 16, w: wide, h: 16 }
+    fill(a, tint(INK, 170))
+    text(words, a.x + 6, a.y - 1, 16, DIM)
+}
+
+/// The interface for a window of this size, in points. Bigger windows get bigger letters, but also more
+/// room. It never outgrows the window: every screen has at least `PAGE_W` by `PAGE_H` units.
+fn sheet_for(width: i32, height: i32, dots: f32, percent: i32) -> Sheet {
+    let fit = std.num.min(width.to_f32() / PAGE_W.to_f32(), height.to_f32() / PAGE_H.to_f32())
+    let suits = if fit > 1.0 { 1.0 + (fit - 1.0) * 0.75 } else { fit }
+    // Letters are loaded in whole pixels, so the scale moves in small steps.
+    let scale = std.num.min(std.f32.round(suits * percent.to_f32() / 100.0 * 40.0) / 40.0, fit)
+    // The last unit may hang over the edge a little: a page that ends before it leaves a line of the last picture there.
+    // A hair less, or a page that fits exactly comes out one unit too long.
+    Sheet { scale, dots, w: std.f32.ceil(width.to_f32() / scale - 0.01).to_i32(), h: std.f32.ceil(height.to_f32() / scale - 0.01).to_i32() }
+}
+
+fn Window.sheet(mut w: Window) -> Sheet needs { raylib.RL } {
+    let width = std.num.max(raylib.RL.GetScreenWidth(), 1)
+    let s = sheet_for(width, std.num.max(raylib.RL.GetScreenHeight(), 1), raylib.RL.GetRenderWidth().to_f32() / width.to_f32(), w.now.scale)
+    let size = s.scale * s.dots
+    let now = raylib.RL.GetTime()
+    if size != w.letters { w.asked = now }
+    w.letters = size
+    if w.faces.fonts.is_empty() || now - w.asked > 0.15 { w.faces.fit(size) }
+    Sheet { tapped: tapped(raylib.MOUSE_BUTTON_LEFT), tapped_right: tapped(raylib.MOUSE_BUTTON_RIGHT), ..s }
+}
+
+/// A press and a release between two frames, which `IsMouseButtonPressed` misses.
+fn tapped(button: i32) -> bool needs { raylib.RL } {
+    let seen = raylib.RL.IsMouseButtonDown(button) || raylib.RL.IsMouseButtonReleased(button)
+    raylib.RL.glfwGetMouseButton(raylib.RL.glfwGetCurrentContext(), button) == 1 && !seen
+}
+
+/// Enter, also the one on the number block. Together with Alt it only changes the window.
+fn entered() -> bool needs { raylib.RL } { (raylib.RL.IsKeyPressed(raylib.KEY_ENTER) || raylib.RL.IsKeyPressed(raylib.KEY_KP_ENTER)) && !changes_window() }
+
+/// Alt and Enter go between a window and the whole screen, so that Enter means nothing else.
+fn changes_window() -> bool needs { raylib.RL } {
+    raylib.RL.IsKeyPressed(raylib.KEY_ENTER) && (raylib.RL.IsKeyDown(raylib.KEY_LEFT_ALT) || raylib.RL.IsKeyDown(raylib.KEY_RIGHT_ALT))
+}
+
+/// A page of `PAGE_W` by `PAGE_H` units in the middle of the window.
+fn Sheet.page(s: Sheet) -> Sheet {
+    let x = std.f32.floor((s.w - PAGE_W).to_f32() / 2.0 * s.scale)
+    let y = std.f32.floor((s.h - PAGE_H).to_f32() / 2.0 * s.scale)
+    Sheet { x, y, w: PAGE_W, h: PAGE_H, ..s }
+}
+
+test "the frame counter averages, and remembers a stutter for a second" {
+    let m = Meter {}
+    for _ in 0..32 { m.add(0.015625, false) }
+    assert (m.fps, m.worst) == (64, 16)
+    m.add(0.125, false)
+    for _ in 0..24 { m.add(0.015625, false) }
+    assert (m.fps, m.worst) == (50, 125)
+    for _ in 0..32 { m.add(0.015625, false) }
+    assert (m.fps, m.worst) == (64, 125)
+    for _ in 0..32 { m.add(0.015625, false) }
+    assert m.words() == "64 fps, 16 ms"
+    for _ in 0..16 { m.add(0.03125, true) }
+    assert m.words() == "32 fps, saving power"
+}
+
+test "only a match goes without a limit, and only Power saver slows it down" {
+    let s = Settings {}
+    for still in [false, true] {
+        assert (s.frames(true, true, still, false), s.frames(false, true, still, false), s.frames(true, false, still, false)) == (0, 60, 60)
+        assert (Settings { limit: 165 }).frames(true, true, still, false) == 165
+        assert (Settings { limit: 165 }).frames(false, true, still, false) == 60
+        assert (Settings { limit: 45 }).frames(false, false, still, false) == 45
+    }
+    let saver = Settings { saving: true }
+    assert (saver.frames(true, true, false, false), saver.frames(true, true, true, false), saver.frames(false, true, true, false)) == (0, 30, 30)
+}
+
+test "menus never draw more than 60 frames in a second, on any screen" {
+    let mac = std.os.target() is .MacOs
+    // Each frame stays for so many pictures, and that many frames come.
+    for (hz, stay, comes) in [(60i32, 1i32, 60i32), (75, 1, 60), (100, 2, 50), (120, 2, 60), (144, 3, 48), (165, 3, 55), (180, 3, 60), (240, 4, 60), (360, 1, 60)] {
+        let (n, timer) = beat(hz, 60, true)
+        assert n == if mac { 1 } else { stay }
+        assert timer <= 60 && std.num.min(hz / n, timer) == if mac { 60 } else { comes }
+    }
+    assert pace_for(165, 60, true, false) == (1, 60)
+    // Whatever a screen says about itself.
+    for hz in 0..600i32 {
+        for frames in [30i32, 45, 60] {
+            let (n, timer) = beat(hz, frames, true)
+            assert timer <= frames && timer > 0 && n >= 1
+        }
+    }
+}
+
+test "menus go to 30 frames where 60 are too many, and stay there" {
+    // How many frames are due and come, for how many seconds. Not for a short while, not for a little, and not because
+    // the screen has other steps.
+    for (due, comes, seconds, short) in [(60i32, 40i32, 7i32, true), (60, 50, 7, true), (48, 36, 7, true), (60, 40, 4, false), (60, 58, 60, false), (48, 48, 60, false), (55, 54, 60, false)] {
+        let s = Strain {}
+        assert [i for i in 0..comes * seconds if s.add(1.0 / comes.to_f32(), due)].is_empty() == !short
+    }
+    // A stutter now and then is none either.
+    let s = Strain {}
+    for _ in 0..30 {
+        assert !s.add(0.4, 60)
+        for _ in 0..180 { assert !s.add(1.0 / 60.0, 60) }
+    }
+    let s = Settings {}
+    assert (s.frames(false, true, false, true), s.frames(false, false, false, true), s.frames(true, true, false, true), s.frames(true, false, false, true)) == (30, 30, 0, 60)
+    assert (Settings { limit: 45 }).frames(false, true, false, true) == 30
+}
+
+test "frames are even on every usual screen" {
+    // What the player set is kept to, even if it doesn't suit the screen.
+    assert beat(144, 100, false) == (1, 100)
+    assert beat(59, 60, false).0 == 1 && beat(0, 60, true) == (1, 60) && beat(0, 0, false) == (1, 0)
+    // Whatever a screen says about itself, a match runs.
+    for (hz, most) in [(0i32, 0i32), (1, 0), (15, 0), (60, 63), (144, 151), (165, 173), (240, 252), (1000, 1050)] { assert beat(hz, 0, false) == (1, most) }
+    // The screen is the most there can be, and the timer only a little faster.
+    for hz in [60i32, 120, 144, 165, 360] { assert beat(hz, 0, false) == (1, hz * 105 / 100) && beat(hz, hz + 40, false) == beat(hz, 0, false) }
+}
+
+test "letters have the size of the window, whatever size they were loaded at" {
+    for size in LETTERS {
+        // From a window to the whole screen, and with the display scaling of Windows.
+        assert letters_for(size, sheet_for(1280, 720, 1.0, 100)) == size.to_f32()
+        // In whole pixels.
+        assert (letters_for(size, sheet_for(2560, 1440, 1.0, 100)) - size.to_f32() * 1.75).abs() <= 0.5
+        let scaled = sheet_for(1707, 960, 1.5, 100)
+        assert (letters_for(size, scaled) - size.to_f32() * scaled.scale).abs() <= 0.5
+    }
+    // A size between two takes the larger one.
+    assert letters_for(18, sheet_for(1280, 720, 1.0, 100)) == 20.0
+}
+
+test "every window has room for a page" {
+    for size in [(1280i32, 720i32), (1280, 800), (1366, 768), (1920, 1080), (2560, 1080), (5120, 1440), (3840, 2160)] {
+        for percent in SCALES {
+            let s = sheet_for(size.0, size.1, 1.0, percent)
+            assert s.w >= PAGE_W && s.h >= PAGE_H && s.scale > 0.5
+        }
+    }
+    assert sheet_for(1280, 720, 2.0, 100).scale == 1.0
+    assert sheet_for(3840, 2160, 1.0, 100).scale > 2.0
+}

@@ -1,0 +1,57 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .43 .47 .57 sun .14 .12 .10 long .6 clouds .7 haze .60 .62 .70 thick .03 lamps 1.2 shrine 3.5
+name: The Last Shrine
+points: 1500
+mode: shrines
+mode: rout
+land: humans
+land: orcs 16 0 17 16
+land: ryole 16 16 17 17
+land: hive 0 16 16 17
+start: 0 0 10 10 2 2
+start: 23 0 10 10 30 2
+start: 23 23 10 10 30 30
+start: 0 23 10 10 2 30
+story: Today. One shrine still answers. All the factions have marched here to keep the others away from it, and each of them says that it is only for safety.
+event: 8 r 12 11 2 1 The old walls around the shrine come down.
+event: 8 r 21 12 1 2 The old walls around the shrine come down.
+event: 8 r 19 21 2 1 The old walls around the shrine come down.
+event: 8 r 11 19 1 2 The old walls around the shrine come down.
+event: 8 r 11 13 1 2 The old walls around the shrine come down.
+event: 8 r 18 11 2 1 The old walls around the shrine come down.
+event: 8 r 21 18 1 2 The old walls around the shrine come down.
+event: 8 r 13 21 2 1 The old walls around the shrine come down.
+map:
+......f..TTT..^^.^^^^^^.f.f......
+.........TTT..^^.^^^^^^.ff.......
+..==...w.TTT..^^^^^^..c.......=..
+...==.cw.....11.c............==..
+....==.....c.11wwTTT.11vvv..==...
+.....==.vvvv.11..TTTw11v...==....
+f.....==...v...hhTTT..o...==.c..f
+.f..v..==..v.S.....hhoo..==..ww..
+ff..v...==.p........h..c==.v.....
+....vv..c==..o.gg......==..v..TTT
+^^c.11oo..=..oggg.p...==...v..TTT
+^^..11oo....##.#..###...pvvvc.TTT
+^^...w.hh..#r.......r#...........
+^^^.TTTh...#..w......#oo.S.111...
+^^^.TTT...p#.......w..g....111^^^
+^^^.TTT.........p....#gg..h.w.^^^
+..^cw.h..gg....pSp....gg..h.wc^..
+^^^.w.h..gg#....p.........TTT.^^^
+^^^111....g..w.......#p...TTT.^^^
+...111.S.oo#......w..#...hTTT.^^^
+...........#r.......r#..hh.w...^^
+TTT.cvvvp...###..#.##....oo11..^^
+TTT..v...==...p.gggo..=..oo11.c^^
+TTT..v..==......gg.o..==c..vv....
+.....v.==c..h........p.==...v..ff
+..ww..==..oohh.....S.v..==..v..f.
+f..c.==...o..TTThh...v...==.....f
+....==...v11wTTT..11.vvvv.==.....
+...==..vvv11.TTTww11.c.....==....
+..==............c.11.....wc.==...
+..=.......c..^^^^^^..TTT.w...==..
+.......ff.^^^^^^.^^..TTT.........
+......f.f.^^^^^^.^^..TTT..f......

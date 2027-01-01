@@ -1,0 +1,36 @@
+#!/bin/bash
+# Starts Blood.AppImage in clean containers of older systems and takes pictures: pack/try FILE OUT [ubuntu debian fedora]
+# Each picture is of the title, then of a match against the computer.
+set -euo pipefail
+file=$(realpath "$1"); out=$(realpath -m "$2"); shift 2
+[ $# -gt 0 ] || set -- ubuntu debian fedora
+mkdir -p "$out"
+base() { case $1 in ubuntu) echo ubuntu:22.04 ;; debian) echo debian:12 ;; fedora) echo fedora:36 ;; esac; }
+image() {
+  podman image exists "blood-try:$1" || podman build -q -t "blood-try:$1" - <<E2
+FROM docker.io/library/$(base "$1")
+RUN if command -v apt-get; then apt-get update -qq && apt-get install -y -qq --no-install-recommends xvfb xdotool imagemagick libgl1 libgl1-mesa-dri libx11-6 libxrandr2 libxinerama1 libxcursor1 libxi6; else dnf install -y -q xorg-x11-server-Xvfb xdotool ImageMagick mesa-libGL mesa-dri-drivers libXrandr libXinerama libXcursor libXi; fi
+E2
+}
+try() {
+  image "$1" > /dev/null
+  # Nothing of the game is in the current folder, and containers have no FUSE, so the file unpacks itself.
+  nice -n 15 podman run --rm --cpus 4 -v "$file:/Blood.AppImage:ro" -v "$out:/out" -e APPIMAGE_EXTRACT_AND_RUN=1 -e BLOOD_GAME_STDERR=1 -e DISPLAY=:9 -w /var "blood-try:$1" bash -c '
+    Xvfb :9 -screen 0 1600x900x24 >/dev/null 2>&1 & sleep 1
+    # A first start would fill the screen. The clicks below are for a window of this size in its middle.
+    mkdir -p ~/.local/state/blood-game && echo "{\"mode\":0,\"width\":1280,\"height\":800}" > ~/.local/state/blood-game/settings.json
+    /Blood.AppImage > /out/'"$1"'.log 2>&1 & 
+    click() { xdotool mousemove $1 $2; sleep .3; xdotool mousedown 1; sleep .15; xdotool mouseup 1; sleep 1; }
+    key() { xdotool keydown $1; sleep .15; xdotool keyup $1; sleep 1; }
+    shot() { import -window root -crop 1280x800+160+50 +repage /out/'"$1"'-$1.png; }
+    until xdotool search --name "^OathBlood$" >/dev/null; do kill -0 $! || { echo "it stopped"; exit 1; }; sleep 1; done
+    sleep 5; shot first
+    # A people, a name, no lessons, the title, a map with an army by chance, and into the match.
+    click 338 768; xdotool type --delay 80 Tester; key Return; sleep 3; click 947 546; sleep 8; shot title
+    key Return; sleep 1; shot play; click 1303 715; click 1222 774; sleep 30; click 800 661; sleep 5; shot match
+    kill -0 $! || { echo "it stopped"; exit 1; }
+    find / -xdev -name "collection*" -not -path "/proc/*" 2>/dev/null; ldd --version | head -1'
+}
+# One after the other: drawing without a graphics card takes every core it gets.
+for s in "$@"; do try "$s" > "$out/$s.txt" 2>&1 || true; done
+tail -n 3 "$out"/*.txt

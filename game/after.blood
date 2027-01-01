@@ -1,0 +1,691 @@
+namespace game
+
+// After a match: who won and why, what it cost everyone, the best squad, and the coins.
+
+/// How a player left the match before its end.
+@derive(Copy, Eq)
+enum Exit { None, Destroyed, Fled, Captured, Left }
+
+/// What the match cost one player, what they destroyed, and what they had left of what they brought, in points. `stray`
+/// is the part of `lost` that no enemy destroyed, but the land or their own side.
+@derive(Copy)
+struct Bill { squads: i32 = 0, fallen: i32 = 0, lost: i32 = 0, stray: i32 = 0, broke: i32 = 0, exit: Exit = .None, left: i32 = 0, brought: i32 = 0 }
+
+/// What one squad did: the health it took from enemies, what that was worth in points, the health it lost itself, and how
+/// many squads it finished off. And whether it fell, and in which round last.
+@derive(Copy)
+struct Feat { dealt: i32 = 0, worth: i32 = 0, taken: i32 = 0, felled: i32 = 0, fell: bool = false, round: i32 = 0 }
+
+/// Something that marks a player's line on the chart.
+@derive(Copy, Eq)
+enum Turn { Captured, Fled, Left, Swore }
+
+/// The hardest attack: who struck whom, for how much health, and in which round.
+@derive(Copy)
+struct Blow { by: u64, squad: u64, damage: i32, round: i32 }
+
+/// Everything counted from a match that was played again. `squads` are all of them as they were at the end, because a
+/// guest's own match doesn't know the hidden ones. `strength` has the points each player had at the start and after each
+/// round, and what the start of a round does counts with the round before. `falls` are the squads that fell, in order.
+struct Tale {
+    bills: Vec<Bill>
+    deeds: Vec<Feat>
+    shares: Vec<i64> = []
+    squads: Vec<rules.Squad> = []
+    strength: Vec<Vec<i32>> = []
+    turns: Vec<(i32, u64, Turn)> = []
+    falls: Vec<(u64, i32)> = []
+    blow: Option<Blow> = .None
+}
+
+fn strengths(m: rules.Match) -> Vec<i32> { [m.army_left(p) for p in 0..m.players.len()] }
+
+/// Plays a match again from its orders and counts. `.None` if the orders don't fit, which would be a bug or a cheat.
+fn tell_again(board: rules.Board, book: rules.Book, setup: rules.Setup, orders: Vec<rules.Order>) -> Option<Tale> {
+    let m = rules.Match.new(board, book, setup)
+    let t = Tale { bills: Vec.filled(m.players.len(), Bill {}), deeds: Vec.filled(m.squads.len(), Feat {}) }
+    // Which squad hurt each one last, and which player. A blood oath is a player's doing and no squad's.
+    let hurt: Vec<u64> = [i for i in 0..m.squads.len()]
+    let struck: Vec<u64> = [s.owner for s in m.squads]
+    for s in m.squads { t.bills[s.owner].squads += 1 }
+    t.strength.push(strengths(m))
+    for o in orders {
+        let round = m.round
+        // What the map does at the start of a round belongs to that round.
+        let when = round
+        let mover = m.turn
+        m.follow(o) catch { rules.Illegal { .. } => return .None }
+        // What a blood oath does is no single squad's doing.
+        let oath = o is .Swear { .. }
+        for e in m.events {
+            match e {
+                .Happened { .. } => when = m.round
+                .Hit { by, squad, damage, .. } => {
+                    hurt[squad] = if oath { squad } else { by }
+                    struck[squad] = if oath { mover } else { m.squads[by].owner }
+                    let u = book.units[m.squads[squad].kind].stats
+                    t.deeds[squad].taken += damage
+                    if oath || m.team_of(by) == m.team_of(squad) { continue }
+                    t.deeds[by].dealt += damage
+                    t.deeds[by].worth += damage * u.cost / u.hp
+                    if damage > if t.blow is .Some(b) { b.damage } else { 0 } { t.blow = .Some(Blow { by, squad, damage, round: when }) }
+                }
+                .Fell { squad, .. } => {
+                    let cost = book.units[m.squads[squad].kind].stats.cost
+                    let owner = m.squads[squad].owner
+                    t.bills[owner].fallen += 1
+                    t.deeds[squad].fell = true
+                    t.deeds[squad].round = when
+                    t.falls.push((squad, when))
+                    t.bills[owner].lost += cost
+                    if m.team_of(hurt[squad]) != m.team_of(squad) { t.deeds[hurt[squad]].felled += 1 }
+                    let by = struck[squad]
+                    if m.players[by].team != m.players[owner].team { t.bills[by].broke += cost } else { t.bills[owner].stray += cost }
+                }
+                // Back again, so it isn't lost. Whoever brought it down still did.
+                .Rose { squad, .. } => {
+                    let cost = book.units[m.squads[squad].kind].stats.cost
+                    let owner = m.squads[squad].owner
+                    t.bills[owner].fallen -= 1
+                    t.bills[owner].lost -= cost
+                    t.deeds[squad].fell = false
+                    let by = struck[squad]
+                    if m.players[by].team != m.players[owner].team { t.bills[by].broke -= cost } else { t.bills[owner].stray -= cost }
+                }
+                .Captured { player } => {
+                    t.bills[player].exit = .Captured
+                    t.turns.push((round, player, .Captured))
+                }
+                .Fled { player } => {
+                    t.bills[player].exit = .Fled
+                    t.turns.push((round, player, .Fled))
+                }
+                .Left { player } => {
+                    t.bills[player].exit = .Left
+                    t.turns.push((round, player, .Left))
+                }
+                .Swore { player, .. } => t.turns.push((round, player, .Swore))
+                _ => {}
+            }
+        }
+        m.events.clear()
+        if m.round != round { t.strength.push(strengths(m)) }
+    }
+    t.strength.push(strengths(m))
+    t.squads = m.squads.clone()
+    for p in 0..m.players.len() {
+        if !m.players[p].playing && t.bills[p].exit is .None { t.bills[p].exit = .Destroyed }
+        t.bills[p].left = m.army_left(p)
+        t.bills[p].brought = m.players[p].brought
+    }
+    t.shares = m.shares()
+    .Some(t)
+}
+
+/// A share in thousandths, as in "71.2%".
+fn percent(n: i64) -> str { if n % 10 == 0 { "${n / 10}%" } else { "${n / 10}.${n % 10}%" } }
+
+/// What all players lost that no enemy destroyed, in points.
+fn Tale.stray(t: Tale) -> i32 {
+    let all: i32 = 0
+    for b in t.bills { all += b.stray }
+    all
+}
+
+/// The player's squad that did the most, if any did something.
+fn Tale.best(t: Tale, m: rules.Match, me: u64) -> Option<u64> {
+    let best: Option<u64> = .None
+    for i in 0..t.deeds.len() {
+        if m.squads[i].owner == me && t.deeds[i].dealt > if best is .Some(b) { t.deeds[b].dealt } else { 0 } { best = .Some(i) }
+    }
+    best
+}
+
+/// Why the match ended the way it did, with the numbers that decided it. `shares` is what each team had left of its
+/// army, as `Match.shares` says, and `bills` say how each player left. A guest has neither before the host's record comes.
+fn reason(m: rules.Match, names: Vec<str>, shares: Vec<i64>, bills: Vec<Bill>) -> str {
+    let n = m.players.len()
+    // Who won, without a player whose army was gone while a partner fought on.
+    let team = if m.winner is .Some(t) { [p for p in 0..n if m.players[p].team == t] } else { [] }
+    let fit = [p for p in team if m.players[p].playing]
+    let helped = !fit.is_empty() && team.any({ p => names[p] == "You" && !m.players[p].playing })
+    let why = why_won(m, names, if helped { fit.clone() } else { team }, shares, bills)
+    if helped { "Your ${if fit.len() == 1 { "ally" } else { "allies" }} won it. $why" } else { why }
+}
+
+fn why_won(m: rules.Match, names: Vec<str>, team: Vec<u64>, shares: Vec<i64>, bills: Vec<Bill>) -> str {
+    let n = m.players.len()
+    let side = [bare(names[p]) for p in team]
+    let you = side.contains("You")
+    let winners: Vec<str> = if you { ["You"] } else { [] }
+    for w in side { if w != "You" { winners.push(w.clone()) } }
+    let who = std.text.join(winners, " and ")
+    let alive: Vec<u64> = []
+    for q in m.players { if q.playing && !alive.contains(q.team) { alive.push(q.team) } }
+    if m.winner is .Some(t) && m.goal is .Shrines && m.score[t] >= rules.shrine_goal(n) { return "$who held the most shrines ${times(m.score[t])}." }
+    if m.winner is .Some(t) && m.hunts() && m.score[t] >= m.rout_goal() { return "$who dealt ${m.rout_goal()} points of damage first." }
+    if m.goal is .Waves {
+        return if m.winner != .Some(rules.DEFENDERS) { "The last light went out in round ${m.round}, in wave ${m.wave()} of ${m.board.waves()}." } else if alive.len() > 1 { "$who held the last shrine until dawn." } else { "$who beat every wave." }
+    }
+    if m.goal is .Siege && alive.len() > 1 {
+        return if m.winner == .Some(rules.DEFENDERS) { "$who held the keep for ${rounds(m.last_round())}." } else { "$who took the keep." }
+    }
+    if alive.len() > 1 {
+        let end = "Round ${m.last_round()} was the last."
+        let .Some(t) = m.winner else { return "$end Nobody was ahead." }
+        let top = [m.score[o] for o in alive if o != t && m.score[o] >= m.score[t]].is_empty()
+        let next: i32 = 0
+        for o in alive { if o != t { next = std.num.max(next, m.score[o]) } }
+        if m.hunts() && top { return "$end $who had dealt the most damage: ${m.score[t]} points, and the next best $next." }
+        if m.goal is .Shrines && top { return "$end $who had led at the shrines most often: ${times(m.score[t])}${if next > 0 { ", and the next best ${times(next)}." } else { ". Nobody else had." }}" }
+        if m.goal is .Base && top { return "$end $who had taken more bases: ${m.score[t]}, and the next best $next." }
+        let kept = "$end $who had kept the most of ${if you { "your" } else { "their" }} army"
+        if shares.is_empty() { return "$kept." }
+        let rest: i64 = 0
+        for o in alive { if o != t && m.score[o] == m.score[t] { rest = std.num.max(rest, shares[o]) } }
+        return "$kept: ${percent(shares[t])}, and the next best ${percent(rest)}."
+    }
+    if alive.is_empty() {
+        // They all went in the same round, so it ended as when the time is up.
+        let how = if m.goal is .Base { "${if m.score.len() == 2 { "Both" } else { "All" }} bases fell in the same round." } else { "The last armies left the field in the same round." }
+        return if m.winner is .Some(_) { "$how $who had more of ${if you { "your" } else { "their" }} army left." } else { "$how Nobody had more of their army left." }
+    }
+    let last = "${if you || winners.len() > 1 { "are" } else { "is" }} the last on the field."
+    if m.goal is .Base && m.winner is .Some(t) && m.score[t] > 0 {
+        let losers = [p for p in 0..n if m.players[p].team != t]
+        // Of several enemies some may have lost their army and not their base.
+        if m.score[t] < losers.len().to_i32() { return "$who took a base and $last" }
+        let ours = losers.any({ p => names[p] == "You" })
+        return "$who took ${if losers.len() > 1 { if ours { "every base of your team" } else { "every enemy base" } } else if ours { "your base" } else { "the enemy base" }}."
+    }
+    // An army that loses such a rout has always run, unless its player left. Without the bills only the orders tell.
+    if m.goal is .Rout && !m.hunts() && m.winner is .Some(t) {
+        let losers = [p for p in 0..n if m.players[p].team != t]
+        let left = m.orders.any({ o => o is .Leave { player } && losers.contains(player) })
+        if if bills.is_empty() { !m.orders.is_empty() && !left } else { losers.all({ p => bills[p].exit == .Fled }) } {
+            return "${if losers.any({ p => names[p] == "You" }) { "Your" } else { "The enemy" }} ${if losers.len() > 1 { "armies" } else { "army" }} fled at ${rules.FLEE_PERCENT}%."
+        }
+    }
+    "$who $last"
+}
+
+/// The coins of a match as a sum: what for, and how many. They add up to what `rules.pay` says.
+fn pay_lines(points: i32, teams: bool, lasted: i32, won: bool) -> Vec<(str, i32)> {
+    let long: i32 = 99
+    let base = rules.pay(0, teams, long, won)
+    let full = rules.pay(points, teams, long, won)
+    let paid = rules.pay(points, teams, lasted, won)
+    let out: Vec<(str, i32)> = [(if won { if teams { "Won as a team" } else { "Won" } } else { "Fought to the end" }, base)]
+    if full != base { out.push(("Armies of $points points", full - base)) }
+    if paid != full { out.push(("Over in ${rounds(lasted)}", paid - full)) }
+    out
+}
+
+/// The page that is open, whose squads it shows, and how far their list is scrolled.
+@derive(Copy)
+struct Leaf { page: u64 = 0, whose: Option<u64> = .None, rows: Scroll = Scroll {} }
+
+/// A finished match, kept for the screen after it.
+pub struct After {
+    m: rules.Match
+    me: u64
+    /// As the screen shows them, and as the players chose them.
+    names: Vec<str>
+    raw: Vec<str>
+    tale: Option<Tale>
+    prize: i32
+    pay: Vec<(str, i32)>
+    verdict: str
+    /// Why it was cut off, if it was.
+    cut: str = ""
+    /// Hosting another match like it: alone, or for friends. Guests can't.
+    again: Option<bool> = .None
+    /// To watch it again. A list, so it can be taken out.
+    tape: Vec<Tape> = []
+    /// The name of the player's best squad, if it has one, and the names of all squads that are known, by number.
+    star: str = ""
+    called: Vec<str> = []
+    /// Opened from the past matches.
+    old: bool = false
+    /// Why the way back to the room is gone, in a few words.
+    gone: str = ""
+    leaf: Leaf = Leaf {}
+}
+
+fn After.won(f: After) -> bool { f.m.over && f.m.winner == .Some(f.m.players[f.me].team) }
+/// Out before the others were done.
+fn After.beaten(f: After) -> bool { !f.m.over && !f.m.players[f.me].playing }
+
+fn After.word(f: After) -> str {
+    if f.cut == GAVE_UP { "Gave up" } else if f.beaten() { "Defeat" } else if !f.m.over { "Ended early" } else if f.won() { "Victory" } else if f.m.winner is .None { "Draw" } else { "Defeat" }
+}
+
+/// Looks back on a match. Call it before leaving the line, which knows the record.
+fn Battle.look_back(b: Battle, book: rules.Book, line: Line, points: i32) -> After {
+    let tale: Option<Tale> = .None
+    let tape: Vec<Tape> = []
+    if line.tape(b.m, book) is .Some(t) {
+        tale = tell_again(t.board, book, t.setup, t.orders)
+        tape.push(t)
+    }
+    let again: Option<bool> = if line.table.is_empty() { .None } else { .Some(line.table[0].online()) }
+    let won = b.m.over && b.m.winner == .Some(b.team())
+    let sides = b.m.score.len() == 2 && b.m.players.len() > 2
+    let cut = if b.gave_up is .Some(_) { GAVE_UP } else if b.m.over { "" } else if line.lost() is .Some(why) { why } else if b.m.players[b.me].playing { GAVE_UP } else { "Your army is gone, and you left. The others fight on." }
+    let walked = !b.m.over && !line.guest.is_empty() && line.guest[0].abandoned_pay() > 0
+    let pay: Vec<(str, i32)> = if b.prize == 0 { [] } else if !walked { pay_lines(points, sides, b.m.pay_rounds(b.me), won) } else { [("The host ended a match you were in", b.prize)] }
+    let star = if tale is .Some(t) && t.best(b.m, b.me) is .Some(i) && b.roll.who(book, b.m, b.me, i) is .Some(v) { b.roll.squads[v].name.clone() } else { "" }
+    let called = [if b.roll.who(book, b.m, b.me, i) is .Some(v) { b.roll.squads[v].name.clone() } else { "" } for i in 0..b.m.squads.len()]
+    After { m: b.m.clone(), star, called, me: b.me, names: b.stage.names.clone(), raw: b.names.clone(), tale, prize: b.prize, pay, verdict: b.verdict.clone(), cut, again, tape }
+}
+
+fn App.after_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    wall()
+    let t = a.now - a.since
+    // With friends the room is still there, and the way back leads to it.
+    let room_open = !a.line.alone()
+    let old = !a.after.is_empty() && a.after[0].old
+    let next: Option<Screen> = if std.mem.take(mut kit.back) { .Some(if old { .Past } else if room_open { .Lobby } else { .Menu }) } else { .None }
+    let again = false
+    let watch = false
+    let leaf = if a.after.is_empty() { Leaf {} } else { a.after[0].leaf }
+    for f in a.after {
+        let won = f.won()
+        let room = Lettering.sheet()
+        let middle = room.w / 2
+        let all = content(1240)
+        // The seal is whole for a winner. For a loser it breaks.
+        let people = faction_of(a.book, f.m, f.me) ?? PACT
+        let beaten = f.beaten()
+        let word = f.word()
+        let half = carved_width(word, 88) / 2
+        carve_centred(word, middle, 10, 88, if won { GOLD } else if beaten || f.m.over && f.m.winner is .Some(_) { 0xd8382c } else { PAPER })
+        for side in [-1i32, 1] {
+            let at = Area { x: middle + side * (half + 66) - 37, y: 16, w: 74, h: 74 }
+            let gap = if won || !beaten && f.m.winner is .None { 0 } else { 2 + (ease(t, 0.2, 0.5) * 8.0).to_i32() }
+            if gap == 0 {
+                seal(people, at, 0, WHITE)
+            } else {
+                seal(people, Area { x: at.x - gap, ..at }, 1, WHITE)
+                seal(people, Area { x: at.x + gap, ..at }, 2, WHITE)
+            }
+        }
+        let why = if f.cut.is_empty() { if f.tale is .Some(t) { reason(f.m, f.names, t.shares, t.bills) } else { reason(f.m, f.names, [], []) } } else if f.cut == GAVE_UP && f.prize == 0 { "You gave up, no coins." } else { f.cut.clone() }
+        let what = "${f.m.board.name}, ${rounds(f.m.round)}${if f.verdict.is_empty() { "" } else { ". ${f.verdict}" }}"
+        let wide = std.num.max(width(why, 24), width(what, 20)) + 48
+        backing(Area { x: middle - wide / 2, y: 98, w: wide, h: 62 })
+        centred(why, middle, 102, 24, PAPER)
+        centred(what, middle, 133, 20, if f.verdict.starts_with("This match") { BAD } else { DIM })
+        let side: i32 = 300
+        let row = Area { x: all.x, y: 172, w: all.w - side - 16, h: 38 }
+        let sheet = Area { x: row.x, y: row.y + row.h + 4, w: row.w, h: room.h - 92 - row.y - row.h - 4 }
+        // Without the record there is only one page, which says why.
+        let pages: Vec<str> = if f.tale is .Some(_) { ["Summary", "Squads", "Army strength", "Moments"] } else { ["Summary"] }
+        let x = row.x
+        for n in 0..pages.len() {
+            let at = Area { x, y: row.y, w: if n == 2 { 206 } else { 146 }, h: row.h }
+            x += at.w + 4
+            backing(at)
+            text("${n + 1}", at.x + 10, at.y + 10, 16, DIM)
+            if tab(at, pages[n], leaf.page == n) || pressed(49 + n.to_i32()) { leaf.page = n }
+        }
+        if !f.tape.is_empty() && icon_button(Area { x: row.x + row.w - 180, y: row.y, w: 180, h: row.h }, I_EYE, "Watch it again", false, true) { watch = true }
+        parchment(sheet)
+        match leaf.page {
+            1 => f.squads_page(sheet, a.book, mut leaf, mut kit.art, a.now)
+            2 => f.chart_page(sheet, t, mut a.tip)
+            3 => f.moments_page(sheet, a.book)
+            _ => f.bills(sheet, a.book, t, mut kit.art, a.now)
+        }
+        if f.coins(Area { x: row.x + row.w + 16, y: row.y, w: side, h: sheet.y + sheet.h - row.y }, t, a.mine.coins) { next = .Some(.Boxes) }
+        let y = room.h - 80
+        // Whoever pressed Enter to end the last turn doesn't mean this.
+        let enter = a.settled_in() && pressed(raylib.KEY_ENTER)
+        let wide: i32 = 320
+        if f.old {
+            if icon_button(Area { x: middle - wide / 2, y, w: wide, h: 58 }, I_LEFT, "Back to past matches", false, true) || enter { next = .Some(.Past) }
+            continue
+        }
+        let open = room_open || f.again is .Some(_)
+        let gone = if open { "" } else if f.gone.is_empty() { "You left the room" } else { f.gone }
+        let onward = if !room_open && f.again == .Some(false) { "Play again" } else { "Back to the room" }
+        if big_button(Area { x: middle - wide - 8, y, w: wide, h: 58 }, onward, gone, open, 0.0) || enter && open { if room_open { next = .Some(.Lobby) } else { again = true } }
+        let leaving = if !room_open { "" } else if a.line.table.is_empty() { "You leave the room" } else { "This closes the room" }
+        // Only the usual way on is red.
+        let out = Area { x: middle + 8, y, w: wide, h: 58 }
+        if (if open { stone_button(out, "Main menu", leaving) } else { big_button(out, "Main menu", "", true, 0.0) }) || enter && !open { next = .Some(.Menu) }
+    }
+    for f in mut a.after { f.leaf = leaf }
+    if a.after.is_empty() { next = .Some(.Menu) }
+    if watch {
+        let (t, me, names) = (a.after[0].tape[0].clone(), a.after[0].me, a.after[0].raw.clone())
+        a.watch(t, me, names)
+    } else if again {
+        // Whoever hosted friends opens the room again. Alone, everything is as it was chosen for this match.
+        a.friends = a.after[0].again == .Some(true)
+        a.after.clear()
+        a.go(if a.friends && a.open_table(true) { .Lobby } else { .Play })
+    } else if next is .Some(s) {
+        // The recruiters lead back here.
+        if !(s is .Boxes) {
+            a.after.clear()
+            // The host opens the room for the next match. A guest follows by themselves.
+            if s is .Menu { a.part() } else { a.open_again() }
+        }
+        a.go(s)
+    }
+}
+
+/// What it cost everyone, on parchment, and the player's best squad below.
+fn After.bills(f: After, at: Area, book: rules.Book, t: f32, mut art: Art, now: f32) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    let x = at.x + 40
+    let w = at.w - 80
+    let y = at.y + 26
+    let (lost, broke) = (x + w * 56 / 100, x + w)
+    carve("The cost", x, y, 28, SEPIA)
+    ending("Lost", lost, y + 8, 20, FADED)
+    // What such a match was decided by.
+    let held = x + w * 70 / 100
+    if f.m.goal is .Shrines { ending("Shrine rounds", held, y + 8, 20, FADED) }
+    ending(if f.m.hunts() { "Damage in points" } else { "Destroyed" }, broke, y + 8, 20, FADED)
+    y += 40
+    let .Some(tale) = f.tale else {
+        let _ = paragraph("Nobody knows what became of the squads in the fog. The host shows it only when a match is over.", x, y + 10, w, 20, SEPIA)
+        return
+    }
+    let most: i32 = 1
+    // In a rout among several the table shows what the match was decided by: damage dealt, not only whole squads.
+    let done = [if f.m.hunts() { f.m.score[f.m.players[p].team] } else { tale.bills[p].broke } for p in 0..tale.bills.len()]
+    for p in 0..done.len() { most = std.num.max(most, std.num.max(tale.bills[p].lost, done[p])) }
+    let grow = ease(t, 0.1, 0.7)
+    let tall: i32 = if tale.bills.len() > 4 { 48 } else { 52 }
+    for p in 0..tale.bills.len() {
+        let b = tale.bills[p]
+        let q = f.m.players[p]
+        fill(Area { x, y, w, h: 1 }, tint(FADED, 90))
+        fill(Area { x, y: y + 10, w: 6, h: 34 }, rgb(SIDES[side_of(f.m, p, f.me)]))
+        text(short(f.names[p], w * 30 / 100, 20), x + 18, y + 6, 20, SEPIA)
+        let fate = match b.exit { .Destroyed => "destroyed", .Fled => "fled", .Captured => if f.m.goal == .Waves { "lost the shrine" } else { "lost the base" }, .Left => "left", .None => if f.m.winner == .Some(q.team) { "won" } else { "still standing" } }
+        text(if b.exit is .None && f.m.horde(p) { "$fate, wave ${f.m.wave()} of ${f.m.board.waves()}" } else if b.exit is .None { "$fate, ${percent(b.left.to_i64() * 1000 / std.num.max(b.brought, 1).to_i64())} of the army left" } else { fate }, x + 18, y + 28, 16, FADED)
+        ending("${b.fallen} of ${b.squads} squads", lost, y + 28, 16, FADED)
+        ending("${b.lost}", lost, y + 6, 20, SEPIA)
+        if f.m.goal is .Shrines { ending("${f.m.score[q.team]}", held, y + 6, 20, SEPIA) }
+        ending("${done[p]}", broke, y + 6, 20, SEPIA)
+        let long = w * 28 / 100
+        fill(Area { x: broke - long, y: y + 33, w: long, h: 8 }, tint(FADED, 50))
+        let n = ((done[p] * long / most).to_f32() * grow).to_i32()
+        fill(Area { x: broke - long, y: y + 33, w: n, h: 8 }, rgb(shade(SIDES[side_of(f.m, p, f.me)], 0.85)))
+        y += tall
+    }
+    fill(Area { x, y, w, h: 1 }, tint(FADED, 90))
+    text("In points. Squads that fled aren't counted as destroyed.", x, y + 6, 16, FADED)
+    // What nobody destroyed ends the column, so both sides of the table come to the same sum.
+    let stray = tale.stray()
+    if stray > 0 && !f.m.hunts() {
+        ending("Lost to the land or their own side", broke - width("$stray", 20) - 12, y + 6, 16, FADED)
+        ending("$stray", broke, y + 4, 20, SEPIA)
+    }
+    y += 34
+    let .Some(i) = tale.best(f.m, f.me) else { return }
+    let tall = std.num.min(at.y + at.h - y - 22, 170)
+    if tall < 70 { return }
+    let kind = f.m.squads[i].kind
+    let d = tale.deeds[i]
+    // Nothing opens from here, so it doesn't light up like a button.
+    card_face(book, kind, Area { x, y, w: tall * 5 / 4, h: tall }, true, 0.0, now, mut art)
+    let tx = x + tall * 5 / 4 + 22
+    carve(if f.star.is_empty() { "Your best squad" } else { f.star }, tx, y + 2, 28, SEPIA)
+    let _ = paragraph("${if f.star.is_empty() { "" } else { "Your best squad. " }}${title(book.units[kind].id)} dealt ${d.dealt} damage${if d.felled > 0 { " and finished off ${d.felled} ${if d.felled == 1 { "squad" } else { "squads" }}" } else { "" }}.", tx, y + 34, at.x + at.w - 36 - tx, 20, SEPIA)
+}
+
+/// The coins, line by line, and what they can buy. True when the player wants to spend them.
+fn After.coins(f: After, at: Area, t: f32, purse: i32) -> bool needs { raylib.RL, Lettering } {
+    panel(at)
+    let x = at.x + 26
+    let right = at.x + at.w - 26
+    let y = at.y + 26
+    carve("Your pay", x, y, 28, GOLD)
+    y += 48
+    let low = at.y + at.h - 116
+    fill(Area { x, y: low, w: at.w - 52, h: 1 }, rgb(EDGE))
+    text("In your purse", x, low + 14, 20, PAPER)
+    carve("$purse", right - carved_width("$purse", 28), low + 10, 28, GOLD)
+    let rich = purse >= rules.ANY_BOX
+    let spend = icon_button(Area { x, y: low + 52, w: at.w - 52, h: 38 }, I_CHEST, if rich { "Recruit a squad" } else { "Recruiting costs ${rules.ANY_BOX}" }, false, rich)
+    if f.pay.is_empty() {
+        let _ = paragraph("This match pays nothing.", x, y, at.w - 52, 20, DIM)
+        return spend
+    }
+    for n in 0..f.pay.len() {
+        if t < 0.2 * n.to_f32() { break }
+        let (what, coins) = f.pay[n]
+        text(what, x, y, 20, PAPER)
+        ending(if coins < 0 { "-${-coins}" } else if n > 0 { "+$coins" } else { "$coins" }, right, y, 20, if coins < 0 { BAD } else { PAPER })
+        y += 32
+        if coins < 0 { y = paragraph("A lost match pays in full from round 5 on.", x, y - 6, at.w - 52, 16, DIM) + 8 }
+    }
+    fill(Area { x, y: y + 2, w: at.w - 52, h: 2 }, rgb(EDGE))
+    // The sum counts up, and is there within a second.
+    let shown = (f.prize.to_f32() * ease(t, 0.2, 0.9)).to_i32()
+    let words = "$shown"
+    carve(words, right - carved_width(words, 60), y + 18, 60, GOLD)
+    icon(I_COIN, right - carved_width(words, 60) - 58, y + 24, 46, GOLD)
+    spend
+}
+
+/// Whether everything lost was destroyed by an enemy or has the line for the rest.
+fn Tale.balanced(t: Tale) -> bool {
+    let (lost, broke) = (0i32, 0i32)
+    for b in t.bills {
+        lost += b.lost
+        broke += b.broke
+    }
+    lost == broke + t.stray() && t.bills.all({ b => b.stray >= 0 && b.stray <= b.lost && b.broke >= 0 })
+}
+
+test "what an oath, poison or the own side brought down is counted once, in every people" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("the-quarry", std.sys.Fs.read_text("data/maps/the-quarry.txt")?)?
+        let names = rules.factions(book)
+        let (oaths, strays) = (0u64, 0i32)
+        for n in 0..names.len() {
+            let ours = [u for u in 0..book.units.len() if book.units[u].faction == names[n]].slice(0, 6)
+            let theirs = [u for u in 0..book.units.len() if book.units[u].faction == names[(n + 5) % names.len()]].slice(0, 6)
+            // Small bowls, so oaths are kept early.
+            let setup = rules.Setup { goal: .Rout, armies: [ours, theirs], teams: [0, 1], seed: n + 1, bowl: 5 }
+            let m = rules.Match.new(board, book, setup)
+            let bots = [rules.Bot.new(m, n + 7, .Easy), rules.Bot.new(m, n + 8, .Easy)]
+            while !m.over { bots[m.turn].play(mut m)? }
+            let t = tell_again(board, book, setup, m.orders) ?? return assert false
+            assert t.balanced()
+            strays += t.stray()
+            oaths += [o for o in m.orders if o is .Swear { .. }].len()
+        }
+        assert oaths > names.len() / 2 && strays > 0
+    }
+}
+
+test "a match told again counts losses, deeds and the end" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let foot = book.find("footmen") ?? 0
+        for seed in 1..4u64 {
+            let setup = rules.Setup { goal: .Rout, armies: [[foot, foot, foot], [foot, foot]], teams: [0, 1], seed }
+            let m = rules.Match.new(board, book, setup)
+            let bots = [rules.Bot.new(m, seed + 7, .Normal), rules.Bot.new(m, seed + 8, .Normal)]
+            while !m.over {
+                let p = m.turn
+                bots[p].play(mut m)?
+                m.events.clear()
+            }
+            let t = tell_again(board, book, setup, m.orders) ?? fail rules.Illegal { why: "the orders don't fit" }
+            let cost = book.units[foot].stats.cost
+            assert t.balanced()
+            for p in 0..2u64 {
+                let b = t.bills[p]
+                assert b.squads == if p == 0 { 3 } else { 2 }
+                assert b.lost == b.fallen * cost
+                assert b.lost == [s for s in 0..m.squads.len() if m.squads[s].owner == p && m.squads[s].hp <= 0].len().to_i32() * cost || !m.players[p].playing
+                assert t.bills[1 - p].broke <= b.lost
+                assert (b.exit is .None) == m.players[p].playing
+            }
+            let why = reason(m, ["You", "Ann"], t.shares, t.bills)
+            // A guest's match has no orders, and what they counted comes from the host.
+            let guest = m.clone()
+            guest.orders = []
+            assert reason(guest, ["You", "Ann"], t.shares, t.bills) == why && reason(m, ["You", "Ann"], t.shares, []) == why
+            assert !why.is_empty()
+            if m.winner is .Some(w) && !m.players[1 - w].playing { assert why == "${if w == 0 { "The enemy" } else { "Your" }} army fled at 25%." }
+        }
+    }
+}
+
+test "what the squads did agrees with the bills, and a match that was put by counts whole" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("twin-towers", std.sys.Fs.read_text("data/maps/twin-towers.txt")?)?
+        let army: Vec<u64> = [u for u in 0..book.units.len() if u % 31 == 3]
+        for seed in 1..4u64 {
+            let setup = rules.Setup { goal: .Rout, armies: [army.clone(), army.clone()], teams: [0, 1], seed }
+            let m = rules.Match.new(board, book, setup)
+            let bots = [rules.Bot.new(m, seed + 7, .Normal), rules.Bot.new(m, seed + 8, .Normal)]
+            while !m.over { bots[m.turn].play(mut m)? }
+            let t = tell_again(board, book, setup, m.orders) ?? fail rules.Illegal { why: "the orders don't fit" }
+            assert t.strength.len().to_i32() == m.round + 1 && t.balanced()
+            for p in 0..2u64 {
+                assert t.strength[0][p] == t.bills[p].brought && t.strength[t.strength.len() - 1][p] == t.bills[p].left
+                let ours = t.ranking(p)
+                let (dealt, felled, taken, fallen) = (0i32, 0i32, 0i32, 0i32)
+                for i in ours {
+                    dealt += t.deeds[i].dealt
+                    felled += t.deeds[i].felled
+                    if t.deeds[i].fell { fallen += 1 }
+                }
+                for i in t.ranking(1 - p) { taken += t.deeds[i].taken }
+                // In health, as in the fights: whoever isn't whole any more has lost at least that much.
+                for i in ours { if t.squads[i].hp > 0 || t.deeds[i].fell { assert t.deeds[i].taken >= book.units[t.squads[i].kind].stats.hp - t.squads[i].hp } }
+                // Oaths, poison and friends hurt squads too, and a squad that rose again may fall twice.
+                assert ours.len().to_i32() == t.bills[p].squads && fallen == t.bills[p].fallen && dealt <= taken && felled >= 0
+                assert t.falls.len().to_i32() >= fallen && (t.blow is .Some(_) || dealt == 0)
+            }
+            // Cut anywhere, the first part tells the same as far as it goes.
+            let half = m.orders.len() / 2
+            let part = tell_again(board, book, setup, m.orders.slice(0, half)) ?? return assert false
+            for r in 0..part.strength.len() - 1 { assert part.strength[r] == t.strength[r] }
+        }
+    }
+}
+
+test "the end says by how much" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let foot = book.find("footmen") ?? 0
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[foot, foot], [foot, foot]], teams: [0, 1], seed: 1 })
+        m.over = true
+        m.winner = .Some(0)
+        let loser = m.squads.find_index({ s => s.owner == 1 }) ?? 0
+        m.squads[loser].hp /= 2
+        assert m.shares()[0] == 1000 && m.shares()[1] < 1000
+        assert reason(m, ["You", "Ann"], m.shares(), []).ends_with("You had kept the most of your army: 100%, and the next best ${percent(m.shares()[1])}.")
+        assert reason(m, ["You", "Ann"], [], []).ends_with("You had kept the most of your army.")
+        m.goal = .Shrines
+        m.score = [2, 1]
+        assert reason(m, ["You", "Ann"], [], []).ends_with("most often: twice, and the next best once.")
+        m.score = [2, 0]
+        assert reason(m, ["You", "Ann"], [], []).ends_with("most often: twice. Nobody else had.")
+        assert percent(712) == "71.2%" && percent(580) == "58%" && percent(0) == "0%"
+    }
+}
+
+test "a match that a base decided says so" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let foot = book.find("footmen") ?? 0
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Base, armies: [[foot], [foot]], teams: [0, 1], seed: 1 })
+        m.over = true
+        m.winner = .Some(1)
+        m.players[0].playing = false
+        assert reason(m, ["You", "Ann"], [], []) == "Ann is the last on the field."
+        m.score[1] = 1
+        assert reason(m, ["You", "Ann"], [], []) == "Ann took your base."
+        assert reason(m, ["Ann", "You"], [], []) == "You took the enemy base."
+        let wide = rules.parse_board("first-landing", std.sys.Fs.read_text("data/maps/first-landing.txt")?)?
+        let four = rules.Match.new(wide, book, rules.Setup { goal: .Base, armies: [[foot], [foot], [foot], [foot]], teams: [0, 1, 0, 1], seed: 1 })
+        four.over = true
+        four.winner = .Some(1)
+        // When the time is up, the bases count and not the armies.
+        four.score[1] = 1
+        four.players[0].playing = false
+        assert reason(four, ["You", "Ann", "Bob (ally)", "Cid"], four.shares(), []).ends_with(" had taken more bases: 1, and the next best 0.")
+        four.score[1] = 2
+        for p in [0u64, 2] { four.players[p].playing = false }
+        assert reason(four, ["You", "Ann", "Bob (ally)", "Cid"], [], []).ends_with(" took every base of your team.")
+        assert reason(four, ["Ann", "You", "Bob", "Cid (ally)"], [], []).ends_with(" took every enemy base.")
+        four.goal = .Shrines
+        four.score[1] = 3
+        assert reason(four, ["Ann", "Computer 2 (ally)", "Bob", "You"], [], []) == "You and Computer 2 held the most shrines 3 times."
+    }
+}
+
+test "whoever's army was gone reads that their ally won it" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("first-landing", std.sys.Fs.read_text("data/maps/first-landing.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[0], [0], [0], [0]], teams: [0, 1, 0, 1], seed: 1 })
+        m.over = true
+        m.winner = .Some(0)
+        for p in [0u64, 1, 3] { m.players[p].playing = false }
+        let names: Vec<str> = ["You", "Ann", "Bob (ally)", "Cid"]
+        assert reason(m, names, [], []) == "Your ally won it. Bob is the last on the field."
+        m.players[0].playing = true
+        assert reason(m, names, [], []) == "You and Bob are the last on the field."
+    }
+}
+
+test "squads that rose again don't count as lost" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let foot = book.find("footmen") ?? 0
+        let rose: u64 = 0
+        for seed in 1..7u64 {
+            // Small bowls, so oaths are kept early.
+            let setup = rules.Setup { goal: .Base, armies: [[foot, foot, foot, foot], [foot, foot, foot, foot]], teams: [0, 1], seed, bowl: 20 }
+            let m = rules.Match.new(board, book, setup)
+            let bots = [rules.Bot.new(m, seed + 7, .Normal), rules.Bot.new(m, seed + 8, .Normal)]
+            while !m.over {
+                let p = m.turn
+                bots[p].play(mut m)?
+                for e in m.events { if e is .Rose { .. } { rose += 1 } }
+                m.events.clear()
+            }
+            let t = tell_again(board, book, setup, m.orders) ?? fail rules.Illegal { why: "the orders don't fit" }
+            assert t.balanced()
+            for p in 0..2u64 {
+                let b = t.bills[p]
+                let dead = [i for i in 0..m.squads.len() if m.squads[i].owner == p && t.deeds[i].fell]
+                assert b.fallen == dead.len().to_i32() && b.lost == b.fallen * book.units[foot].stats.cost && t.bills[1 - p].broke <= b.lost && t.bills[1 - p].broke >= 0
+                for i in dead { assert m.squads[i].hp == 0 }
+            }
+        }
+        assert rose > 0
+    }
+}
+
+test "the sum on the screen is what the rules pay" {
+    for points in [500i32, 750, 1000, 1500, 3000] {
+        for n in [0i32, 1, 4, 5, 20] {
+            for won in [false, true] {
+                for teams in [false, true] {
+                    let total: i32 = 0
+                    for l in pay_lines(points, teams, n, won) { total += l.1 }
+                    assert total == rules.pay(points, teams, n, won)
+                }
+            }
+        }
+    }
+}

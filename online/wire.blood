@@ -1,0 +1,245 @@
+namespace online
+
+/// The longest message anyone may send. A view of the biggest map is about 30 thousand letters.
+const LONGEST: u64 = 1_000_000
+const SECOND: u64 = 1_000_000_000
+/// Quiet lines get an empty message this often, and are given up after `SILENCE`.
+const PING: u64 = 5 * SECOND
+const SILENCE: u64 = 20 * SECOND
+/// A computer in the same network has this long to answer a call.
+const ANSWER: u64 = 8 * SECOND
+
+/// Nobody gets more messages than this handled in one go, so one caller can't hold up the others.
+const PASS: u64 = 50
+
+/// A line with this much waiting to go out belongs to someone who stopped listening.
+const BACKLOG: u64 = 1_500_000
+
+/// What moves a line's bytes.
+@derive(Copy, Eq)
+enum Road {
+    /// Its own socket.
+    Direct
+    /// The game's `Uplink` to the relay.
+    Uplink
+    /// The host's line to the relay, which this one shares with other guests.
+    Shared
+}
+
+/// News this long is packed, and begins with this sign. No other news does.
+const LONG: u64 = 300
+const PACKED: str = "~"
+
+/// A connection that never makes the game wait. Messages are text with their length in front.
+pub struct Wire {
+    /// The socket. `std.os.Fd` can't be kept in a list, so it is rebuilt for each call.
+    priv socket: i32 = -1
+    priv road: Road = .Direct
+    /// On a shared line, the relay's number for this guest.
+    priv who: u64 = 0
+    priv inbox: std.bytes.Bytes
+    priv outbox: std.bytes.Bytes
+    /// When it opened.
+    priv born: u64 = 0
+    priv heard: u64 = 0
+    priv spoke: u64 = 0
+    /// Called, and not answered yet.
+    priv dialing: bool = false
+    /// The longest message it takes.
+    priv most: u64 = LONGEST
+    /// The last long news on this line, which the next is packed against. A new line starts without.
+    priv last: str = ""
+    pub open: bool = true
+    /// Why it closed, when there is more to say than that the other side left.
+    pub why: str = ""
+}
+
+/// Takes over a connected socket.
+pub fn Wire.new(move fd: std.os.Fd, now: u64) -> Wire needs { std.sys.Net } {
+    let open = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
+    Wire { socket: std.os.into_raw(move fd), inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), born: now, heard: now, spoke: now, open }
+}
+
+/// Calls another computer without waiting for the answer. The line closes if there is none.
+pub fn Wire.dial(addr: std.sys.SocketAddr, now: u64) -> Wire needs { std.sys.Net } fails { std.sys.IoError } {
+    Wire { dialing: true, ..Wire.new(call(addr)?, now) }
+}
+
+/// Starts a call. The socket can be used at once, answered or not.
+fn call(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    match move std.sys.Net.connect_start(addr)? {
+        .Connected { fd } => fd
+        .InProgress { fd } => {
+            // Until this, writing to a call that breaks ends the whole program on a Mac.
+            // On this computer a call is turned down at once, and the system says so only this time.
+            let socket = std.os.into_raw(move fd)
+            if refusal_of(socket) is .Some(kind) {
+                std.sys.Net.close_quiet(std.os.from_raw(socket))
+                fail std.sys.IoError { path: "", kind }
+            }
+            std.os.from_raw(socket)
+        }
+    }
+}
+
+/// A line to nobody.
+pub fn Wire.unused() -> Wire { Wire { inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new(), open: false } }
+
+/// A line for an `Uplink` to carry to the relay.
+pub fn Wire.uplink(now: u64) -> Wire { Wire { road: .Uplink, born: now, heard: now, spoke: now, open: true, ..Wire.unused() } }
+
+pub fn Wire.put(mut w: Wire, text: str) {
+    if !w.open { return }
+    if w.outbox.len() > BACKLOG { w.shut("the other side stopped listening") }
+    let line = if w.road == .Shared { "${w.who} $text" } else { text.clone() }
+    w.outbox.push_u32_le(line.len().to_u32())
+    w.outbox.push_str(line)
+}
+
+/// Sends news to a guest. Of long news only what differs from the last goes over the line, nearly always a hundredth of
+/// it. That is made from nothing but what this guest has been told, so not even its length says more.
+fn Wire.put_news(mut w: Wire, text: str) {
+    if text.len() < LONG { return w.put(text) }
+    let packed = std.compress.zstd.compress_with_dict(std.bytes.of_str(text).view_of(), std.compress.zstd.Dict.raw_content(std.bytes.of_str(w.last).view_of()))
+    w.put("$PACKED${std.enc.base64_str(packed.view_of(), .Standard)}")
+    w.last = text.clone()
+}
+
+/// The next news from the host. `Malformed` if it can't be unpacked.
+fn Wire.next_news(mut w: Wire) -> Option<str> fails { std.Malformed } {
+    let text = w.next() ?? return .None
+    if !text.starts_with(PACKED) { return .Some(text) }
+    let packed = std.enc.base64_decode_vec(std.bytes.of_str(text[PACKED.len()..]).view_of(), .Standard)?
+    // A few bytes can unpack to any length, so it ends at the longest message.
+    let whole = std.compress.zstd.decompress_with_dict(packed.view_of(), std.compress.zstd.Dict.raw_content(std.bytes.of_str(w.last).view_of()), LONGEST) catch { _ => fail std.Malformed { at: 0 } }
+    w.last = std.bytes.Bytes.from_vec(move whole).into_str()?
+    .Some(w.last.clone())
+}
+
+/// Sends and receives what it can right now.
+pub fn Wire.pump(mut w: Wire, now: u64) needs { std.sys.Net } {
+    if !w.open || w.road == .Shared { return }
+    if now > w.spoke + PING && w.outbox.len() == 0 { w.put("") }
+    if w.road == .Direct { w.trade(now) }
+    if w.open && w.dialing && now > w.born + ANSWER { w.shut("nobody answered") }
+    // Only after reading: this computer may have stood still while the other side kept talking.
+    if w.open && now > w.heard + SILENCE { w.shut("it went silent") }
+}
+
+fn Wire.trade(mut w: Wire, now: u64) needs { std.sys.Net } {
+    let before = (w.inbox.len(), w.outbox.len())
+    w.open = trade(w.socket, mut w.inbox, mut w.outbox, w.most + 4) && w.open
+    if w.dialing && w.open && (w.inbox.len(), w.outbox.len()) != before {
+        // Something got through, so it is connected.
+        w.dialing = false
+        if !hurry(w.socket) { w.shut("nobody answered") }
+    }
+    if w.inbox.len() != before.0 || w.waiting() { w.heard = now }
+    if w.outbox.len() != before.1 { w.spoke = now }
+}
+
+/// Makes small messages on a connected socket leave at once. False if it isn't connected.
+fn hurry(socket: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(socket)
+    let fine = try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    fine
+}
+
+/// Whether a call has failed: nobody can be reached there, or nobody listens.
+fn turned_down(socket: i32) -> bool needs { std.sys.Net } { refusal_of(socket) is .Some(_) }
+
+fn refusal_of(socket: i32) -> Option<std.sys.IoKind> needs { std.sys.Net } {
+    let fd = std.os.from_raw(socket)
+    let kind = try { std.sys.Net.connect_finish(fd)?; Option<std.sys.IoKind>.None } catch { std.sys.IoError { kind, .. } => if ringing(kind) { .None } else { .Some(kind) } }
+    let _ = std.os.into_raw(move fd)
+    kind
+}
+
+/// Whether somebody is there but nobody listens.
+fn nobody_listens(kind: std.sys.IoKind) -> bool { match std.os.target() { .MacOs => kind is .Other { code: 61 }, .Windows => kind is .Other { code: 107 }, _ => kind is .Other { code: 111 } } }
+
+/// Gives up on a line, remembering why.
+fn Wire.shut(mut w: Wire, why: str) {
+    w.open = false
+    if w.why.is_empty() { w.why = why.clone() }
+}
+
+/// Whether nothing is wrong yet: there is nothing to do right now, or the call hasn't been answered. Each system has
+/// its own number for that, and Windows uses Linux's for a call that was turned down.
+fn patient(kind: std.sys.IoKind) -> bool {
+    kind is .WouldBlock || match std.os.target() { .MacOs => kind is .Other { code: 57 }, .Windows => kind is .Other { code: 126 }, _ => kind is .Other { code: 107 } }
+}
+
+/// Whether a call is still going on, from what the system says when asked whether it is through. Windows says "invalid".
+fn ringing(kind: std.sys.IoKind) -> bool {
+    patient(kind) || match std.os.target() { .MacOs => kind is .Other { code: 36 }, .Windows => kind is .Invalid | .Other { code: 103 } | .Other { code: 112 }, _ => kind is .Other { code: 115 } }
+}
+
+/// Reads what has arrived. False once the other side is gone. It stops while `most` bytes wait, so nobody can
+/// fill the memory.
+fn receive(fd: std.os.Fd, mut inbox: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+    while inbox.len() < most {
+        let n = try { std.sys.Net.recv_upto(fd, mut inbox, std.num.min(most - inbox.len(), 65536))? } catch { std.sys.IoError { kind, .. } => if patient(kind) { return true } else { 0 } }
+        if n == 0 { return false }
+    }
+    true
+}
+
+/// Moves bytes between a socket and two buffers without waiting. False once the other side is gone.
+fn trade(socket: i32, mut inbox: std.bytes.Bytes, mut outbox: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(socket)
+    // Reading comes first: the other side may have said why it hangs up, and a line that broke gives nothing more.
+    let open = receive(fd, mut inbox, most)
+    let sent: u64 = 0
+    while open && sent < outbox.len() {
+        let n = try { std.sys.Net.send_from(fd, outbox, sent)? } catch { std.sys.IoError { kind, .. } => if patient(kind) { break } else { 0 } }
+        if n == 0 {
+            let _ = receive(fd, mut inbox, most)
+            open = false
+        }
+        sent += n
+    }
+    outbox.consume(sent)
+    let _ = std.os.into_raw(move fd)
+    open
+}
+
+/// The length of the message at the front, once its length has arrived.
+fn Wire.head(w: Wire) -> Option<u64> {
+    if w.inbox.len() < 4 { return .None }
+    let head = w.inbox.view_range(0, 4)
+    .Some(head[0].to_u64() | (head[1].to_u64() << 8) | (head[2].to_u64() << 16) | (head[3].to_u64() << 24))
+}
+
+/// Whether a whole message has arrived that nobody has read.
+fn Wire.waiting(w: Wire) -> bool { w.head() is .Some(n) && w.inbox.len() >= 4 + n }
+
+/// The next whole message, if one has arrived.
+pub fn Wire.next(mut w: Wire) -> Option<str> {
+    // Empty messages are skipped, but not without end.
+    for _ in 0..PASS {
+        let n = w.head() ?? return .None
+        if n > w.most {
+            w.shut("it sent a message of $n bytes")
+            w.inbox.clear()
+            return .None
+        }
+        if w.inbox.len() < 4 + n { return .None }
+        let text = w.inbox.to_str_range(4, 4 + n) catch { std.Malformed { .. } => { w.shut("it sent something that isn't text"); return .None } }
+        w.inbox.consume(4 + n)
+        if text.len() > 0 { return .Some(text) }
+    }
+    .None
+}
+
+pub fn Wire.close(mut w: Wire) needs { std.sys.Net } {
+    if w.road == .Shared {
+        // An empty message for a guest tells the relay to hang up on them.
+        w.open = true
+        w.put("")
+    }
+    if w.socket >= 0 { std.sys.Net.close_quiet(std.os.from_raw(w.socket)) }
+    w.socket = -1
+    w.open = false
+}

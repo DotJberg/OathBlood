@@ -1,0 +1,726 @@
+namespace rules
+
+/// Floors a tile can have. Every tile reserves this many cells.
+pub const FLOORS: i32 = 3
+/// What a floor of a house can take: this much, and half as much again for every further tile it covers.
+const FLOOR_HP: i32 = 60
+const WALL_HP: i32 = 100
+const LOW_WALL_HP: i32 = 40
+const BRIDGE_HP: i32 = 150
+const CRATES_HP: i32 = 20
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Ground { Plain, Road, Forest, Hill, Water, Ford, LowWall, Wall, Building, Rubble, Shrine, Marsh, Bridge, Stumps, Rocks, Hedge, Crops, Crates, Trench, Stubble, Powder }
+/// All of them, for whoever wants to know what each means to a unit.
+const GROUNDS: [Ground; 21] = [.Plain, .Road, .Forest, .Hill, .Water, .Ford, .LowWall, .Wall, .Building, .Rubble, .Shrine, .Marsh, .Bridge, .Stumps, .Rocks, .Hedge, .Crops, .Crates, .Trench, .Stubble, .Powder]
+
+@derive(Copy, Eq, std.Json)
+pub struct Tile {
+    pub ground: Ground
+    /// Floors left standing. Only buildings have any.
+    pub floors: i32 = 0
+    /// Damage it can still take before it falls. 0 means it can't be destroyed.
+    pub hp: i32 = 0
+    /// The house or great tree it is a part of, or a part of what is left of, as a position in `Board.houses`. -1 where there is none.
+    pub house: i32 = -1
+    pub spores: bool = false
+}
+
+/// The tiles one house or great tree covers. They are all the same, and change together.
+@derive(Copy, Eq, std.Json)
+pub struct House {
+    pub x: i32
+    pub y: i32
+    pub w: i32
+    pub h: i32
+    /// Which picture of its land it has, 0 or 1 for the second kind, whose names end in "b". The door is where that picture has it.
+    pub variant: u64 = 0
+    /// How many floors it had when the match began.
+    pub floors: i32 = 0
+}
+
+pub fn House.has(h: House, x: i32, y: i32) -> bool { x >= h.x && y >= h.y && x < h.x + h.w && y < h.y + h.h }
+
+/// What one floor can take.
+pub fn House.floor_hp(h: House) -> i32 { FLOOR_HP * (h.w * h.h + 1) / 2 }
+
+/// A place a squad can stand: a tile, and a floor inside a building.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Spot { pub x: i32, pub y: i32, pub floor: i32 = 0 }
+
+/// A side of a building tile, in clockwise order from north.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Side { North, East, South, West }
+
+fn Side.index(s: Side) -> u64 { match s { .North => 0, .East => 1, .South => 2, .West => 3 } }
+fn Side.step(s: Side) -> (i32, i32) { match s { .North => (0, -1), .East => (1, 0), .South => (0, 1), .West => (-1, 0) } }
+fn Side.back(s: Side) -> Side { match s { .North => .South, .East => .West, .South => .North, .West => .East } }
+
+/// What is built into an outer side of a house tile. On the upper floors a door is a window and a hole is still wall.
+/// `Weak` is only in `Board.openings`: a wall that turns into a hole once the house has lost a floor.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Opening { Wall, Window, Door, Hole, Weak }
+
+/// How a squad crosses one step of a path.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Crossing { Plain, Door, Climb, StairsUp, StairsDown }
+
+/// The front tile with the door, from the left, for a house one, two or three tiles wide: `door_at` in art/homes.py and
+/// art/land_*.py. A row for each of `LANDS`, first for its first kind of house, then for its second one ("b").
+const DOORS: [[[i32; 3]; 2]; 19] = [
+    [[0, 0, 1], [0, 0, 1]], // common / humans: House, Farm
+    [[0, 0, 1], [0, 0, 1]], // humans
+    [[0, 1, 1], [0, 0, 2]], // dwarves
+    [[0, 0, 2], [0, 1, 0]], // wood-elves
+    [[0, 1, 2], [0, 0, 1]], // mountain-elves
+    [[0, 0, 1], [0, 1, 0]], // water-elves
+    [[0, 0, 1], [0, 0, 1]], // orcs (HideHall inherits House)
+    [[0, 1, 0], [0, 0, 2]], // ryole
+    [[0, 1, 1], [0, 0, 2]], // ryole-beasts
+    [[0, 0, 2], [0, 1, 1]], // hive
+    [[0, 1, 2], [0, 0, 0]], // gnawers
+    [[0, 0, 1], [0, 1, 1]], // saurians
+    [[0, 0, 0], [0, 1, 1]], // tidefolk
+    [[0, 0, 1], [0, 1, 2]], // undead
+    [[0, 0, 1], [0, 1, 1]], // vampires
+    [[0, 0, 1], [0, 0, 2]], // giants
+    [[0, 0, 1], [0, 1, 2]], // sporelings
+    [[0, 0, 1], [0, 1, 2]], // clockmakers
+    [[0, 0, 1], [0, 1, 2]], // avians
+]
+
+/// How many kinds of pictures a land has for a house of this size.
+fn kinds_of_house(land: u64, h: House, floors: i32) -> u64 { if land > 0 && h.w > 1 && h.h == 2 && floors < 3 { 2 } else { 1 } }
+
+/// The column of the door in the picture of a house.
+fn door_of(land: u64, h: House, floors: i32, variant: u64) -> i32 {
+    // Three floors on more than one tile look the same in every land.
+    h.x + DOORS[if floors > 2 && h.w > 1 { 0 } else { land }][variant][(h.w - 1).to_u64()]
+}
+
+/// How far two places are apart, in tiles. A diagonal counts as one, so this is the larger of the two differences.
+/// Every distance in the game is this one: steps, range, sight and hearing.
+@inline(always)
+pub fn Spot.steps_to(a: Spot, b: Spot) -> i32 {
+    // Written out, because computer players ask for it more than for anything else.
+    let x = if a.x > b.x { a.x - b.x } else { b.x - a.x }
+    let y = if a.y > b.y { a.y - b.y } else { b.y - a.y }
+    if x > y { x } else { y }
+}
+
+/// Where one player deploys, and the base they defend.
+@derive(Copy, std.Json)
+pub struct Start { pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub base: Spot }
+
+/// Something the map does by itself: at the start of a round, every tile in the area turns into `tile`.
+@derive(std.Json)
+pub struct Happening { pub round: i32, pub x: i32, pub y: i32, pub w: i32, pub h: i32, pub tile: Tile, pub text: str }
+
+/// A way to play on a map: the goal, and in a siege the rounds the keep must hold, or how many waves come.
+@derive(Copy, Eq, std.Json)
+pub struct Mode { pub goal: Goal, pub rounds: i32 = 0 }
+
+/// Whose land a map lies in decides how everything on it looks, not what it does. The empty name is anyone's.
+pub const LANDS: [str; 19] = [
+    "", "humans", "dwarves", "wood-elves", "mountain-elves", "water-elves", "orcs", "ryole", "ryole-beasts", "hive", "gnawers", "saurians", "tidefolk"
+    "undead", "vampires", "giants", "sporelings", "clockmakers", "avians"
+]
+
+/// A part of a map that looks like the land of one people, as a position in `LANDS`.
+@derive(Copy, std.Json)
+pub struct Land { pub of: u64, pub x: i32, pub y: i32, pub w: i32, pub h: i32 }
+
+@derive(std.Json)
+pub struct Board {
+    pub name: str
+    /// The army size the map is made for, and every size it is good for.
+    pub points: i32
+    pub sizes: Vec<i32> = []
+    /// Not every map suits every goal. The best one comes first.
+    pub modes: Vec<Mode>
+    /// A later one lies over an earlier one.
+    pub lands: Vec<Land> = []
+    pub w: i32
+    pub h: i32
+    pub tiles: Vec<Tile>
+    pub houses: Vec<House> = []
+    /// One fixed opening answer for each tile and side, laid out north, east, south, west.
+    pub openings: Vec<Opening> = []
+    /// Whether each tile is the fixed stair tile for its house.
+    pub stair_tiles: Vec<bool> = []
+    pub starts: Vec<Start>
+    pub happenings: Vec<Happening> = []
+    /// What the place has to tell, shown before the match.
+    pub story: str = ""
+}
+
+pub fn Board.has(b: Board, x: i32, y: i32) -> bool { x >= 0 && y >= 0 && x < b.w && y < b.h }
+/// Whether `s` is on the map and on a floor that can exist.
+pub fn Board.holds(b: Board, s: Spot) -> bool { b.has(s.x, s.y) && s.floor >= 0 && s.floor < FLOORS }
+/// Whether a map from another computer is safe to play on.
+pub fn Board.sound(b: Board) -> bool {
+    if b.lands.len() > 40 || b.lands.any({ l => l.of >= LANDS.len() || [l.x, l.y, l.w, l.h].any({ n => n < 0 || n > 100 }) }) { return false }
+    if b.w < 2 || b.h < 2 || b.w > 100 || b.h > 100 || b.tiles.len() != (b.w * b.h).to_u64() || b.openings.len() != b.tiles.len() * 4 || b.stair_tiles.len() != b.tiles.len() || b.starts.len() < 2 || b.starts.len() > 4 || !b.modes_fit() { return false }
+    for t in b.tiles {
+        if t.floors < 0 || t.floors > FLOORS || t.house >= b.houses.len().to_i32() || t.ground is .Building && t.house < 0 { return false }
+    }
+    for h in b.houses {
+        if h.variant > 1 || !b.has(h.x, h.y) || h.w < 1 || h.h < 1 || h.w > HOUSE_MOST || h.h > HOUSE_MOST || !b.has(h.x + h.w - 1, h.y + h.h - 1) { return false }
+    }
+    for s in b.starts {
+        if !b.has(s.x, s.y) || s.w < 1 || s.h < 1 || s.w > b.w || s.h > b.h || !b.has(s.x + s.w - 1, s.y + s.h - 1) || !b.holds(s.base) { return false }
+    }
+    b.events_fit()
+}
+
+/// Whether there is something to play for, a siege has two sides and an end, and friends against waves have one shrine to hold.
+fn Board.modes_fit(b: Board) -> bool {
+    for m in b.modes {
+        if m.goal is .Waves && (m.rounds < 1 || m.rounds > MOST_WAVES || b.starts.find_index({ s => s.base != b.starts[0].base }) is .Some(_)) { return false }
+        if m.goal is .Siege && (m.rounds < 1 || m.rounds > LAST_ROUND || b.starts.len() % 2 != 0) { return false }
+    }
+    !b.modes.is_empty()
+}
+
+/// Whose land a tile looks like, as a position in `LANDS`.
+pub fn Board.land_at(b: Board, x: i32, y: i32) -> u64 {
+    let of: u64 = 0
+    // Borders wander a little, or lands would meet in straight lines.
+    let wx = std.num.clamp(x + WANDER[((y + 3) % 11).to_u64()], 0, b.w - 1)
+    let wy = std.num.clamp(y + WANDER[((x + 7) % 11).to_u64()], 0, b.h - 1)
+    for l in b.lands { if wx >= l.x && wy >= l.y && wx < l.x + l.w && wy < l.y + l.h { of = l.of } }
+    of
+}
+
+const WANDER: [i32; 11] = [0, 1, 1, 0, -1, 0, 1, 0, -1, -1, 0]
+
+/// Whether this goal always has two sides here. A siege has. So do bases with four players: alone, whoever stays at home gains by it.
+pub fn Board.paired(b: Board, goal: Goal) -> bool { goal is .Siege || goal is .Base && b.starts.len() == 4 }
+
+pub fn Board.mode(b: Board, goal: Goal) -> Option<Mode> { b.modes.find({ m => m.goal == goal }) }
+
+/// The rounds the keep must hold, or 0 where there is none.
+pub fn Board.siege_rounds(b: Board) -> i32 { if b.mode(.Siege) is .Some(m) { m.rounds } else { 0 } }
+
+pub fn goal_of(name: str) -> Option<Goal> {
+    match name { "rout" => .Some(.Rout), "base" => .Some(.Base), "shrines" => .Some(.Shrines), "siege" => .Some(.Siege), "waves" => .Some(.Waves), _ => .None }
+}
+
+fn Board.events_fit(b: Board) -> bool {
+    for e in b.happenings {
+        if e.w < 1 || e.h < 1 || e.w > b.w || e.h > b.h || !b.has(e.x, e.y) || !b.has(e.x + e.w - 1, e.y + e.h - 1) || e.tile.ground is .Building | .Shrine || e.tile.house >= 0 || e.tile.floors != 0 { return false }
+        // Half a house or great tree can't go. Fire leaves houses alone.
+        for h in b.houses {
+            let apart = h.x >= e.x + e.w || h.y >= e.y + e.h || h.x + h.w <= e.x || h.y + h.h <= e.y
+            let whole = h.x >= e.x && h.y >= e.y && h.x + h.w <= e.x + e.w && h.y + h.h <= e.y + e.h
+            if !apart && !whole && !(e.tile.ground is .Stumps && b.tile(h.x, h.y).ground is .Building) { return false }
+        }
+    }
+    true
+}
+
+pub fn Board.tile_index(b: Board, x: i32, y: i32) -> u64 { (y * b.w + x).to_u64() }
+pub fn Board.tile(b: Board, x: i32, y: i32) -> Tile { b.tiles[b.tile_index(x, y)] }
+
+/// All the tiles that stand and fall with this one: the house or great tree it is a part of, or only itself.
+pub fn Board.whole(b: Board, x: i32, y: i32) -> House {
+    let n = b.tile(x, y).house
+    if n < 0 { House { x, y, w: 1, h: 1 } } else { b.houses[n.to_u64()] }
+}
+
+/// Changes a tile and all that stand with it.
+fn Board.turn(mut b: Board, x: i32, y: i32, new: Tile) {
+    let all = b.whole(x, y)
+    for j in all.y..all.y + all.h {
+        for i in all.x..all.x + all.w {
+            let at = b.tile_index(i, j)
+            b.tiles[at] = new
+        }
+    }
+}
+
+/// Whether two places are under the same roof.
+pub fn Board.indoors(b: Board, p: Spot, q: Spot) -> bool {
+    let t = b.tile(p.x, p.y)
+    t.ground is .Building && t.house == b.tile(q.x, q.y).house && b.tile(q.x, q.y).ground is .Building
+}
+
+/// What a house has on one side of a tile. It is worked out once, when the map is read, and changes only where a weak wall
+/// breaks open. A wall where there is no house, against another house, and between two rooms of the same one.
+pub fn Board.opening(b: Board, x: i32, y: i32, side: Side) -> Opening { if b.has(x, y) { b.opening_as(b.tile_index(x, y), side, b.tile(x, y)) } else { .Wall } }
+
+/// The same while the tile is like `now`: the screen may still show the house as it was a moment ago.
+pub fn Board.opening_as(b: Board, t: u64, side: Side, now: Tile) -> Opening {
+    if !(now.ground is .Building) { return .Wall }
+    let o = b.openings[t * 4 + side.index()]
+    // Only what everyone knows of the tile counts, so host, guests, replays and trial matches have the same hole.
+    if o is .Weak { if now.house >= 0 && now.floors < b.houses[now.house.to_u64()].floors { .Hole } else { .Wall } } else { o }
+}
+
+fn Board.set_opening(mut b: Board, x: i32, y: i32, side: Side, opening: Opening) {
+    b.openings[b.tile_index(x, y) * 4 + side.index()] = opening
+}
+
+/// Whether the stairs are here, the only way from one floor to the next.
+pub fn Board.stairs(b: Board, x: i32, y: i32) -> bool { b.has(x, y) && b.tile(x, y).floors > 1 && b.stair_tiles[b.tile_index(x, y)] }
+
+/// Where one goes to get up to a place: the stairs of its house on the ground.
+fn Board.foot_of(b: Board, s: Spot) -> Spot {
+    if s.floor == 0 { return s }
+    let h = b.whole(s.x, s.y)
+    for y in h.y..h.y + h.h { for x in h.x..h.x + h.w { if b.stairs(x, y) { return Spot { x, y } } } }
+    Spot { floor: 0, ..s }
+}
+
+/// What lies between two places one step apart, for someone on foot.
+pub fn Board.crossing(b: Board, p: Spot, q: Spot) -> Crossing {
+    if p.steps_to(q) == 0 { return if q.floor > p.floor { .StairsUp } else { .StairsDown } }
+    // Doors and windows are used straight only.
+    if p.x != q.x && p.y != q.y { return .Plain }
+    match if b.rooms(p) >= 0 { b.opening(p.x, p.y, side_of(p, q)) } else { b.opening(q.x, q.y, side_of(q, p)) } { .Door => .Door, .Window => .Climb, _ => .Plain }
+}
+
+/// Whether nobody gets, looks or strikes through one side of a room.
+fn Board.solid(b: Board, s: Spot, side: Side) -> bool {
+    let t = b.tile_index(s.x, s.y)
+    b.tiles[t].ground is .Building && match b.opening_as(t, side, b.tiles[t]) { .Wall => true, .Hole => s.floor > 0, _ => false }
+}
+
+/// Whether the wall of a house stands between two tiles beside each other.
+fn Board.walled(b: Board, p: Spot, q: Spot) -> bool { !b.indoors(p, q) && (b.solid(p, side_of(p, q)) || b.solid(q, side_of(q, p))) }
+
+/// What the walls of houses add to a step between two places beside each other on the same floor: 1 through a window on
+/// the ground, and `FAR_AWAY` where nobody on foot gets through.
+fn Board.hurdle(b: Board, p: Spot, q: Spot) -> i32 {
+    let (from, to) = (b.tile_index(p.x, p.y), b.tile_index(q.x, q.y))
+    if !(b.tiles[from].ground is .Building) && !(b.tiles[to].ground is .Building) { return 0 }
+    if p.floor > 0 && !b.indoors(p, q) { FAR_AWAY } else { b.hurdle_at(from, to, side_of(p, q)) }
+}
+
+/// The same on the ground, for the tile `to` on one side of `from`, where one of the two is in a house.
+fn Board.hurdle_at(b: Board, from: u64, to: u64, side: Side) -> i32 {
+    let out = b.tiles[from].ground is .Building
+    if out && b.tiles[to].ground is .Building && b.tiles[from].house == b.tiles[to].house { return 0 }
+    match if out { b.opening_as(from, side, b.tiles[from]) } else { b.opening_as(to, side.back(), b.tiles[to]) } { .Wall => FAR_AWAY, .Window => 1, _ => 0 }
+}
+
+fn side_of(p: Spot, q: Spot) -> Side { if q.x > p.x { .East } else if q.x < p.x { .West } else if q.y > p.y { .South } else { .North } }
+
+/// Whether two places are next to each other and in reach: on the ground, through a door, a window or a hole too, or on
+/// the same floor of a house. Two houses side by side have two walls between them.
+/// Across a corner too, but a door, a window or a hole is used straight only, and nobody reaches between two walls,
+/// rocks, hedges or houses whose corners touch.
+pub fn Board.next_to(b: Board, p: Spot, q: Spot) -> bool {
+    if p.steps_to(q) != 1 || p.floor != q.floor { return false }
+    if p.x == q.x || p.y == q.y { return b.hurdle(p, q) < FAR_AWAY }
+    if b.rooms(p) >= 0 || b.rooms(q) >= 0 { return b.indoors(p, q) }
+    !(b.tile(q.x, p.y).ground is .Wall | .Rocks | .Hedge | .Building && b.tile(p.x, q.y).ground is .Wall | .Rocks | .Hedge | .Building)
+}
+
+/// Whether a unit may pass diagonally beside a tile: only one it could walk onto without breaking it down. A hedge
+/// that slows it is as good as a wall here.
+pub fn Stats.squeezes(u: Stats, t: Tile) -> bool { !u.tramples(t) && squeezes(t, u.step(t)) }
+
+/// The same by what the tile costs to enter.
+fn squeezes(t: Tile, cost: i32) -> bool { cost < NO_WAY && (cost == 1 || !(t.ground is .Hedge)) }
+
+/// Whether a unit can step across the corner from `p` to `q`, as far as the ground goes. Nobody squeezes through:
+/// both tiles beside the step must be open to it, and all four lie outside or in the same house, because doors and
+/// windows are used straight only. Nothing on the ground stops whoever flies or blinks.
+pub fn Board.corner(b: Board, u: Stats, p: Spot, q: Spot) -> bool {
+    if u.passes() && p.floor == 0 { return true }
+    let (one, two) = (b.tile(q.x, p.y), b.tile(p.x, q.y))
+    // Open ground on both sides is the usual case, and the computer players ask very often.
+    if one.clear() && two.clear() { return b.rooms(p) < 0 && b.rooms(q) < 0 }
+    let rooms = b.rooms(p)
+    b.rooms(Spot { x: q.x, y: p.y }) == rooms && b.rooms(Spot { x: p.x, y: q.y }) == rooms && u.squeezes(one) && u.squeezes(two) && b.rooms(q) == rooms
+}
+
+/// Ground that everyone walks on, so that everyone steps past its corner.
+fn Tile.clear(t: Tile) -> bool { t.ground is .Plain | .Road | .Shrine | .Bridge | .Stumps | .Stubble | .Crops }
+
+pub fn Board.cells(b: Board) -> u64 { (b.w * b.h * FLOORS).to_u64() }
+pub fn Board.cell(b: Board, s: Spot) -> u64 { ((s.y * b.w + s.x) * FLOORS + s.floor).to_u64() }
+
+pub fn Board.spot(b: Board, cell: u64) -> Spot {
+    let c = cell.to_i32()
+    let t = c / FLOORS
+    Spot { x: t % b.w, y: t / b.w, floor: c % FLOORS }
+}
+
+/// A house is at most this many tiles wide or deep.
+const HOUSE_MOST: i32 = 3
+
+/// Marks a tile of a map that `Board.build` has not looked at yet.
+const UNBUILT: i32 = -2
+
+fn Board.same(b: Board, t: Tile, x: i32, y: i32) -> bool { b.has(x, y) && b.tile(x, y) == t }
+
+/// Joins tiles of the same kind that touch into houses and great trees. False if one of them isn't a full rectangle, or too large.
+fn Board.build(mut b: Board) -> bool {
+    for y in 0..b.h {
+        for x in 0..b.w {
+            let t = b.tile(x, y)
+            if t.house != UNBUILT { continue }
+            let house = House { x, y, w: 1, h: 1 }
+            while b.same(t, x + house.w, y) { house.w += 1 }
+            while b.same(t, x, y + house.h) { house.h += 1 }
+            if house.w > HOUSE_MOST || house.h > HOUSE_MOST { return false }
+            for j in 0..house.h {
+                if b.same(t, x - 1, y + j) || b.same(t, x + house.w, y + j) { return false }
+                for i in 0..house.w { if !b.same(t, x + i, y + j) { return false } }
+            }
+            for i in 0..house.w { if b.same(t, x + i, y + house.h) { return false } }
+            for j in 0..house.h {
+                for i in 0..house.w {
+                    let at = b.tile_index(x + i, y + j)
+                    b.tiles[at] = Tile { house: b.houses.len().to_i32(), hp: t.floors * house.floor_hp(), ..t }
+                }
+            }
+            b.houses.push(house)
+        }
+    }
+    b.furnish()
+    true
+}
+
+/// Gives every house its doors, windows, holes and stairs: the door in front where its picture has it, windows in front and
+/// behind, and solid sides. A tower of one tile looks out on all sides.
+fn Board.furnish(mut b: Board) {
+    b.openings = Vec.filled(b.tiles.len() * 4, Opening.Wall)
+    b.stair_tiles = Vec.filled(b.tiles.len(), false)
+    for n in 0..b.houses.len() {
+        let h = b.houses[n]
+        let floors = b.tile(h.x, h.y).floors
+        if floors == 0 { continue }
+        let land = b.land_at(h.x, h.y)
+        // Those of one size take turns with the pictures, so that no two alike stand side by side.
+        let kinds = kinds_of_house(land, h, floors)
+        let kind = b.houses.slice(0, n).filter({ q => (q.w, q.h, b.land_at(q.x, q.y)) == (h.w, h.h, land) && b.tile(q.x, q.y).ground is .Building }).len() % kinds
+        let front = h.y + h.h - 1
+        // Where something stands before the door, the other picture may do.
+        if !b.way_out(door_of(land, h, floors, kind), front, .South) && b.way_out(door_of(land, h, floors, (kind + 1) % kinds), front, .South) { kind = (kind + 1) % kinds }
+        b.houses[n].variant = kind
+        b.houses[n].floors = floors
+        let door = door_of(land, h, floors, kind)
+        for y in h.y..h.y + h.h { for x in h.x..h.x + h.w { for side in [Side.North, Side.East, Side.South, Side.West] {
+            let (dx, dy) = side.step()
+            if b.has(x + dx, y + dy) && b.tile(x + dx, y + dy).ground is .Building { continue }
+            if side is .South && x == door && b.way_out(x, y, side) { b.set_opening(x, y, side, .Door) } else if side is .North | .South || h.w * h.h == 1 { b.set_opening(x, y, side, .Window) }
+        } } }
+        // Every land paints its ladder in the left corner at the back.
+        let corner = b.tile_index(h.x, h.y)
+        b.stair_tiles[corner] = floors > 1
+    }
+    b.ruin()
+}
+
+/// Whether a door or a hole can be here: someone on foot must be able to stand outside.
+fn Board.way_out(b: Board, x: i32, y: i32, side: Side) -> bool {
+    let (dx, dy) = side.step()
+    b.has(x + dx, y + dy) && !(b.tile(x + dx, y + dy).ground is .Building) && step_cost(b.tile(x + dx, y + dy), FOOT, false) < NO_WAY
+}
+
+/// Breaks a hole into one side of about every third house of four tiles or more. The others with an upper floor get a weak
+/// wall there instead. Its twin on the other half of the map has the same one, turned.
+fn Board.ruin(mut b: Board) {
+    let count: u64 = 0
+    for n in 0..b.houses.len() {
+        let h = b.houses[n]
+        if !(b.tile(h.x, h.y).ground is .Building) || h.w * h.h < 4 { continue }
+        let twin = b.houses.find_index({ q => (q.x, q.y, q.w, q.h) == (b.w - h.x - h.w, b.h - h.y - h.h, h.w, h.h) && b.tile(q.x, q.y).ground is .Building }) ?? n
+        if twin < n { continue }
+        count += 1
+        let made = if count % 3 == 2 { Opening.Hole } else { Opening.Weak }
+        if made is .Weak && b.tile(h.x, h.y).floors < 2 { continue }
+        let found: Option<(i32, Side)> = .None
+        for side in if count % 2 == 0 { [Side.West, Side.East] } else { [Side.East, Side.West] } { for y in h.y..h.y + h.h {
+            if found is .None && b.way_out(h.edge(side), y, side) && (twin == n || b.way_out(b.houses[twin].edge(side.back()), b.h - 1 - y, side.back())) { found = .Some((y, side)) }
+        } }
+        let .Some((y, side)) = found else { continue }
+        b.set_opening(h.edge(side), y, side, made)
+        if twin != n { b.set_opening(b.houses[twin].edge(side.back()), b.h - 1 - y, side.back(), made) }
+    }
+}
+
+/// The column of a house along its west or east side.
+fn House.edge(h: House, side: Side) -> i32 { if side is .West { h.x } else { h.x + h.w - 1 } }
+
+fn tile_of(c: u8) -> Option<Tile> {
+    match c {
+        '.' => .Some(Tile { ground: .Plain })
+        '=' => .Some(Tile { ground: .Road })
+        'f' => .Some(Tile { ground: .Forest })
+        'T' => .Some(Tile { ground: .Forest, house: UNBUILT })
+        '^' => .Some(Tile { ground: .Hill })
+        '~' => .Some(Tile { ground: .Water })
+        '-' => .Some(Tile { ground: .Ford })
+        'w' => .Some(Tile { ground: .LowWall, hp: LOW_WALL_HP })
+        '#' => .Some(Tile { ground: .Wall, hp: WALL_HP })
+        '1' => .Some(Tile { ground: .Building, floors: 1, house: UNBUILT })
+        '2' => .Some(Tile { ground: .Building, floors: 2, house: UNBUILT })
+        '3' => .Some(Tile { ground: .Building, floors: 3, house: UNBUILT })
+        'r' => .Some(Tile { ground: .Rubble })
+        'S' => .Some(Tile { ground: .Shrine })
+        'm' => .Some(Tile { ground: .Marsh })
+        'B' => .Some(Tile { ground: .Bridge, hp: BRIDGE_HP })
+        't' => .Some(Tile { ground: .Stumps })
+        'o' => .Some(Tile { ground: .Rocks })
+        'h' => .Some(Tile { ground: .Hedge })
+        'g' => .Some(Tile { ground: .Crops })
+        'c' => .Some(Tile { ground: .Crates, hp: CRATES_HP })
+        'p' => .Some(Tile { ground: .Powder, hp: 1 })
+        'v' => .Some(Tile { ground: .Trench })
+        _ => .None
+    }
+}
+
+/// Reads a map: `name`, `points`, one `mode` for each way to play it, whose `land` it is, one `start` per player, then the picture after
+/// `map:`. In a siege the first half of the starts defend, and the keep is the base of the first one.
+pub fn parse_board(file: str, text: str) -> Board fails { BadData } {
+    let b = Board { name: file.clone(), points: 0, modes: [], w: 0, h: 0, tiles: [], starts: [] }
+    let hole_overrides: Vec<(i32, i32, Side, u64)> = []
+    let stair_overrides: Vec<(i32, i32, u64)> = []
+    let line: u64 = 0
+    let drawing = false
+    for raw in text.lines() {
+        line += 1
+        if drawing {
+            let row = raw.trim()
+            if row.is_empty() { continue }
+            if b.w == 0 { b.w = row.len().to_i32() }
+            if row.len().to_i32() != b.w { fail bad(file, line, "this row is ${row.len()} wide, the first is ${b.w}") }
+            for i in 0..row.len() {
+                let .Some(t) = tile_of(row.byte(i)) else { fail bad(file, line, "unknown tile in column ${i + 1}") }
+                b.tiles.push(t)
+            }
+            b.h += 1
+            continue
+        }
+        let w = words(raw)
+        if w.is_empty() { continue }
+        match w[0] {
+            "name:" => b.name = raw.trim()[5..].trim()
+            "points:" => {
+                for i in 1..w.len() { b.sizes.push(number(file, line, w[i], 1)?) }
+                b.points = b.sizes.get_cloned(0) ?? 0
+            }
+            "mode:" => {
+                let .Some(goal) = goal_of(w.get_cloned(1) ?? "") else { fail bad(file, line, "mode needs rout, base, shrines, siege or waves") }
+                if w.len() != (if goal is .Siege | .Waves { 3 } else { 2 }) { fail bad(file, line, "mode needs a goal, then for a siege the rounds to hold, and for waves how many") }
+                b.modes.push(Mode { goal, rounds: if goal is .Siege | .Waves { number(file, line, w[2], 1)? } else { 0 } })
+            }
+            "land:" => {
+                let .Some(of) = LANDS.find_index({ l => !l.is_empty() && l == (w.get_cloned(1) ?? "") }) else { fail bad(file, line, "land needs one of the factions") }
+                if w.len() == 2 {
+                    b.lands.push(Land { of, x: 0, y: 0, w: 100, h: 100 })
+                } else if w.len() == 6 {
+                    b.lands.push(Land { of, x: number(file, line, w[2], 0)?, y: number(file, line, w[3], 0)?, w: number(file, line, w[4], 1)?, h: number(file, line, w[5], 1)? })
+                } else { fail bad(file, line, "land needs a faction, and maybe x y width height") }
+            }
+            "start:" => {
+                if w.len() != 7 { fail bad(file, line, "start needs x y width height base-x base-y") }
+                let n: Vec<i32> = []
+                for i in 1..7u64 { n.push(number(file, line, w[i], 0)?) }
+                b.starts.push(Start { x: n[0], y: n[1], w: n[2], h: n[3], base: Spot { x: n[4], y: n[5] } })
+            }
+            "story:" => b.story = raw.trim()[6..].trim()
+            "hole:" => {
+                if w.len() != 4 { fail bad(file, line, "hole needs x y west or east") }
+                let x = number(file, line, w[1], 0)?
+                let y = number(file, line, w[2], 0)?
+                let side = match w[3] { "west" => Side.West, "east" => Side.East, _ => fail bad(file, line, "a hole is in the west or east side of a house") }
+                hole_overrides.push((x, y, side, line))
+            }
+            "stairs:" => {
+                if w.len() != 3 { fail bad(file, line, "stairs needs x y") }
+                stair_overrides.push((number(file, line, w[1], 0)?, number(file, line, w[2], 0)?, line))
+            }
+            "event:" => {
+                if w.len() < 8 || w[2].len() != 1 { fail bad(file, line, "event needs a round, a tile, x y width height and a sentence") }
+                let .Some(tile) = tile_of(w[2].byte(0)) else { fail bad(file, line, "unknown tile ${w[2]}") }
+                let n: Vec<i32> = [number(file, line, w[1], 2)?]
+                for i in 3..7u64 { n.push(number(file, line, w[i], 0)?) }
+                b.happenings.push(Happening { round: n[0], tile, x: n[1], y: n[2], w: n[3], h: n[4], text: std.text.join([w[i].clone() for i in 7..w.len()], " ") })
+            }
+            "map:" => drawing = true
+            _ => fail bad(file, line, "unknown setting ${w[0]}")
+        }
+    }
+    if b.h == 0 || b.points == 0 { fail bad(file, line, "a map needs points and a picture") }
+    if b.w > 64 || b.h > 64 { fail bad(file, line, "a map can be at most 64 by 64") }
+    if b.starts.len() < 2 || b.starts.len() > 4 { fail bad(file, line, "a map needs 2 to 4 starts") }
+    if b.modes.is_empty() { b.modes = [Mode { goal: .Shrines }, Mode { goal: .Base }, Mode { goal: .Rout }] }
+    if !b.modes_fit() { fail bad(file, line, "a siege needs two sides and an end, and waves need one base for everyone") }
+    for s in b.starts {
+        if s.w < 1 || s.h < 1 || !b.has(s.x, s.y) || !b.has(s.x + s.w - 1, s.y + s.h - 1) || !b.has(s.base.x, s.base.y) {
+            fail bad(file, line, "a start is outside the map")
+        }
+        if step_cost(b.tile(s.base.x, s.base.y), FOOT, false) >= NO_WAY { fail bad(file, line, "nobody can stand on a base") }
+    }
+    if !b.build() { fail bad(file, line, "a house or great tree must be a rectangle, at most $HOUSE_MOST by $HOUSE_MOST, and not touch another like it") }
+    for (x, y, side, at_line) in hole_overrides {
+        if !b.has(x, y) || !(b.tile(x, y).ground is .Building) || !b.way_out(x, y, side) { fail bad(file, at_line, "a hole needs a house with free ground outside on that side") }
+        let h = b.whole(x, y)
+        for j in h.y..h.y + h.h { for s in [Side.West, Side.East] { if b.openings[b.tile_index(h.edge(s), j) * 4 + s.index()] is .Hole | .Weak { b.set_opening(h.edge(s), j, s, .Wall) } } }
+        b.set_opening(x, y, side, .Hole)
+    }
+    for (x, y, at_line) in stair_overrides {
+        if !b.has(x, y) || b.tile(x, y).floors < 2 { fail bad(file, at_line, "stairs need a house with more than one floor") }
+        let h = b.whole(x, y)
+        for j in h.y..h.y + h.h { for i in h.x..h.x + h.w {
+            let t = b.tile_index(i, j)
+            b.stair_tiles[t] = (i, j) == (x, y)
+        } }
+    }
+    if !b.events_fit() { fail bad(file, line, "an event is outside the map, cuts a house or great tree in two, or turns ground into a building or shrine") }
+    b
+}
+
+/// The cost of a tile that can't be entered.
+pub const NO_WAY: i32 = 99
+
+/// Move points to enter a tile.
+pub fn step_cost(t: Tile, gait: u64, forestwalk: bool) -> i32 {
+    if gait == FLY { return 1 }
+    match t.ground {
+        .Plain | .Road | .Shrine | .Bridge | .Stumps | .Stubble => if gait == WHEEL && t.ground is .Plain | .Stumps | .Stubble { 2 } else { 1 }
+        .Crops => if gait == WHEEL { 3 } else { 1 }
+        .Hedge => if forestwalk { 1 } else if gait == WHEEL { NO_WAY } else { 2 }
+        .Trench => if gait == FOOT { 2 } else { NO_WAY }
+        .Forest => if forestwalk { 1 } else if gait == FOOT { 2 } else { 3 }
+        .Hill => if gait == FOOT { 2 } else if gait == HOOF { 3 } else { NO_WAY }
+        .Ford => if gait == WHEEL { 3 } else { 2 }
+        .LowWall | .Rubble | .Crates | .Powder => if gait == FOOT { 2 } else if gait == HOOF { 3 } else { NO_WAY }
+        .Building => if gait == FOOT { 1 } else { NO_WAY }
+        .Marsh => if gait == FOOT { 3 } else { NO_WAY }
+        .Water | .Wall | .Rocks => NO_WAY
+    }
+}
+
+/// Move points for a unit to enter a tile, with what its abilities change.
+pub fn Stats.step(u: Stats, t: Tile) -> i32 {
+    if u.passes() { return 1 }
+    if u.tramples(t) { return 2 }
+    if u.class == MONSTER && t.ground is .Building { return NO_WAY }
+    if u.has(CLIMB) && t.ground is .Hill | .LowWall | .Rubble | .Crates | .Powder | .Hedge | .Trench | .Wall | .Rocks { return 1 }
+    if u.has(SWIM) && t.ground is .Water | .Ford | .Marsh { return 1 }
+    step_cost(t, u.gait, u.has(FORESTWALK))
+}
+
+/// Whether this falls when the unit walks into it.
+pub fn Stats.tramples(u: Stats, t: Tile) -> bool { u.has(TRAMPLE) && t.ground is .Wall | .LowWall | .Building | .Hedge | .Crates }
+
+/// Whether spores can grow there.
+fn Tile.grows(t: Tile) -> bool { t.ground is .Plain | .Road | .Forest | .Hill | .LowWall | .Rubble | .Marsh | .Stumps | .Hedge | .Crops | .Trench | .Stubble }
+
+/// Whether a unit can end its move on a tile.
+pub fn Stats.stays(u: Stats, t: Tile) -> bool {
+    match t.ground {
+        .Wall | .Rocks => false
+        .Building => u.gait == FOOT && u.class != MONSTER
+        .Water => u.gait == FLY || u.has(SWIM)
+        _ => u.gait == FLY || u.has(CLIMB) && t.ground is .Hill | .LowWall | .Rubble | .Crates | .Powder | .Hedge | .Trench || u.has(SWIM) && t.ground is .Marsh || step_cost(t, u.gait, false) < NO_WAY
+    }
+}
+
+/// How high a tile stands in the way of a line of sight.
+pub fn Tile.height(t: Tile) -> i32 {
+    match t.ground {
+        .Forest => if t.house >= 0 { 2 } else { 1 }
+        .Hill | .Wall | .Rocks | .Hedge => 1
+        .Building => t.floors
+        _ => 0
+    }
+}
+
+/// How high a squad's eyes are at `s`.
+pub fn Board.eye(b: Board, s: Spot, flying: bool) -> i32 {
+    if flying { FLOORS } else if b.tile(s.x, s.y).ground is .Hill { 1 } else { s.floor }
+}
+
+/// How high a head is above the floor it stands on, in tenths of a floor.
+pub const HEAD: i32 = 6
+
+/// How high the head of a squad is at `s`, in tenths of a floor.
+pub fn Board.head(b: Board, s: Spot, flying: bool) -> i32 { b.eye(s, flying) * 10 + HEAD }
+
+/// How high the top of what is on a tile can be seen and hit, in tenths of a floor.
+fn Tile.top(t: Tile) -> i32 { if t.ground is .Hill { 10 + HEAD } else { std.num.max(t.height() * 10 - 4, HEAD) } }
+
+/// Whether someone at `p` with the head at `from` sees a tile. The top of what stands there is enough, so someone
+/// inside may still be out of sight.
+fn Board.in_view(b: Board, p: Spot, x: i32, y: i32, from: i32) -> bool {
+    let q = Spot { x, y }
+    b.indoors(p, q) || b.obstacle(p, q, from, b.tile(x, y).top(), false) is .None
+}
+
+/// Whether a shot or a look goes straight from one place to another, both heights in tenths of a floor. It must pass
+/// above everything on its way, so whoever crouches right behind a house or a wall is safe even from a tower. It never
+/// goes through the rooms of a house to someone in or outside of it, nor through its walls, and not between two corners
+/// that touch.
+/// A line that runs exactly between two tiles may pass on either side, so turning the map or swapping the ends never
+/// changes the answer.
+pub fn Board.open(b: Board, p: Spot, q: Spot, from: i32, to: i32) -> bool { b.obstacle(p, q, from, to, true) is .None }
+
+/// The first tile in the way of such a line, or nothing. It has to come into the house at `q` only if it goes `inside`, and
+/// not for the house itself or for a flyer over it.
+pub fn Board.obstacle(b: Board, p: Spot, q: Spot, from: i32, to: i32, inside: bool) -> Option<Spot> {
+    let first = b.obstacle_beside(p, q, from, to, inside, 0)?
+    // Straight along a row or across corners there is one line only, not one to each side.
+    let (dx, dy) = ((q.x - p.x).abs(), (q.y - p.y).abs())
+    if dx == 0 || dy == 0 || dx == dy { return .Some(first) }
+    let _ = b.obstacle_beside(p, q, from, to, inside, 1)?
+    .Some(first)
+}
+
+fn Board.obstacle_beside(b: Board, p: Spot, q: Spot, from: i32, to: i32, inside: bool, side: i32) -> Option<Spot> {
+    let l = Line.new(p, q, side)
+    // The rooms at both ends. Under a great tree there are no walls.
+    let (home, goal) = (b.rooms(p), b.rooms(q))
+    for k in 1..l.n + 1 {
+        let was = Spot { x: l.x, y: l.y }
+        l.step()
+        let now = Spot { x: l.x, y: l.y }
+        // It leaves the room at `p` with its first step, and comes into the one at `q` with its last.
+        let (out, into) = (k == 1 && home != goal, k == l.n && inside && home != goal)
+        if was.x != now.x && was.y != now.y {
+            // Heights along the way, twice as fine as the steps, because a corner lies between two of them.
+            let (one, two) = (Spot { x: now.x, y: was.y }, Spot { x: was.x, y: now.y })
+            if (out && b.solid(p, side_of(p, one)) || into && b.solid(q, side_of(q, one)) || b.stops(one.x, one.y, home, goal, from, to, 2 * k - 1, 2 * l.n)) && (out && b.solid(p, side_of(p, two)) || into && b.solid(q, side_of(q, two)) || b.stops(two.x, two.y, home, goal, from, to, 2 * k - 1, 2 * l.n)) { return .Some(one) }
+        } else if out && b.solid(p, side_of(p, now)) { return .Some(was) } else if into && b.solid(q, side_of(q, was)) { return .Some(now) }
+        if k < l.n && b.stops(l.x, l.y, home, goal, from, to, 2 * k, 2 * l.n) { return .Some(now) }
+    }
+    .None
+}
+
+/// The house whose rooms a place is in, or -1.
+fn Board.rooms(b: Board, s: Spot) -> i32 {
+    let t = b.tile(s.x, s.y)
+    if t.ground is .Building { t.house } else { -1 }
+}
+
+/// Whether a tile stops a line that has come `k` of `n` parts of its way.
+fn Board.stops(b: Board, x: i32, y: i32, home: i32, goal: i32, from: i32, to: i32, k: i32, n: i32) -> bool {
+    let t = b.tile(x, y)
+    if t.ground is .Building && (t.house == home || t.house == goal) { return true }
+    t.height() * 10 * n > from * (n - k) + to * k
+}
+
+/// Walks the tiles between two others: along the longer way, and to the side whenever another half tile is full.
+struct Line { x: i32, y: i32, dx: i32, dy: i32, sx: i32, sy: i32, over_x: i32, over_y: i32, n: i32 }
+
+fn Line.new(p: Spot, q: Spot, side: i32) -> Line {
+    let (dx, dy) = ((q.x - p.x).abs(), (q.y - p.y).abs())
+    let n = std.num.max(dx, dy)
+    Line { x: p.x, y: p.y, dx, dy, sx: sign(q.x - p.x), sy: sign(q.y - p.y), over_x: n - side, over_y: n - side, n }
+}
+
+fn Line.step(mut l: Line) {
+    l.over_x += 2 * l.dx
+    l.over_y += 2 * l.dy
+    if l.over_x >= 2 * l.n { l.over_x -= 2 * l.n; l.x += l.sx }
+    if l.over_y >= 2 * l.n { l.over_y -= 2 * l.n; l.y += l.sy }
+}
+
+pub fn sign(n: i32) -> i32 { if n > 0 { 1 } else if n < 0 { -1 } else { 0 } }

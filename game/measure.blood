@@ -1,0 +1,197 @@
+namespace game
+
+// Plays the same scenes in the same order and writes down how long each frame took. `pack/measure` starts it and
+// reads what it writes: `BLOOD_GAME_MEASURE` names the file, `BLOOD_GAME_SCENES` the scenes to play, all if empty,
+// `BLOOD_GAME_FPS` a frame limit, none if empty, and `BLOOD_GAME_SECONDS` how long each scene lasts, if not its own time.
+
+/// How the view moves in a scene. `Still` is a player who thinks, and `Aim` one whose mouse rests on an enemy in reach.
+@derive(Copy, Eq)
+enum Moves { Still, Pan, Follow, Zoom, Aim }
+
+/// `points` 0 is a screen without a match. `closer` is the zoom: 0 the whole board, 1 as a match starts, 2 the closest.
+/// `round` is when it begins: the computer plays everyone up to there, and goes on if `fight`.
+struct Scene { name: str, map: str = "", points: i32 = 0, closer: i32 = 1, moves: Moves = .Still, round: i32 = 0, fight: bool = false, hard: bool = false, time: f32 = 6.0 }
+
+const LARGEST: str = "The Kings' War"
+const SIEGE: str = "The Long Wall"
+
+fn scenes() -> Vec<Scene> {
+    [
+        Scene { name: "title" }
+        Scene { name: "armies" }
+        Scene { name: "collection" }
+        Scene { name: "small", map: "The Council Ring", points: 1000, moves: .Pan }
+        Scene { name: "large-still", map: LARGEST, points: 3000 }
+        Scene { name: "large-near", map: LARGEST, points: 3000, moves: .Pan }
+        Scene { name: "large-close", map: LARGEST, points: 3000, closer: 2, moves: .Pan }
+        Scene { name: "large-whole", map: LARGEST, points: 3000, closer: 0 }
+        Scene { name: "large-zoom", map: LARGEST, points: 3000, moves: .Zoom }
+        Scene { name: "aim", map: LARGEST, points: 3000, moves: .Aim, round: 2 }
+        Scene { name: "battle-near", map: SIEGE, points: 3000, moves: .Follow, round: 4, fight: true, time: 12.0 }
+        Scene { name: "battle-whole", map: SIEGE, points: 3000, closer: 0, round: 4, fight: true, time: 12.0 }
+        Scene { name: "hard", map: LARGEST, points: 3000, round: 2, fight: true, hard: true, time: 12.0 }
+        // With a mood, so these show what the light costs.
+        Scene { name: "village-near", map: "The Long Peace", points: 1000, moves: .Follow, round: 4, fight: true, time: 10.0 }
+        Scene { name: "village-close", map: "The Long Peace", points: 1000, closer: 2, moves: .Pan }
+        Scene { name: "village-whole", map: "The Long Peace", points: 1000, closer: 0 }
+        Scene { name: "evening-near", map: "Four Rivers", points: 1000, moves: .Follow, round: 4, fight: true, time: 10.0 }
+        Scene { name: "waves", map: "The Thirteenth Night", points: 1500, moves: .Follow, round: 4, fight: true, time: 10.0 }
+    ]
+}
+
+/// A scene opens, a match plays up to its round, and then the frames count.
+@derive(Copy, Eq, Show)
+enum Stretch { Next, Opening, Early, Playing }
+
+struct Tour {
+    path: str
+    left: Vec<Scene>
+    out: str = ""
+    part: Stretch = .Next
+    /// Seconds since this part began.
+    age: f32 = 0.0
+    /// When the game began to work on this frame.
+    began: f64 = 0.0
+    /// The match that is being played.
+    match_of: str = ""
+    fps: i32 = 0
+}
+
+/// One, or none in an ordinary game. A list, because Blood can't change a value inside an `Option`.
+fn Tour.new() -> Vec<Tour> needs { std.sys.Env } {
+    let path = std.sys.Env.var_non_empty("BLOOD_GAME_MEASURE") ?? return []
+    let names = std.sys.Env.var_non_empty("BLOOD_GAME_SCENES") ?? ""
+    let left = scenes()
+    let long = std.num.parse_i32(std.sys.Env.var_non_empty("BLOOD_GAME_SECONDS") ?? "0") ?? 0
+    if long > 0 { for s in mut left { s.time = long.to_f32() } }
+    if !names.is_empty() {
+        // A name may stand there several times.
+        let all = std.mem.take(mut left)
+        for n in names.split(",") {
+            for s in all { if s.name == n { left.push(s.clone()) } }
+        }
+    }
+    [Tour { path, left, fps: std.num.parse_i32(std.sys.Env.var_non_empty("BLOOD_GAME_FPS") ?? "0") ?? 0 }]
+}
+
+fn Tour.goes(mut t: Tour, part: Stretch) needs { raylib.RL, std.sys.Fs } {
+    t.part = part
+    t.age = 0.0
+    t.out.push("\n${if t.left.is_empty() { "end" } else { t.left[0].name }} ${std.text.show(part)} ${raylib.RL.GetRenderWidth()}\n")
+    std.sys.write_text(t.path, t.out) catch { std.sys.IoError { .. } => {} }
+}
+
+/// The first thing in a frame: moves the scene on.
+fn Tour.step(mut t: Tour, mut a: App, mut battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let dt = raylib.RL.GetFrameTime()
+    t.began = raylib.RL.GetTime()
+    t.age += dt
+    kit.settings.limit = t.fps
+    kit.settings.vsync = false
+    if t.left.is_empty() { return a.quit = true }
+    let s = t.left[0].clone()
+    if t.part is .Next {
+        t.goes(.Opening)
+        t.open(s, kit.art, mut a, mut battle)
+        return
+    }
+    if s.name == "armies" || s.name == "collection" { a.units.y = t.age * 400.0 }
+    // The lists of units only ask for portraits, which don't count among the first pictures.
+    let ready = (kit.art.first > 0 || s.name == "armies" || s.name == "collection" && !kit.art.portraits.is_empty()) && kit.art.ready()
+    if s.points > 0 {
+        let .Some(b) = std.mem.take(mut battle) else { return }
+        ready = ready && b.shroud <= 0.0
+        b.telling = false
+        if b.placing { for q in mut a.line.table { q.ready() } }
+        if b.m.round < s.round || s.fight {
+            // The computer plays for the player too.
+            if b.my_turn() { b.think(a.book, mut a.line) }
+        }
+        let aims = s.moves is .Aim && b.m.round >= s.round && b.my_turn() && b.stage.still()
+        if aims { b.point_at_enemy() }
+        if t.part is .Early && b.m.round >= s.round && b.stage.still() && (b.aimed is .Some(_) || !(s.moves is .Aim)) || t.part is .Opening && ready && s.round == 0 { t.goes(.Playing) }
+        if t.part is .Opening && ready { t.goes(.Early) }
+        // Up to its round a match goes by at once.
+        kit.settings.speed = if t.part is .Early { 2 } else { 0 }
+        if s.closer != 1 { b.zoom = if s.closer == 0 { 1.0 } else { 99.0 } }
+        if s.moves is .Pan {
+            let turn = t.age * 0.8
+            b.x = b.m.board.w.to_f32() * (0.5 + 0.4 * std.f32.sin(turn))
+            b.y = b.m.board.h.to_f32() * (0.5 + 0.4 * std.f32.sin(turn * 0.7))
+            b.glide = .None
+        }
+        if s.moves is .Zoom { b.zoom = 3.5 + 2.5 * std.f32.sin(t.age * 2.0) }
+        battle = .Some(move b)
+    } else if t.part is .Opening && ready { t.goes(.Playing) }
+    // A scene that can't begin must not hold up the rest.
+    if t.part is .Playing && t.age > s.time || t.part != .Playing && t.age > 40.0 {
+        t.left = t.left.slice(1, t.left.len())
+        t.goes(.Next)
+    }
+}
+
+fn Tour.open(mut t: Tour, s: Scene, art: Art, mut a: App, mut battle: Option<Battle>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    let which = "${s.map} ${s.hard}"
+    if s.points > 0 && which == t.match_of { return }
+    t.match_of = which
+    battle = .None
+    a.line.hang_up()
+    a.rng = std.rand.seeded(7)
+    // Squads without a picture are banners, which cost nothing.
+    for u in a.book.units { if art.units.contains("${u.id}.png") { a.mine.owned.insert(u.id.clone(), 9) } }
+    a.go(.Menu)
+    if s.name == "collection" { a.go(.Collection) }
+    if s.name == "armies" {
+        a.points = 3000
+        a.random_army()
+        a.save_work()
+        a.open_armies()
+    }
+    if s.points == 0 { return }
+    a.choose_map(a.boards.find_index({ b => b.name == s.map }) ?? 0)
+    a.points = s.points
+    a.rivals = if s.hard { [2, 2, 2] } else { [1, 1, 1] }
+    a.random_army()
+    a.start_alone()
+}
+
+/// Puts an enemy beside a squad of the player, picks that squad and rests the mouse on the enemy.
+fn Battle.point_at_enemy(mut b: Battle) needs { raylib.RL } {
+    if b.picked is .None {
+        let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == b.me && b.m.squads[i].hp > 0 && b.m.squads[i].at.floor == 0]
+        mine.sort_by_key { i => (b.m.squads[i].at.x - b.m.board.w / 2).abs() + (b.m.squads[i].at.y - b.m.board.h / 2).abs() }
+        let foe = b.m.squads.find_index({ s => s.owner != b.me && s.hp > 0 }) ?? return
+        for i in mine {
+            let at = b.m.squads[i].at
+            for (x, y) in [(at.x + 1, at.y), (at.x - 1, at.y), (at.x, at.y + 1), (at.x, at.y - 1)] {
+                let to = rules.Spot { x, y }
+                if !b.m.board.has(x, y) || !(b.m.board.tile(x, y).ground is .Plain | .Road) || b.m.squad_at(to) is .Some(_) { continue }
+                b.m.set_at(b.m.squads[foe].at, -1)
+                b.m.squads[foe].at = to
+                b.m.set_at(to, foe.to_i32())
+                for t in 0..b.m.players.len() { b.m.relook(t) }
+                b.stage.actors[foe].at = to
+                b.stage.actors[foe].x = x.to_f32() + 0.5
+                b.stage.actors[foe].y = y.to_f32() + 0.56
+                b.take_up(i)
+                if !b.m.can_attack(i, at, .Squad(foe), b.known) { continue }
+                b.zoom = 3.5
+                b.x = x.to_f32() + 0.5
+                b.y = y.to_f32() + 0.5
+                b.glide = .None
+                return
+            }
+        }
+        return
+    }
+    let (w, h) = (raylib.RL.GetScreenWidth(), raylib.RL.GetScreenHeight())
+    raylib.RL.SetMousePosition(w / 2, h / 2 + h / 30)
+}
+
+/// The last thing in a frame: notes how long the frame before took, how long the game worked on this one, and all
+/// processor time of this thread so far, which Linux tells and a busy computer can't stretch.
+fn Tour.note(mut t: Tour) needs { raylib.RL, std.sys.Fs } {
+    let work = ((raylib.RL.GetTime() - t.began) * 1000.0).to_f32()
+    let spent = std.sys.Fs.read_text("/proc/thread-self/schedstat") catch { std.sys.IoError { .. } | std.Malformed { .. } => "0 " }
+    t.out.push("${std.text.fmt_f32_fixed(raylib.RL.GetFrameTime() * 1000.0, 2)} ${std.text.fmt_f32_fixed(work, 3)} ${spent[..spent.find(" ") ?? 0]}${if raylib.RL.IsWindowFocused() { "" } else { " away" }},")
+}

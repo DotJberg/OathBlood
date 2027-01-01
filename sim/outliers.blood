@@ -1,0 +1,586 @@
+namespace sim.outliers
+
+// Looks for units, abilities, tiles and whole matches that are far out of line, which averages of wins hide.
+// To build: blood build sim.outliers.main -o build/outliers
+//
+//   outliers matches -n 40            every map, objective and army size between computer players, a file for each
+//   outliers pieces                   every unit alone, led as well as possible, against typical squads, a file for each unit
+//   outliers blows                    who fells a full, dearer squad with one attack or skill
+//
+// It uses all processors, leaves out what is already in the folder, and `--part 2/4` plays only the second quarter, so
+// several computers or processes can share the work. `python3 sim/outliers.py FOLDER` puts all files together.
+//   outliers matches --map crossroads -g rout -p 500 --seed 1 --show 17 --round 3     prints that round of that match
+
+@derive(cli.Command)
+pub struct OutlierOptions {
+    @cli.Command(positional: true, help: "matches, pieces or blows")
+    what: str
+    @cli.Command(help: "Folder for the results", default: "outliers")
+    to: str
+    @cli.Command(short: "n", help: "Matches for each map, objective and size. For pieces, how often each is played", default: "40")
+    games: u64
+    @cli.Command(short: "l", help: "How well the computers play: easy, normal or hard", default: "normal")
+    level: str
+    @cli.Command(help: "Turns a hard player tries out before it plays one. 0 for as many as in the game", default: "100")
+    trials: i32
+    @cli.Command(help: "Only this map", default: "")
+    map: str
+    @cli.Command(short: "g", help: "Only this objective", default: "")
+    goal: str
+    @cli.Command(short: "p", help: "Only this army size", default: "0")
+    points: i32
+    @cli.Command(help: "Only this unit, for pieces", default: "")
+    unit: str
+    @cli.Command(help: "Only against these, for pieces, such as knights or footmen,archers,knights", default: "")
+    foes: str
+    @cli.Command(help: "Which part of the work, such as 2/4", default: "1/1")
+    part: str
+    @cli.Command(help: "Print this match order by order. -1 for none", default: "-1")
+    show: i64
+    @cli.Command(help: "Only this round of it. 0 for all", default: "0")
+    round: i32
+    @cli.Command(help: "Same seed, same matches", default: "1")
+    seed: u64
+}
+
+pub struct BadOption { pub why: str }
+
+/// Where something was seen: the match and the round, for `--show` and `--round`.
+@derive(Copy)
+struct Place { game: u64 = 0, round: i32 = 0 }
+
+/// What is known of one number, so that parts can be added up. `most` and `least` come with an example.
+@derive(Copy)
+struct Tally { n: u64 = 0, sum: f64 = 0.0, squares: f64 = 0.0, most: f64 = 0.0, most_at: Place = Place {}, least: f64 = 0.0, least_at: Place = Place {} }
+
+@derive(std.Default)
+struct Log { at: Map<str, u64> = Map.new(), rows: Vec<Tally> = [] }
+
+fn Log.note(mut l: Log, key: str, value: f64, at: Place) { l.add(key, Tally { n: 1, sum: value, squares: value * value, most: value, most_at: at, least: value, least_at: at }) }
+
+fn Log.yes(mut l: Log, key: str, value: bool, at: Place) { l.note(key, if value { 1.0 } else { 0.0 }, at) }
+
+fn Log.add(mut l: Log, key: str, t: Tally) {
+    let .Some(i) = l.at.lookup(key) else {
+        l.at.insert(key.clone(), l.rows.len())
+        return l.rows.push(t)
+    }
+    let r = l.rows[i]
+    let (up, down) = (t.most > r.most, t.least < r.least)
+    l.rows[i] = Tally { n: r.n + t.n, sum: r.sum + t.sum, squares: r.squares + t.squares, most: if up { t.most } else { r.most }, most_at: if up { t.most_at } else { r.most_at }, least: if down { t.least } else { r.least }, least_at: if down { t.least_at } else { r.least_at } }
+}
+
+fn Log.join(mut l: Log, other: Log) { for key in other.at.keys() { if other.at.lookup(key) is .Some(i) { l.add(key, other.rows[i]) } } }
+
+/// A line for each number, with tabs: name, how many, sum, sum of squares, the most, its match and round, the least, its match and round.
+fn Log.text(l: Log) -> str {
+    let out = ""
+    for key in l.at.keys() {
+        let .Some(i) = l.at.lookup(key) else { continue }
+        let r = l.rows[i]
+        out.push("$key\t${r.n}\t${fixed(r.sum)}\t${fixed(r.squares)}\t${fixed(r.most)}\t${r.most_at.game}\t${r.most_at.round}\t${fixed(r.least)}\t${r.least_at.game}\t${r.least_at.round}\n")
+    }
+    out
+}
+
+fn fixed(x: f64) -> str { std.text.fmt_f64_fixed(x, 4) }
+
+struct Setting { map: str, board: rules.Board, goal: rules.Goal, points: i32, level: rules.Level, trials: i32, seed: u64 }
+
+/// What one squad did in a match, in points of army.
+@derive(Copy)
+struct Deeds { stood: bool = false, first: i32 = 0, dealt: f64 = 0.0, taken: f64 = 0.0, attacks: i32 = 0, uses: i32 = 0, fell: i32 = 0 }
+
+/// An effect that a skill put on a squad, until it turns out whether it was of any use.
+@derive(Copy)
+struct Favour { skill: u64, user: u64, squad: u64 }
+
+struct Watch {
+    log: Log = Log {}
+    game: u64
+    deeds: Vec<Deeds>
+    favours: Vec<Favour> = []
+    /// Whether anybody struck an enemy, for each round from 1.
+    fought: Vec<bool> = [false]
+    /// For each team, whether it ever saw an enemy, and whether it struck one.
+    saw: Vec<bool>
+    struck: Vec<bool>
+    entered: Vec<bool>
+    /// Who had the largest share of their army left at the end of each round, if anybody.
+    ahead: Vec<Option<u64>> = []
+    /// The share of all points that was still there then.
+    left: Vec<i64> = []
+    out: Vec<i32>
+    /// The share of its army each team had before the last order, in thousandths.
+    last: Vec<i64> = []
+    fled: bool = false
+    captured: bool = false
+}
+
+fn cost_of(m: rules.Match, i: u64, hp: i32) -> f64 {
+    let u = m.stats[m.squads[i].kind]
+    u.cost.to_f64() * hp.to_f64() / u.hp.to_f64()
+}
+
+/// Whether two boards differ in a squad other than `skip`, or in the ground.
+fn differs(a: rules.Match, b: rules.Match, skip: Option<u64>) -> bool {
+    for j in 0..a.squads.len() {
+        if skip == .Some(j) { continue }
+        let (x, y) = (a.squads[j], b.squads[j])
+        if x.hp != y.hp || x.at != y.at || x.shield != y.shield || x.barrier != y.barrier || x.effects != y.effects || x.done != y.done || x.struck != y.struck { return true }
+    }
+    a.board.tiles != b.board.tiles
+}
+
+/// Whether the last order would have gone otherwise if units of this kind did not have this ability.
+fn matters(was: rules.Match, now: rules.Match, kind: u64, bit: u64) -> bool {
+    let then = was.clone()
+    then.stats[kind].traits = then.stats[kind].traits & ~bit
+    if !(try { then.follow(now.orders[now.orders.len() - 1])?; true } catch { rules.Illegal { .. } => false }) { return true }
+    differs(then, now, .None) || then.over != now.over
+}
+
+/// Notes that a squad did something of use.
+fn Watch.act(mut w: Watch, i: u64, at: Place) { if w.deeds[i].first == 0 { w.deeds[i].first = at.round } }
+
+/// Takes down one order: `was` is the match before it, and `m` after it with what happened.
+fn Watch.see(mut w: Watch, was: rules.Match, m: rules.Match, book: rules.Book) {
+    let at = Place { game: w.game, round: was.round }
+    let order = m.orders[m.orders.len() - 1]
+    let oath = order is .Swear { .. }
+    while w.fought.len() <= m.round.to_u64() { w.fought.push(false) }
+    for e in m.events {
+        match e {
+            .Hit { by, squad, damage, .. } => {
+                let points = cost_of(m, squad, damage)
+                w.deeds[squad].taken += points
+                if by == squad || oath { continue }
+                if m.team_of(by) == m.team_of(squad) { w.deeds[by].dealt -= points; continue }
+                w.deeds[by].dealt += points
+                w.act(by, at)
+                w.fought[at.round.to_u64()] = true
+                w.struck[m.team_of(by)] = true
+            }
+            .Healed { squad, .. } => for j in m.around(m.squads[squad].at) { if m.stats[m.squads[j].kind].has(rules.MEND) && m.team_of(j) == m.team_of(squad) { w.act(j, at) } }
+            .Fled { .. } => w.fled = true
+            .Captured { .. } => w.captured = true
+            .Heard { .. } => w.log.yes("trait/keen-ears/heard", true, at)
+            .Exploded { .. } => w.log.yes("tile/Powder/exploded", true, at)
+            .Trampled { .. } => w.log.yes("tile/any/trampled", true, at)
+            .Happened { what } => w.log.note("event/${m.board.name}: ${m.board.happenings[what].text}/swept", [i for i in 0..was.squads.len() if was.squads[i].hp > 0 && was.will_sweep(what, i)].len().to_f64(), at)
+            _ => {}
+        }
+    }
+    for t in 0..m.board.tiles.len() { if m.board.tiles[t].ground != was.board.tiles[t].ground { w.log.yes("tile/${ground_name(was.board.tiles[t].ground)}/changed", true, at) } }
+    for i in 0..m.squads.len() { if m.squads[i].hp > 0 { w.deeds[i].stood = true } }
+    w.settle_favours(was, m, at)
+    match order {
+        .Swear { .. } => {
+            let gain = 0.0
+            for i in 0..m.squads.len() {
+                let change = cost_of(m, i, m.squads[i].hp) - cost_of(was, i, was.squads[i].hp)
+                gain += if m.team_of(i) == m.team_of(was.squads.find_index({ s => s.owner == was.turn }) ?? i) { change } else { -change }
+            }
+            let name = rules.OATHS[was.players[was.turn].people].people
+            w.log.note("oath/$name/points", gain * 100.0 / std.num.max(was.players[was.turn].brought, 1).to_f64(), at)
+            w.log.yes("oath/$name/nothing", !differs(was, m, .None), at)
+        }
+        .Act { squad, to, target, .. } => {
+            let from = was.squads[squad].at
+            let t = was.board.tile(to.x, to.y)
+            if to != from {
+                w.log.yes("tile/${ground_name(t.ground)}/stood", true, at)
+                if to.floor > 0 { w.log.yes("tile/upstairs/stood", true, at) }
+                if t.house >= 0 { w.entered[t.house.to_u64()] = true }
+            }
+            if m.squads[squad].hp > 0 && m.squads[squad].at == to && m.shrines.any({ s => s.at == to && s.team != .Some(m.team_of(squad)) }) && m.holds_ground(squad) { w.act(squad, at) }
+            if target is .Some(what) { w.struck_at(was, m, squad, to, what, book, at) }
+        }
+        _ => {}
+    }
+    let teams = m.score.len()
+    for team in 0..teams { if !w.saw[team] {
+        let known = m.known_to(team)
+        w.saw[team] = [i for i in 0..known.len() if known[i] && m.team_of(i) != team].len() > 0
+    } }
+    for p in 0..m.players.len() { if !m.players[p].playing && w.out[p] == 0 { w.out[p] = at.round } }
+    if m.over { w.last = was.shares() }
+    if m.round != was.round || m.over {
+        let shares = m.shares()
+        let best: Option<u64> = .None
+        for team in 0..teams { if shares[team] > 0 && [o for o in 0..teams if o != team && shares[o] >= shares[team]].is_empty() { best = .Some(team) } }
+        w.ahead.push(best)
+        let (now, all) = (0i64, 0i64)
+        for p in 0..m.players.len() { if !m.horde(p) {
+            now += m.army_left(p).to_i64()
+            all += m.players[p].brought.to_i64()
+        } }
+        w.left.push(now * 100 / std.num.max(all, 1))
+    }
+}
+
+/// Takes down one attack or one use of a skill.
+fn Watch.struck_at(mut w: Watch, was: rules.Match, m: rules.Match, a: u64, to: rules.Spot, target: rules.Target, book: rules.Book, at: Place) {
+    let s = was.squads[a]
+    let u = was.stats[s.kind]
+    let id = book.units[s.kind].id.clone()
+    let foes: Vec<u64> = []
+    let (gain, own, answered) = (0.0f64, 0.0f64, false)
+    for e in m.events {
+        if e is .Hit { by, squad, damage, .. } {
+            if by == a && squad != a {
+                if m.team_of(squad) == m.team_of(a) { own += cost_of(m, squad, damage) } else {
+                    gain += cost_of(m, squad, damage)
+                    if !foes.contains(squad) { foes.push(squad) }
+                }
+            }
+            if squad == a && by != a { answered = true }
+        }
+    }
+    let fallen = [d for d in foes if m.squads[d].hp == 0]
+    w.deeds[a].fell += fallen.len().to_i32()
+    let way = match target {
+        .Skill(_) => { w.deeds[a].uses += 1; "use" }
+        .Squad(_) => { w.deeds[a].attacks += 1; "hit" }
+        .Tile(_) => return w.log.yes("unit/$id/wreck/done", true, at)
+    }
+    let key = "unit/$id/$way"
+    let share = 100.0 / u.cost.to_f64()
+    w.log.note("$key/points", gain * share, at)
+    w.log.note("$key/own", own * share, at)
+    w.log.note("$key/fell", fallen.len().to_f64(), at)
+    // Full squads that fell to this one order, in points.
+    let whole = 0.0
+    for d in fallen { if was.squads[d].hp == was.stats[was.squads[d].kind].hp { whole += was.stats[was.squads[d].kind].cost.to_f64() } }
+    w.log.yes("$key/whole", whole > 0.0, at)
+    if whole > 0.0 { w.log.note("$key/whole-worth", whole * share, at) }
+    w.log.note("$key/targets", foes.len().to_f64(), at)
+    w.log.yes("$key/answered", answered, at)
+    if target is .Squad(d) {
+        for r in was.reasons(a, to, was.swing(a, to, d), rules.NO_SKILL, d) {
+            if r.part is .Weapon | .Armour | .Fell { continue }
+            w.log.note("reason/${if r.name.ends_with("beside it") { "friends beside it" } else { r.name.clone() }}/percent", r.percent.to_f64(), at)
+            if r.name == "leader" && !was.squads.any({ l => l.hp > 0 && was.stats[l.kind].has(rules.LEADER) && was.players[l.owner].team == was.team_of(a) && l.at.steps_to(to) <= 3 }) { w.log.yes("extra/Banner/helped", true, at) }
+            if r.name == "cover" { w.log.yes("tile/${cover_of(was, to, was.squads[d].at)}/covered", true, at) }
+        }
+    }
+    if !(target is .Skill(_)) { return }
+    let after = m.squads[a]
+    let quiet = !differs(was, m, .Some(a)) && after.at == to && after.hp == s.hp && after.effects & (rules.VEILED | rules.DUG_IN) == 0
+    let name = rules.SKILLS[u.skill].name
+    w.log.yes("$key/nothing", quiet, at)
+    w.log.yes("skill/$name/nothing", quiet, at)
+    // Coming up somewhere else is no deed yet.
+    if !quiet && u.skill != rules.TUNNEL { w.act(a, at) }
+    if !(u.skill is rules.RALLY | rules.WARCRY | rules.SNARE | rules.HEX | rules.BARRIER) { return }
+    for j in 0..m.squads.len() {
+        if j != a && m.squads[j].hp > 0 && (m.squads[j].effects & ~was.squads[j].effects & lent(u.skill) != 0 || m.squads[j].barrier > was.squads[j].barrier) { w.favours.push(Favour { skill: u.skill, user: s.kind, squad: j }) }
+    }
+}
+
+fn ground_name(g: rules.Ground) -> str { std.text.show(g).replace("Ground.", "") }
+
+/// The ground that covers `at` from `from`. shortcut: with two tiles that cover, only one is named.
+fn cover_of(m: rules.Match, from: rules.Spot, at: rules.Spot) -> str {
+    let here = m.board.tile(at.x, at.y).ground
+    if here is .Building | .Trench | .Forest | .Rubble { return ground_name(here) }
+    let (dx, dy) = (from.x - at.x, from.y - at.y)
+    let (wide, tall) = ((if dx > 0 { 1i32 } else { -1 }, 0i32), (0i32, if dy > 0 { 1i32 } else { -1 }))
+    let sides = if dy.abs() > dx.abs() { [tall, wide] } else { [wide, tall] }
+    for s in sides {
+        if !m.board.has(at.x + s.0, at.y + s.1) { continue }
+        let next = m.board.tile(at.x + s.0, at.y + s.1).ground
+        if next is .LowWall | .Rubble | .Crates | .Powder | .Wall | .Building | .Rocks { return ground_name(next) }
+    }
+    "unknown"
+}
+
+/// The effect of a skill that marks squads.
+fn lent(skill: u64) -> u32 { match skill { rules.RALLY => rules.ROUSED, rules.WARCRY => rules.COWED, rules.SNARE => rules.SNARED, rules.HEX => rules.SUNDERED, _ => 0 } }
+
+/// Whether a mark was of use: a rallied squad struck, a shaken one struck too, a hexed one was hit, a barrier soaked
+/// something up, and a snared squad could not attack before it was free.
+fn Watch.settle_favours(mut w: Watch, was: rules.Match, m: rules.Match, at: Place) {
+    let rest: Vec<Favour> = []
+    for f in w.favours {
+        let struck = m.events.any({ e => e is .Hit { by, squad, .. } && by == f.squad && m.team_of(squad) != m.team_of(by) })
+        let hit = m.events.any({ e => e is .Hit { by, squad, .. } && squad == f.squad && by != squad })
+        let soaked = was.squads[f.squad].barrier > 0 && m.events.any({ e => e is .Hit { squad, soaked, .. } && squad == f.squad && soaked > 0 })
+        let gone = m.squads[f.squad].hp == 0 || if f.skill == rules.BARRIER { m.squads[f.squad].barrier == 0 } else { m.squads[f.squad].effects & lent(f.skill) == 0 }
+        let paid = match f.skill { rules.RALLY | rules.WARCRY => struck, rules.HEX => hit, rules.BARRIER => soaked, _ => gone && !struck }
+        if !paid && !gone && !(f.skill == rules.SNARE && struck) { rest.push(f); continue }
+        w.log.yes("skill/${rules.SKILLS[f.skill].name}/paid", paid, at)
+    }
+    w.favours = move rest
+}
+
+/// How a match ended.
+fn reason(m: rules.Match, w: Watch) -> str {
+    if w.captured { return if m.goal is .Base { "base" } else { "keep" } }
+    if m.hunts() && m.score.any({ s => s >= m.rout_goal() }) { return "damage" }
+    if m.goal is .Shrines && m.score.any({ s => s >= rules.shrine_goal(m.players.len()) }) { return "shrines" }
+    if w.fled { return "fled" }
+    if [p for p in m.players if p.playing].len() > 0 && m.round >= m.last_round() { return "time" }
+    "wiped out"
+}
+
+/// What is known once a match is over. `kind` is "match", or "uneven" if one army was much smaller.
+fn Watch.finish(mut w: Watch, m: rules.Match, book: rules.Book, kind: str, orders: u64) {
+    let at = Place { game: w.game, round: m.round }
+    let teams = m.score.len()
+    let l = std.mem.take(mut w.log)
+    let end = reason(m, w)
+    for r in ["base", "keep", "damage", "shrines", "fled", "time", "wiped out"] { l.yes("$kind/all/end $r", r == end, at) }
+    l.note("$kind/all/rounds", m.round.to_f64(), at)
+    l.note("$kind/all/orders", orders.to_f64(), at)
+    l.yes("$kind/all/over by round 3", m.round <= 3, at)
+    l.yes("$kind/all/draw", m.winner is .None, at)
+    l.yes("$kind/all/someone never saw an enemy", w.saw.contains(false), at)
+    l.yes("$kind/all/someone never struck", w.struck.contains(false), at)
+    let (quiet, streak, most, first) = (0i32, 0i32, 0i32, 0i32)
+    for r in 1..m.round + 1 {
+        if w.fought.get_cloned(r.to_u64()) ?? false { streak = 0; if first == 0 { first = r } } else {
+            quiet += 1
+            streak += 1
+            // Walking up to each other is not a lull.
+            if first > 0 { most = std.num.max(most, streak) }
+        }
+    }
+    l.note("$kind/all/quiet rounds %", quiet.to_f64() * 100.0 / m.round.to_f64(), at)
+    l.note("$kind/all/longest lull", most.to_f64(), at)
+    l.note("$kind/all/first blow in round", (if first == 0 { m.round + 1 } else { first }).to_f64(), at)
+    if w.left.len() > 1 { l.note("$kind/all/lost in 2 rounds %", (100 - w.left[1]).to_f64(), at) }
+    let changes: u64 = 0
+    let last: Option<u64> = .None
+    for a in w.ahead { if a is .Some(_) { if last is .Some(_) && a != last { changes += 1 }; last = a } }
+    l.note("$kind/all/lead changes", changes.to_f64(), at)
+    if !(m.goal is .Waves | .Siege) { for (r, name) in [(2u64, "ahead after 2 rounds won"), (4, "ahead after 4 rounds won")] {
+        if m.round > r.to_i32() + 1 && w.ahead.get_cloned(r - 1) is .Some(a) && a is .Some(team) { l.yes("$kind/all/$name", m.winner == .Some(team), Place { round: r.to_i32(), ..at }) }
+    } }
+    if m.winner is .Some(won) {
+        // Whoever was taken out has nothing on the board any more, so ask what they had before.
+        let best: i64 = 0
+        for team in 0..teams { if team != won && !(m.goal is .Waves && team == rules.ATTACKERS) { best = std.num.max(best, w.last[team]) } }
+        l.note("$kind/all/best loser had left %", best.to_f64() / 10.0, at)
+        l.yes("$kind/all/lost with half an army", best >= 500, at)
+        if m.goal is .Siege | .Waves { l.yes("$kind/all/defenders won", won == rules.DEFENDERS, at) } else { for p in 0..m.players.len() {
+            l.note("$kind/all/start ${m.players[p].start + 1} wins of fair", if m.players[p].team == won { teams.to_f64() } else { 0.0 }, at)
+            l.note("$kind/all/turn ${p + 1} wins of fair", if m.players[p].team == won { teams.to_f64() } else { 0.0 }, at)
+        } }
+    }
+    if m.players.len() > 2 { for p in 0..m.players.len() { if w.out[p] > 0 && !m.horde(p) && m.winner != .Some(m.players[p].team) { l.note("$kind/all/rounds to wait once out", (m.round - w.out[p]).to_f64(), at) } } }
+    if kind != "match" { w.log = move l; return }
+
+    for k in 0..m.shrines.len() { l.yes("shrine/${m.board.name} ${m.shrines[k].at.x},${m.shrines[k].at.y}/taken", m.shrines[k].team is .Some(_), at) }
+    for h in 0..m.board.houses.len() { if m.board.houses[h].floors > 0 { l.yes("house/${m.board.name} ${m.board.houses[h].x},${m.board.houses[h].y}/entered", w.entered[h], at) } }
+    for e in m.board.happenings { l.yes("event/${m.board.name}: ${e.text}/came", m.round >= e.round, at) }
+    for p in 0..m.players.len() {
+        let q = m.players[p]
+        if q.people < rules.NO_OATH {
+            let name = rules.OATHS[q.people].people
+            let full = q.sworn || q.bowl >= m.bowl_size(p)
+            l.yes("oath/$name/full", full, at)
+            if full { l.yes("oath/$name/kept once full", q.sworn, at) }
+        }
+        for n in 0..rules.EXTRAS.len() {
+            if !rules.has_extra(q.extras, n) { continue }
+            let name = rules.EXTRAS[n].name
+            l.yes("extra/$name/had", true, at)
+            if n == 0 { l.yes("extra/$name/used up", q.charms == 0, at) }
+            if n == 2 && q.carrier is .Some(c) { l.yes("extra/$name/hit", m.squads[c].shield < m.stats[m.squads[c].kind].soak() + 30, at) }
+            if n == 3 { l.yes("extra/$name/oath kept", q.sworn, at) }
+        }
+    }
+    for i in 0..m.squads.len() {
+        let d = w.deeds[i]
+        if !d.stood || m.horde(m.squads[i].owner) { continue }
+        let u = book.units[m.squads[i].kind]
+        let share = 100.0 / u.stats.cost.to_f64()
+        let key = "unit/${u.id}/match"
+        l.note("$key/dealt", d.dealt * share, at)
+        l.note("$key/taken", d.taken * share, at)
+        l.note("$key/attacks", d.attacks.to_f64(), at)
+        l.note("$key/fell", d.fell.to_f64(), at)
+        l.yes("$key/idle", d.first == 0, at)
+        if d.first > 0 { l.note("$key/first", d.first.to_f64(), Place { round: d.first, ..at }) }
+        if u.stats.skill != rules.NO_SKILL { l.note("$key/uses", d.uses.to_f64(), at) }
+        if m.winner is .Some(won) && !(m.goal is .Siege | .Waves) { l.note("$key/won", if m.team_of(i) == won { teams.to_f64() } else { 0.0 }, at) }
+    }
+    w.log = move l
+}
+
+/// One army in eight matches is much smaller than the others, as when a person doesn't use all points.
+const UNEVEN: u64 = 8
+const SMALL: i32 = 40
+
+fn play(s: Setting, book: rules.Book, game: u64, show: Option<i32>) -> Log needs { std.sys.Stdio } fails { rules.Illegal } {
+    let rng = std.rand.seeded(std.rand.splitmix_word(s.seed, game))
+    let players = s.board.starts.len()
+    let uneven = game % UNEVEN == UNEVEN - 1
+    let armies: Vec<Vec<u64>> = []
+    let extras: Vec<u32> = []
+    let teams: Vec<u64> = []
+    for p in 0..players {
+        let points = if uneven && p == 0 { s.points * SMALL / 100 } else { s.points }
+        // Half of the matches with any units at all, half with what computer players bring in the game.
+        let army = if game % 2 == 0 { rules.draft(mut rng, book, .None, points) } else { rules.rival_army(mut rng, book, s.board, s.goal, points, s.level) }
+        extras.push(rules.fill_up(book, army, points))
+        armies.push(army)
+        teams.push(if s.goal is .Waves { rules.DEFENDERS } else if s.goal is .Siege { 1 - p % 2 } else if s.board.paired(s.goal) { p % 2 } else { p })
+    }
+    let waves: Vec<u64> = []
+    if s.goal is .Waves {
+        let (army, sizes) = rules.horde(mut rng, book, s.board.waves(), s.points * players.to_i32() * rules.horde_size(s.level) / 100)
+        armies.push(army)
+        extras.push(0)
+        teams.push(rules.ATTACKERS)
+        waves = sizes
+    }
+    let n = armies.len()
+    let m = rules.Match.new(s.board, book, rules.Setup { goal: s.goal, armies, extras, teams, seed: rng.next(), waves })
+    let bots = [rules.Bot.new(m, rng.next(), s.level) for _ in 0..n]
+    for b in 0..n { if bots[b].trials > 0 && s.trials > 0 { bots[b].trials = s.trials } }
+    let w = Watch { game, deeds: Vec.filled(m.squads.len(), Deeds {}), saw: Vec.filled(m.score.len(), false), struck: Vec.filled(m.score.len(), false), entered: Vec.filled(m.board.houses.len(), false), out: Vec.filled(n, 0) }
+    let orders: u64 = 0
+    let shown: i32 = 0
+    while !m.over {
+        let p = m.turn
+        let was = m.clone()
+        bots[p].play(mut m)?
+        orders += 1
+        if show is .Some(only) && (only == 0 || only == was.round) {
+            if shown != was.round { std.sys.Stdio.write_out("\n== round ${was.round} ==\n${sim.duel.picture(was, book)}") catch { _ => {} } }
+            shown = was.round
+            std.sys.Stdio.write_out(sim.duel.told(m, book, p)) catch { _ => {} }
+        }
+        w.see(was, m, book)
+        if !uneven { w.try_without(was, m, book, mut rng) }
+        m.events.clear()
+    }
+    w.finish(m, book, if uneven { "uneven" } else { "match" }, orders)
+    if show is .Some(_) { std.sys.Stdio.write_out("\n== over in round ${m.round}: ${reason(m, w)}, ${if m.winner is .Some(t) { "team $t won" } else { "a draw" }} ==\n${sim.duel.picture(m, book)}") catch { _ => {} } }
+    std.mem.take(mut w.log)
+}
+
+/// Plays the last order again without one ability of one unit that is on the board, by chance, to see whether it mattered.
+/// What leaders do is counted among the reasons for a blow, and what keen ears hear changes nobody on the board.
+fn Watch.try_without(mut w: Watch, was: rules.Match, m: rules.Match, book: rules.Book, mut rng: std.rand.Rng) {
+    let all: Vec<(u64, u64)> = []
+    for s in was.squads {
+        if s.hp == 0 || all.any({ a => a.0 == s.kind }) { continue }
+        for t in 0..rules.TRAITS.len() { if was.stats[s.kind].has(1u64 << t) && (rules.LEADER | rules.KEEN_EARS) & (1u64 << t) == 0 { all.push((s.kind, t)) } }
+    }
+    if all.is_empty() { return }
+    let (kind, t) = all[rng.below(all.len())]
+    let mattered = matters(was, m, kind, 1u64 << t)
+    let at = Place { game: w.game, round: was.round }
+    w.log.yes("trait/${rules.TRAITS[t]}/mattered", mattered, at)
+    w.log.yes("unit/${book.units[kind].id}/trait/${rules.TRAITS[t]}", mattered, at)
+}
+
+fn level_of(name: str) -> rules.Level fails { BadOption } {
+    match name {
+        "easy" => .Easy
+        "normal" => .Normal
+        "hard" => .Hard
+        _ => fail BadOption { why: "level must be easy, normal or hard" }
+    }
+}
+
+/// Every map with every objective and army size it is made for.
+fn settings(o: OutlierOptions) -> Vec<Setting> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rules.BadData, BadOption } {
+    let names = [f.name[0..f.name.len() - 4].clone() for f in std.sys.Fs.list("data/maps")? if f.name.ends_with(".txt")]
+    names.sort()
+    let out: Vec<Setting> = []
+    let level = level_of(o.level)?
+    for name in names {
+        if !o.map.is_empty() && o.map != name { continue }
+        let board = rules.parse_board(name, std.sys.Fs.read_text("data/maps/$name.txt")?)?
+        for mode in board.modes { for points in board.sizes {
+            if !o.goal.is_empty() && rules.goal_of(o.goal) != .Some(mode.goal) || o.points > 0 && o.points != points { continue }
+            out.push(Setting { map: name.clone(), board: board.clone(), goal: mode.goal, points, level, trials: o.trials, seed: o.seed })
+        } }
+    }
+    if out.is_empty() { fail BadOption { why: "no map with that name, objective and size" } }
+    out
+}
+
+/// The numbers of the pieces of work that this process does.
+fn mine(o: OutlierOptions, all: u64) -> Vec<u64> fails { BadOption } {
+    let w = o.part.split("/")
+    let part = std.num.parse_u64(w[0]) catch { _ => 0 }
+    let of = std.num.parse_u64(w.get_cloned(1) ?? "") catch { _ => 0 }
+    if part == 0 || part > of { fail BadOption { why: "part must look like 2/4" } }
+    [n for n in 0..all if n % of == part - 1]
+}
+
+/// Writes a file whole or not at all, so a run that was stopped goes on where it was.
+fn keep(file: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write("$file.part", std.bytes.of_str(text))?
+    std.sys.Fs.rename("$file.part", file)?
+}
+
+fn word(goal: rules.Goal) -> str { match goal { .Rout => "rout", .Base => "base", .Shrines => "shrines", .Siege => "siege", .Waves => "waves" } }
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let o = cli.parse<OutlierOptions>(std.os.args())?
+            let book = rules.Book { units: rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?, matchups: rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+            if o.games == 0 { fail BadOption { why: "play at least one match" } }
+            if o.show < 0 { std.sys.Fs.make_dir_all(o.to)? }
+            match o.what {
+                "matches" => {
+                    let all = settings(o)?
+                    if o.show >= 0 {
+                        play(all[0], book, o.show.to_u64(), .Some(o.round))?
+                        return 0
+                    }
+                    for n in mine(o, all.len())? {
+                        let s = all[n]
+                        let file = "${o.to}/match_${s.map}_${word(s.goal)}_${s.points}_${o.level}${if s.level is .Hard { "${o.trials}" } else { "" }}_${o.seed}_${o.games}.tsv"
+                        if std.sys.Fs.exists(file)? { continue }
+                        let began = std.perf.now_ns()
+                        let played = std.tasks.par_map_dynamic([g for g in 0..o.games], 1, { g => try play(s, book, g, .None) })
+                        let log = Log {}
+                        for r in move played { log.join((move r)?) }
+                        keep(file, log.text())?
+                        std.sys.Stdio.eprintln("$file ${(std.perf.now_ns() - began) / 1_000_000} ms")
+                    }
+                }
+                "pieces" => {
+                    if o.show >= 0 {
+                        std.sys.Stdio.write_out(show_piece(book, o)?)?
+                        return 0
+                    }
+                    let units = [u for u in 0..book.units.len() if o.unit.is_empty() || book.units[u].id == o.unit]
+                    let todo: Vec<u64> = []
+                    for n in mine(o, units.len())? { if !std.sys.Fs.exists(piece_file(o, book, units[n]))? { todo.push(units[n]) } }
+                    let lists = trials_of(book, o.foes)?
+                    let boards: Vec<rules.Board> = [field(0)?, field(1)?]
+                    // A few units at a time, so that little is lost if it is stopped.
+                    for k in 0..(todo.len() + 15) / 16 {
+                        let some = todo.slice(k * 16, std.num.min(k * 16 + 16, todo.len()))
+                        let done = std.tasks.par_map_dynamic(some, 1, { u => try pieces(boards, book, u, lists, o.games, o.seed) })
+                        let i: u64 = 0
+                        for r in move done {
+                            keep(piece_file(o, book, some[i]), (move r)?.text())?
+                            i += 1
+                        }
+                        std.sys.Stdio.eprintln("${std.num.min(k * 16 + 16, todo.len())} of ${todo.len()} units")
+                    }
+                }
+                "blows" => keep("${o.to}/blows.tsv", blows(book)?.text())?
+                _ => fail BadOption { why: "say matches, pieces or blows" }
+            }
+            0
+        } catch {
+            rules.BadData { file, line, why } => { std.sys.Stdio.eprintln("$file line $line: $why"); 1 }
+            rules.Illegal { why } => { std.sys.Stdio.eprintln("a computer player broke the rules: $why"); 1 }
+            BadOption { why } => { std.sys.Stdio.eprintln(why); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("can't read or write $path. Run it in the folder that has data/ in it"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a data file is not text"); 1 }
+            u => cli.report(u)
+        }
+    }
+}

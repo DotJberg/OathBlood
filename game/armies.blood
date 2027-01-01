@@ -1,0 +1,1356 @@
+namespace game
+
+// Saved armies, and building one.
+
+const MOST_ARMIES: u64 = 20
+const LONGEST_ARMY: u64 = 20
+/// The most squads of one unit a saved army is read with. No size has room for as many; a damaged file may say more.
+const MOST_KEPT: u64 = 99
+/// Every army size there is.
+const SIZES: [i32; 6] = [500, 750, 1000, 1500, 2000, 3000]
+
+/// Copies of one unit, by its id, so new units don't mix up old armies.
+@derive(std.Json)
+struct Stack { id: str, n: u64 }
+
+@derive(std.Json)
+pub struct Army {
+    name: str
+    /// The size it is meant for.
+    points: i32 = 1000
+    squads: Vec<Stack> = []
+    /// What it buys with its last points, see `rules.EXTRAS`.
+    extras: u32 = 0
+}
+
+@derive(std.Json)
+struct Barracks { armies: Vec<Army> = [] }
+
+/// What it costs against the limit: the squads and the extras.
+/// With the extras that fit: the list counts what opening the army shows.
+fn Army.cost(a: Army, book: rules.Book) -> i32 { cost_of(book, a.counts(book)) + rules.extras_cost(a.useful(book)) }
+
+/// Its extras without those that don't fit.
+fn Army.useful(a: Army, book: rules.Book) -> u32 { fitting_extras(book, every_squad(a.counts(book)), a.extras, a.points) }
+
+/// How many of its squads are of units this version doesn't have.
+fn Army.strangers(a: Army, book: rules.Book) -> u64 {
+    let sum: u64 = 0
+    for s in a.squads { if book.find(s.id) is .None { sum += std.num.min(s.n, MOST_KEPT) } }
+    sum
+}
+
+fn Army.counts(a: Army, book: rules.Book) -> Vec<u64> {
+    let out: Vec<u64> = Vec.filled(book.units.len(), 0)
+    for s in a.squads {
+        if book.find(s.id) is .Some(u) { out[u] = std.num.min(out[u] + std.num.min(s.n, MOST_KEPT), MOST_KEPT) }
+    }
+    out
+}
+
+fn stacks(book: rules.Book, counts: Vec<u64>) -> Vec<Stack> { [Stack { id: book.units[u].id.clone(), n: counts[u] } for u in 0..counts.len() if counts[u] > 0] }
+
+fn cost_of(book: rules.Book, counts: Vec<u64>) -> i32 {
+    let total: i32 = 0
+    for u in 0..counts.len() { total += counts[u].to_i32() * book.units[u].stats.cost }
+    total
+}
+
+fn armies_path() -> Option<str> needs { std.sys.Env } {
+    let path = save_path()?
+    .Some("${if path.ends_with(".json") { "${path[..path.len() - 5]}" } else { path }}-armies.json")
+}
+
+/// The saved armies, and what is wrong with the file if it can't be read. A damaged file is kept under another name.
+fn load_armies() -> (Vec<Army>, str) needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = armies_path() else { return ([], "") }
+    if !(std.sys.Fs.exists(path) ?? true) { return ([], "") }
+    let text = std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return ([], "Your saved armies can't be read: $path") }
+    let b = std.json.decode<Barracks>(text) catch {
+        std.json.Bad { .. } => {
+            let aside = put_aside(path) catch { std.sys.IoError { .. } => return ([], "Your saved armies are damaged: $path") }
+            return ([], "Your saved armies were damaged. The file is now $aside")
+        }
+    }
+    (b.armies, "")
+}
+
+fn store_armies(armies: Vec<Army>) -> str needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = armies_path() else { return "There is no place to save on this computer." }
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(Barracks { armies: armies.clone() })).view_of())?
+        ""
+    } catch { std.sys.IoError { path: p, .. } => "Your armies weren't saved: can't write $p" }
+}
+
+/// Takes squads out until an army fits: first those too heavy for the size or too many of a kind, then flyers and engines, then anyone.
+/// Each time the cheapest one that is enough on its own, or the dearest while none is.
+fn trim_army(book: rules.Book, counts: Vec<u64>, points: i32) -> Vec<u64> {
+    let out = counts.clone()
+    for u in 0..out.len() {
+        out[u] = if book.units[u].stats.cost > rules.heaviest(points) { 0 } else { std.num.min(out[u], book.units[u].stats.most()) }
+    }
+    // Of several dragons the dearest stays.
+    let dragons = [u for u in 0..out.len() if out[u] > 0 && book.units[u].stats.dragon()]
+    dragons.sort_by { a, b => book.units[b].stats.cost.cmp(book.units[a].stats.cost) }
+    for n in 1..dragons.len() { out[dragons[n]] = 0 }
+    loop {
+        let loose = loose_in(book, out) - rules.loosest(points)
+        let over = if loose > 0 { loose } else { cost_of(book, out) - points }
+        if over <= 0 { return out }
+        let best: Option<u64> = .None
+        for u in 0..out.len() {
+            if out[u] == 0 || loose > 0 && book.units[u].stats.holds() { continue }
+            let c = book.units[u].stats.cost
+            let better = if best is .Some(b) { let was = book.units[b].stats.cost; if c >= over { was < over || c < was } else { was < over && c > was } } else { true }
+            if better { best = .Some(u) }
+        }
+        let .Some(u) = best else { return out }
+        out[u] -= 1
+    }
+}
+
+/// What the player may have overlooked. Nothing here stops them.
+fn warnings(book: rules.Book, counts: Vec<u64>, points: i32) -> Vec<str> {
+    let out: Vec<str> = []
+    let used = [u for u in 0..counts.len() if counts[u] > 0]
+    if used.is_empty() { return out }
+    let over = cost_of(book, counts) - points
+    if over > 0 { out.push("$over points too many for this size.") }
+    for u in used {
+        if book.units[u].stats.cost > rules.heaviest(points) { out.push("${title(book.units[u].id)}: too heavy. One squad may cost ${rules.heaviest(points)} here.") }
+        if alike_in(book, counts, u) > book.units[u].stats.most() {
+            let why = "${if book.units[u].stats.dragon() { "" } else { "${title(book.units[u].id)}: too many. " }}${most_text(book.units[u].stats)}"
+            if !out.contains(why) { out.push(why) }
+        }
+    }
+    let loose = loose_in(book, counts) - rules.loosest(points)
+    if loose > 0 { out.push("$loose points too many in flyers and engines. They may be 60% of an army.") }
+    if !used.any({ u => book.units[u].stats.holds() }) { out.push("Nobody here can hold a shrine or a base.") }
+    if !used.any({ u => rules.matchup(book.matchups, book.units[u].stats.attack, rules.FLYER) >= 100 }) { out.push("No good answer to flyers.") }
+    out
+}
+
+/// What to say about an army that leaves more than a fifth of its points unused, or nothing.
+fn slight(spent: i32, points: i32) -> str { if spent * 5 < points * 4 { "only $spent of $points points" } else { "" } }
+
+test "an army far below the limit is spoken of" {
+    assert slight(495, 1000) == "only 495 of 1000 points" && slight(799, 1000) == "only 799 of 1000 points"
+    assert slight(800, 1000).is_empty() && slight(1000, 1000).is_empty()
+}
+
+/// A thought about an army that is fine as it is, or nothing.
+fn advice(book: rules.Book, counts: Vec<u64>) -> str {
+    let has: fn(rules.Book, Vec<u64>, u64) -> bool = { book, counts, trait => [u for u in 0..counts.len()].any({ u => counts[u] > 0 && book.units[u].stats.has(trait) }) }
+    if has(book, counts, rules.CLOCKWORK) && !has(book, counts, rules.KEEPER) { "Your clockwork needs a keeper nearby, or it is slow." } else { "" }
+}
+
+/// The first unit an army has more of than the player. A saved army can outlive the collection it was made from.
+fn not_owned(book: rules.Book, counts: Vec<u64>, copies: Vec<u64>) -> Option<str> {
+    let u = [u for u in 0..counts.len()].find_index({ u => counts[u] > copies[u] })?
+    .Some("you own ${copies[u]} of these ${counts[u]} ${title(book.units[u].id)}")
+}
+
+/// A name nobody has yet: the faction, if all squads are of one, or "Army", and a number.
+fn new_name(book: rules.Book, counts: Vec<u64>, armies: Vec<Army>) -> str {
+    let names = rules.factions(book)
+    let best: u64 = 0
+    let most: u64 = 0
+    for p in 0..names.len() {
+        let n: u64 = 0
+        for u in 0..counts.len() { if book.units[u].faction == names[p] { n += counts[u] } }
+        if n > most {
+            most = n
+            best = p
+        }
+    }
+    let all: u64 = 0
+    for n in counts { all += n }
+    // A mixed army called after one of its factions would mislead.
+    let mixed = most < all
+    let base = if most == 0 { "New army" } else if mixed { "Army" } else { title(names[best]) }
+    let n: u64 = if mixed { armies.len() + 1 } else { 1 }
+    let name = if mixed { "Army $n" } else { base.clone() }
+    while armies.find_index({ a => a.name == name }) is .Some(_) {
+        n += 1
+        name = "$base $n"
+    }
+    name
+}
+
+/// The name, or if an army has it already the same with a number.
+fn free_name(name: str, armies: Vec<Army>) -> str {
+    let out = name.clone()
+    let n: u64 = 1
+    while armies.any({ a => a.name == out }) {
+        n += 1
+        out = "${name[..name.floor_char_boundary(std.num.min(name.len(), LONGEST_ARMY - 3))].trim()} $n"
+    }
+    out
+}
+
+// ---- The screen ----
+
+/// An army on the table: its squads, extras and name, and the place of the saved army it comes from.
+@derive(Eq)
+struct Work { counts: Vec<u64> = [], extras: u32 = 0, name: str = "", picked: Option<u64> = .None }
+
+/// What the player wants next, when the army on the table may have to be put away for it.
+@derive(Copy, Eq)
+enum Wish { Leave, New, Take(u64), Size(i32) }
+
+/// What a match calls an army that came by chance.
+const RANDOM: str = "Random army"
+
+fn App.work(a: App) -> Work { Work { counts: a.counts.clone(), extras: a.extras, name: a.army_name.clone(), picked: a.picked } }
+
+/// From here on `unsaved` counts what the player changes.
+fn App.settled(mut a: App) { a.began = a.work() }
+
+/// Whether taking another army now would lose something.
+fn App.unsaved(a: App) -> bool { a.work() != a.began && (a.spent() > 0 || a.picked is .Some(_)) }
+
+/// The size of the army on the table: the match says it, or the player on the Armies screen.
+fn App.army_size(a: App) -> i32 { if a.screen is .Armies { a.desk } else { a.points } }
+
+/// Goes to choose an army for a match, and comes back here.
+fn App.draft(mut a: App) {
+    a.from = a.screen
+    a.before_that = []
+    a.naming = false
+    a.go(.Draft)
+}
+
+/// Back from there. In the room the army is only chosen now. Whoever was ready already stays so with this one.
+fn App.drafted(mut a: App) {
+    if a.from is .Lobby && a.readied() { a.bring_army() }
+    a.go(a.from)
+}
+
+/// The same screen from the menu.
+fn App.open_armies(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    a.go(.Armies)
+    a.naming = false
+    a.ticked.clear()
+    // Another open game may have saved some since. And the army for a match may be a trimmed copy.
+    a.armies = load_armies().0
+    if a.picked is .Some(i) && i < a.armies.len() { a.take_army(i) } else if a.armies.is_empty() {
+        // The first army is for the match that is chosen on the Play screen.
+        a.desk = a.points
+        a.start_fresh()
+    } else { a.take_army(0) }
+}
+
+/// Fills the army with whatever fits. It is no saved one any more.
+fn App.random_army(mut a: App) {
+    let points = a.army_size()
+    a.counts = Vec.filled(a.counts.len(), 0)
+    fill_up(mut a.rng, a.book, mut a.counts, a.stock(), points)
+    a.extras = rules.fill_up(a.book, a.army(), points)
+    a.picked = .None
+    a.army_name = if a.screen is .Armies { "" } else { RANDOM.clone() }
+    // For a match another click brings one just as good.
+    if !(a.screen is .Armies) { a.settled() }
+}
+
+/// What flyers and engines cost together.
+fn loose_in(book: rules.Book, counts: Vec<u64>) -> i32 {
+    let sum: i32 = 0
+    for u in 0..counts.len() {
+        if !book.units[u].stats.holds() { sum += book.units[u].stats.cost * counts[u].to_i32() }
+    }
+    sum
+}
+
+/// The squads that count as the same unit as this one.
+fn alike_in(book: rules.Book, counts: Vec<u64>, u: u64) -> u64 {
+    if !book.units[u].stats.dragon() { return counts[u] }
+    let sum: u64 = 0
+    for v in 0..counts.len() { if book.units[v].stats.dragon() { sum += counts[v] } }
+    sum
+}
+
+/// Why one more of a unit can't join an army of this size, or nothing.
+fn no_room(book: rules.Book, counts: Vec<u64>, u: u64, points: i32) -> str {
+    let s = book.units[u].stats
+    if s.cost > rules.heaviest(points) { return "Too heavy: one squad may cost ${rules.heaviest(points)} points here." }
+    if alike_in(book, counts, u) >= s.most() { return most_text(s) }
+    if s.cost > points - cost_of(book, counts) { return "Not enough points left." }
+    if !s.holds() && s.cost > rules.loosest(points) - loose_in(book, counts) { return "Flyers and engines may cost ${rules.loosest(points)} points together here." }
+    ""
+}
+
+/// The units that could still join an army of this size.
+fn fitting(book: rules.Book, counts: Vec<u64>, copies: Vec<u64>, points: i32) -> Vec<u64> {
+    [u for u in 0..copies.len() if counts[u] < copies[u] && no_room(book, counts, u, points).is_empty()]
+}
+
+/// Adds squads by chance until none fits any more. Those already chosen stay.
+fn fill_up(mut rng: std.rand.Rng, book: rules.Book, mut counts: Vec<u64>, copies: Vec<u64>, points: i32) {
+    loop {
+        let pool = fitting(book, counts, copies, points)
+        if pool.is_empty() { return }
+        counts[pool[rng.below(pool.len())]] += 1
+    }
+}
+
+fn App.keep_armies(mut a: App) needs { std.sys.Env, std.sys.Fs } { a.notice = store_armies(a.armies) }
+
+/// Puts a saved army on the table.
+fn App.take_army(mut a: App, i: u64) {
+    a.picked = .Some(i)
+    a.before_that = []
+    a.counts = a.armies[i].counts(a.book)
+    a.extras = a.armies[i].extras
+    a.army_name = a.armies[i].name.clone()
+    if a.screen is .Armies { a.desk = a.armies[i].points }
+    a.fit_extras(a.army_size())
+    a.settled()
+}
+
+/// An empty table.
+fn App.start_fresh(mut a: App) {
+    a.picked = .None
+    a.before_that = []
+    a.counts = Vec.filled(a.counts.len(), 0)
+    a.army_name = ""
+    a.extras = 0
+    a.settled()
+}
+
+/// Does what the player asked for, after a question if the army on the table would be lost.
+fn App.want(mut a: App, w: Wish) {
+    a.wish = w
+    if !(w is .Size(_)) && a.unsaved() { a.popup = .Discard } else { a.grant() }
+}
+
+fn App.grant(mut a: App) {
+    a.naming = false
+    match a.wish {
+        .Leave => {
+            if a.picked is .Some(i) && i < a.armies.len() { a.take_army(i) } else { a.start_fresh() }
+            a.go(a.home())
+        }
+        .New => a.start_fresh()
+        .Take(i) => if i < a.armies.len() { a.take_army(i) }
+        .Size(n) => {
+            // Whatever isn't saved goes along to the other size. A saved army makes room for one of that size.
+            let along = a.picked is .None || a.unsaved()
+            a.desk = n
+            if along { return }
+            if a.armies.find_index({ r => r.points == n }) is .Some(i) { a.take_army(i) } else { a.start_fresh() }
+        }
+    }
+}
+
+/// The armies without those at the ticked places.
+fn without(armies: Vec<Army>, ticked: Vec<u64>) -> Vec<Army> { [armies[i].clone() for i in 0..armies.len() if !ticked.contains(i)] }
+
+/// Puts an army among the saved ones: over the one it was made from, or behind the last. Returns its place.
+fn put_army(mut armies: Vec<Army>, from: Option<u64>, move army: Army) -> u64 {
+    if from is .Some(i) && i < armies.len() {
+        armies[i] = move army
+        return i
+    }
+    armies.push(move army)
+    armies.len() - 1
+}
+
+/// Keeps the army as it is now, for Undo.
+fn App.mark(mut a: App) { a.before_that.push(a.work()) }
+
+/// Puts one squad more or one less on the table.
+fn App.count(mut a: App, u: u64, more: bool) {
+    a.mark()
+    if more { a.counts[u] += 1 } else { a.counts[u] -= 1 }
+}
+
+/// Another army by chance. The one that was there is kept, to go back to.
+fn App.shuffle(mut a: App) {
+    a.mark()
+    a.random_army()
+}
+
+/// One step back.
+fn App.undo(mut a: App) {
+    let was = a.before_that.pop() ?? return
+    a.counts = was.counts.clone()
+    a.extras = was.extras
+    a.army_name = was.name.clone()
+    a.picked = was.picked
+}
+
+/// Every squad of an army as its unit's place in the book.
+fn every_squad(counts: Vec<u64>) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for u in 0..counts.len() { for _ in 0..counts[u] { out.push(u) } }
+    out
+}
+
+/// Gives up extras, the dearest first, until those left fit the points the squads leave.
+fn App.fit_extras(mut a: App, points: i32) { a.extras = fitting_extras(a.book, a.army(), a.extras, points) }
+
+fn fitting_extras(book: rules.Book, army: Vec<u64>, extras: u32, points: i32) -> u32 {
+    // Nobody is there to use any.
+    if army.is_empty() { return 0 }
+    let out = extras
+    // Too few of its faction are left: the oath is the army's own again.
+    if rules.chosen(out) is .Some(o) && !rules.oaths_of(book, army).contains(o) { out = rules.chose(out, .None) }
+    for k in 0..rules.EXTRAS.len() {
+        let n = rules.EXTRAS.len() - 1 - k
+        if rules.extras_wrong(book, army, out, points) is .None { return out }
+        if rules.has_extra(out, n) { out -= 1u32 << n.to_u32() }
+    }
+    out
+}
+
+/// Saves the army on the table over the one it comes from. For another size it is another army, so the old one stays.
+fn App.save_work(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    let points = a.army_size()
+    let from: Option<u64> = if a.picked is .Some(i) && i < a.armies.len() && a.armies[i].points == points { .Some(i) } else { .None }
+    a.noted = a.now
+    if from is .None && a.armies.len() >= MOST_ARMIES { return a.notice = "There is room for $MOST_ARMIES armies." }
+    a.fit_extras(points)
+    if a.army_name.trim().is_empty() || a.army_name == RANDOM { a.army_name = new_name(a.book, a.counts, a.armies) }
+    a.army_name = "${a.army_name.trim()}"
+    // A copy for another size stands beside the first one.
+    if from is .None { a.army_name = free_name(a.army_name, a.armies) }
+    // Squads of units this version doesn't know stay in the file, for the version that does.
+    let squads = stacks(a.book, a.counts)
+    if from is .Some(i) { for s in a.armies[i].squads { if a.book.find(s.id) is .None { squads.push(s.clone()) } } }
+    let (armies, picked) = (a.armies.clone(), a.picked)
+    a.picked = .Some(put_army(mut a.armies, from, Army { name: a.army_name.clone(), points, squads, extras: a.extras }))
+    a.keep_armies()
+    a.naming = false
+    if !a.notice.is_empty() {
+        // It isn't saved: the red button stays, and leaving asks again.
+        a.armies = armies
+        a.picked = picked
+        return
+    }
+    a.settled()
+}
+
+/// The one place for armies, from the menu and for a match: the size, the armies, the squads and what the last points
+/// buy. For a match the size is given, and saved armies are copied, so trimming one doesn't change it.
+fn App.army_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs } {
+    let drafting = a.screen is .Draft
+    let back = a.header(if drafting { "Your army for ${a.board().name}" } else { "Armies" }, mut kit)
+    if back && std.mem.take(mut a.naming) { back = false }
+    a.call_roll()
+    let all = content(1480)
+    // Saved armies are of squads the player owns.
+    let own = !a.drawn_units()
+    let lists: i32 = if own { 264 } else { 0 }
+    if own { a.barracks(Area { x: all.x, y: all.y, w: 250, h: all.h }, drafting) }
+    let side: i32 = 350
+    let points = a.army_size()
+    a.muster(Area { x: all.x + lists, y: all.y, w: all.w - lists - side - 14, h: all.h }, points, mut kit)
+    let (use, save) = a.roster(Area { x: all.x + all.w - side, y: all.y, w: side, h: all.h }, points, drafting)
+    if save { a.save_work() }
+    if drafting {
+        if use || back { a.drafted() }
+    } else if back { a.want(.Leave) }
+    a.hover_card(mut kit)
+}
+
+/// What a saved army has that isn't on the table: extras that don't fit, and units of another version. Or nothing.
+fn App.left_note(a: App) -> str {
+    let i = a.picked ?? return ""
+    if i >= a.armies.len() { return "" }
+    let r = a.armies[i]
+    let now = r.useful(a.book)
+    let lost = [rules.EXTRAS[n].name.clone() for n in 0..rules.EXTRAS.len() if rules.has_extra(r.extras, n) && !rules.has_extra(now, n)]
+    let said: Vec<str> = []
+    if !lost.is_empty() && a.copy_note().is_empty() { said.push("Left out, because it doesn't fit: ${std.text.join(lost, ", ")}.") }
+    let n = r.strangers(a.book)
+    if n > 0 { said.push("${if n == 1 { "One squad isn't" } else { "$n squads aren't" }} shown: this version doesn't know the unit.") }
+    std.text.join(said, " ")
+}
+
+/// What to say about a saved army that a match of another size takes a copy of, or nothing.
+fn App.copy_note(a: App) -> str {
+    if a.screen is .Armies { return "" }
+    let i = a.picked ?? return ""
+    if i >= a.armies.len() || a.armies[i].points == a.points { return "" }
+    let lost = [rules.EXTRAS[n].name.clone() for n in 0..rules.EXTRAS.len() if rules.has_extra(a.armies[i].extras, n) && !rules.has_extra(a.extras, n)]
+    "Made for ${a.armies[i].points} points. This is a copy for ${a.points}, and the saved army stays as it is.${if lost.is_empty() { "" } else { " Left out: ${std.text.join(lost, ", ")}." }}"
+}
+
+/// The places of the saved armies, those for this size first, and how many those are.
+fn by_size(armies: Vec<Army>, points: i32) -> (Vec<u64>, u64) {
+    let out = [i for i in 0..armies.len() if armies[i].points == points]
+    let n = out.len()
+    for i in 0..armies.len() { if armies[i].points != points { out.push(i) } }
+    (out, n)
+}
+
+/// The size, then the armies: one to work on or to play with, and on the Armies screen any number ticked to delete together.
+fn App.barracks(mut a: App, at: Area, drafting: bool) needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs } {
+    panel(at)
+    let x = at.x + 16
+    let w = at.w - 32
+    let y = at.y + 16
+    let points = a.army_size()
+    let wish: Option<Wish> = .None
+    carve("Army size", x + 2, y, 22, GOLD)
+    y += 28
+    if drafting {
+        text("$points points", x + 2, y, 20, PAPER)
+        y += 34
+    } else {
+        for r in 0..2u64 {
+            let three = [SIZES[r * 3 + k] for k in 0..3u64]
+            let now = three.find_index({ n => n == points }) ?? 3
+            let k = choices(Area { x, y, w, h: 32 }, ["$n" for n in three], now)
+            if k != now { wish = .Some(.Size(three[k])) }
+            y += 36
+        }
+        y += 8
+    }
+    let n = a.armies.len()
+    // One army alone needs no boxes to be deleted.
+    let boxes = n > 1 && !drafting
+    let ticked = [i for i in a.ticked if boxes && i < n]
+    carve(if drafting { "Choose one" } else { "Armies" }, x + 2, y, 22, GOLD)
+    let every = Area { x: x + w - 40, y: y - 3, w: 28, h: 28 }
+    if boxes && tick_box(every, ticked.len() == n) { ticked = if ticked.len() == n { [] } else { [i for i in 0..n] } }
+    if !ticked.is_empty() { ending("${ticked.len()} ticked", every.x - 8, y + 4, 16, DIM) }
+    y += 32
+    let feet: i32 = 100
+    let inner = Area { x, y, w, h: at.y + at.h - y - feet - 6 }
+    let (order, here) = by_size(a.armies, points)
+    let loose = a.picked is .None && a.spent() > 0
+    let (small, tall): (i32, i32) = (56, if drafting { 82 } else { 56 })
+    let heading: i32 = 26
+    let long = n.to_i32() * small + (if loose || a.picked is .Some(_) { tall - if loose { 0 } else { small } } else { 0 }) + if here < n { heading } else { 0 }
+    let up = a.lists.clip(inner, long)
+    let (mx, my) = mouse()
+    let ticks = "Tick armies to delete several at once."
+    if boxes && every.has(mx, my) { a.tip = ticks.clone() }
+    let next = inner.y - up
+    if loose {
+        let _ = a.army_slab(Area { x, y: next, w: w - 12, h: tall - 6 }, .None, drafting, 0)
+        next += tall
+    }
+    // Where the picked one is in the list, for the keys.
+    let mine: Option<(u64, i32)> = .None
+    for k in 0..n {
+        if k == here {
+            text("Other sizes", x + 2, next + 4, 16, DIM)
+            next += heading
+        }
+        let i = order[k]
+        let lit = a.picked == .Some(i)
+        if lit { mine = .Some((k, next - inner.y + up)) }
+        let row = Area { x, y: next, w: w - 12, h: (if lit { tall } else { small }) - 6 }
+        next += row.h + 6
+        if row.y + row.h < inner.y || row.y > inner.y + inner.h { continue }
+        let hit = a.army_slab(row, .Some(i), drafting, if boxes { 32 } else { 0 })
+        let box = Area { x: row.x + 8, y: row.y + 11, w: 28, h: 28 }
+        if boxes && tick_box(box, ticked.contains(i)) {
+            if ticked.contains(i) { ticked = [t for t in ticked if t != i] } else { ticked.push(i) }
+        }
+        if boxes && box.has(mx, my) { a.tip = ticks.clone() } else if hit && !lit { wish = .Some(.Take(i)) }
+    }
+    unclip()
+    if n == 0 && !loose { let _ = paragraph("None yet. Click squads to build one, then save it.", x + 2, inner.y + 4, w - 4, 16, DIM) }
+    a.ticked = move ticked
+    // The arrow keys walk through the list.
+    if mine is .Some((k, top)) {
+        let to: Option<u64> = if pressed(raylib.KEY_DOWN) && k + 1 < n { .Some(k + 1) } else if pressed(raylib.KEY_UP) && k > 0 { .Some(k - 1) } else { .None }
+        if to is .Some(t) {
+            wish = .Some(.Take(order[t]))
+            a.lists.show(inner, if t > k { top + tall } else { top - small }, if t > k { top + 2 * tall } else { top })
+        }
+    }
+    let foot = at.y + at.h - feet
+    if icon_button(Area { x, y: foot, w, h: 42 }, I_FLAG, "New army", false, a.spent() > 0 || a.picked is .Some(_)) { wish = .Some(.New) }
+    let half = w / 2 - 4
+    if icon_button(Area { x, y: foot + 48, w: half, h: 38 }, I_COPY, "Copy", false, a.picked is .Some(_)) {
+        // The copy is a new army, and only saved when the player says so.
+        a.picked = .None
+        a.army_name = ""
+        a.began = Work {}
+    }
+    let many = a.ticked.len()
+    let some = many > 0 || a.picked is .Some(_)
+    if icon_button(Area { x: x + half + 8, y: foot + 48, w: half, h: 38 }, I_BIN, if many > 1 { "Delete $many" } else { "Delete" }, false, some) || some && !a.naming && pressed(raylib.KEY_DELETE) { a.popup = .Delete }
+    if wish is .Some(what) { a.want(what) }
+}
+
+/// One army in the list, or without a place the one on the table that isn't saved. The army for the match wears a red
+/// seal and says so, or that it doesn't fit yet. `shift` leaves room for a box at the left. True when it was clicked.
+fn App.army_slab(a: App, row: Area, place: Option<u64>, drafting: bool, shift: i32) -> bool needs { raylib.RL, Lettering } {
+    let lit = a.picked == place
+    let chosen = lit && drafting
+    let fits = a.army_problem().is_empty()
+    let (over, hit) = touched(row)
+    let (kind, _) = stone_for(lit, true, over)
+    slab(kind, row)
+    if chosen {
+        let wax = Area { x: row.x + 6, y: row.y + 6, w: 36, h: row.h - 12 }
+        slab(if fits { WAX } else { STONE_OFF }, wax)
+        icon(if fits { I_CHECK } else { I_WARN }, wax.x + 6, wax.y + (wax.h - 24) / 2, 24, 0xfff1dc)
+    }
+    let x = row.x + if chosen { 50 } else { 14 + shift }
+    let w = row.x + row.w - x - 8
+    let counts = if lit { a.counts.clone() } else if place is .Some(i) { a.armies[i].counts(a.book) } else { [] }
+    let name = if lit { a.army_title() } else if place is .Some(i) { a.armies[i].name.clone() } else { "" }
+    text(short(name, w, 20), x, row.y + 5, 20, if lit { SEPIA } else { PAPER })
+    if chosen { text(if fits { "You play this one" } else { "Doesn't fit yet" }, x, row.y + 28, 16, BLOOD) }
+    let low = row.y + if chosen { 50 } else { 28 }
+    // For a match its own size counts, not the one the army was made for.
+    let size = if drafting || lit { a.army_size() } else if place is .Some(i) { a.armies[i].points } else { 0 }
+    let cost = if lit { a.total() } else if place is .Some(i) { a.armies[i].cost(a.book) } else { 0 }
+    let state = if !lit { "" } else if place is .None { ", not saved" } else if a.unsaved() { ", changed" } else { "" }
+    text("$cost of $size$state", x, low, 16, if cost > size { if lit { BLOOD } else { BAD } } else if lit { FADED } else { DIM })
+    if !state.is_empty() { return hit }
+    // Whose squads are in it.
+    let shown: i32 = 0
+    let kinds = kinds_of(a.book, counts)
+    for p in 0..kinds.len() {
+        if kinds[p].0 > 0 && shown < 3 {
+            shown += 1
+            mark(p, Area { x: row.x + row.w - 8 - shown * 20, y: low - 1, w: 18, h: 18 }, rgb(if lit { FADED } else { wax_of(p) }))
+        }
+    }
+    hit
+}
+
+/// What the last points buy: a few small things for the whole army, each once. Returns the words for the mouse.
+fn App.extras_box(mut a: App, x: i32, y: i32, w: i32, points: i32) -> str needs { raylib.RL, Lettering } {
+    let (mx, my) = mouse()
+    let tip = ""
+    carve("Extras", x, y, 22, GOLD)
+    let cost = rules.extras_cost(a.extras)
+    ending(if cost > 0 { "$cost points" } else { "for the last points" }, x + w, y + 4, 16, DIM)
+    let wide = (w - 8) / 2
+    for n in 0..rules.EXTRAS.len() + 1 {
+        let cell = Area { x: x + (n % 2).to_i32() * (wide + 8), y: y + 26 + (n / 2).to_i32() * EXTRA_ROW, w: wide, h: EXTRA_ROW - 2 }
+        if n == rules.EXTRAS.len() {
+            let full = rules.chose(rules.fill_up(a.book, a.army(), points), rules.chosen(a.extras))
+            if button(cell, "Fill up", false, a.spent() > 0 && full != a.extras) { a.extras = full }
+            continue
+        }
+        let e = rules.EXTRAS[n]
+        let has = rules.has_extra(a.extras, n)
+        let bit = 1u32 << n.to_u32()
+        let can = has || a.spent() > 0 && rules.extras_wrong(a.book, a.army(), a.extras | bit, points) is .None
+        let why = if can { "" } else if a.spent() == 0 { "Choose squads first." } else if cost + e.cost > rules.EXTRAS_MOST { "Extras may cost ${rules.EXTRAS_MOST} points together." } else { "Not enough points left." }
+        if cell.has(mx, my) { tip = "${e.name}, ${e.cost} points\n${e.help}${if can { "" } else { "\n$why" }}" }
+        if can {
+            let (over, hit) = touched(cell)
+            if over { fill(cell, tint(0xffffff, 14)) }
+            if hit { a.extras = if has { a.extras - bit } else { a.extras | bit } }
+        }
+        let box = Area { x: cell.x + 2, y: cell.y + 3, w: 20, h: 20 }
+        well(box)
+        outline(box, 2, rgb(if has { GOLD } else { EDGE }))
+        if has { icon(I_CHECK, box.x + 2, box.y + 2, 16, GOLD) }
+        // What can't be bought now is quieter, but still to be read.
+        text(e.name, cell.x + 28, cell.y + 4, 16, if can { PAPER } else { 0xa1978a })
+        ending("${e.cost}", cell.x + cell.w - 4, cell.y + 4, 16, if can { GOLD } else { BAD })
+    }
+    tip
+}
+
+/// How tall a row of extras is, and all of them with their heading.
+const EXTRA_ROW: i32 = 28
+const EXTRAS_TALL: i32 = 26 + 3 * EXTRA_ROW + 8
+
+test "an army is made in one step, saved by a name of its own, and asked about before it is lost" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("armies")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            for u in a.book.units { a.mine.owned.insert(u.id.clone(), 9) }
+            let foot = a.book.find("footmen") ?? 0
+            a.open_armies()
+            // Whoever has none yet makes one for the match that is chosen.
+            assert a.screen is .Armies && a.armies.is_empty() && !a.unsaved() && a.desk == a.points
+            // Without squads there are no extras either.
+            a.extras = rules.EXTRA_BANNER
+            a.fit_extras(a.desk)
+            assert a.extras == 0
+            // The size first. An army in work goes along to another one.
+            a.want(.Size(1500))
+            a.counts[foot] = 2
+            a.want(.Size(1000))
+            assert a.desk == 1000 && a.counts[foot] == 2 && a.unsaved() && a.popup is .None
+            // Leaving would lose it, so the game asks first.
+            a.want(.Leave)
+            assert a.popup is .Discard && a.screen is .Armies && a.counts[foot] == 2
+            a.popup = .None
+            a.save_work()
+            assert a.armies.len() == 1 && a.armies[0].name == "Humans" && a.armies[0].points == 1000 && !a.unsaved()
+            // Changed, it is saved in its place. For another size it is another army.
+            a.counts[foot] = 3
+            a.save_work()
+            assert a.armies.len() == 1 && a.armies[0].counts(a.book)[foot] == 3
+            a.counts[foot] = 1
+            a.want(.Size(500))
+            a.save_work()
+            assert [(r.points, r.counts(a.book)[foot]) for r in a.armies] == [(1000, 3), (500, 1)] && a.picked == .Some(1)
+            // A size shows its armies: with nothing to lose its first one is there, or an empty table.
+            a.want(.Size(1000))
+            assert a.picked == .Some(0) && a.counts[foot] == 3
+            a.want(.Size(3000))
+            assert a.picked is .None && a.spent() == 0 && a.desk == 3000
+            assert by_size(a.armies, 500) == ([1, 0], 1) && by_size(a.armies, 750) == ([0, 1], 0)
+            a.want(.Leave)
+            assert a.screen is .Menu && load_armies().0.len() == 2
+            // A folder stands where the file belongs: the army isn't saved, still counts as changed, and leaving asks again.
+            a.open_armies()
+            a.want(.Size(1000))
+            a.counts[foot] = 2
+            a.want(.Leave)
+            a.popup = .None
+            let path = armies_path() ?? ""
+            std.sys.Fs.remove(path)?
+            std.sys.Fs.make_dir_all("$path/in-the-way")?
+            a.save_and_go()
+            assert a.screen is .Armies && a.notice.starts_with("Your armies weren't saved") && a.unsaved() && a.armies[0].counts(a.book)[foot] == 3
+            a.want(.Leave)
+            assert a.popup is .Discard
+        }
+    }
+}
+
+test "the same screen for a match: saved armies are copied, and what was chosen stays" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("armies")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            for u in a.book.units { a.mine.owned.insert(u.id.clone(), 9) }
+            let foot = a.book.find("footmen") ?? 0
+            a.armies = [Army { name: "Wolves", points: 1000, squads: [Stack { id: "footmen", n: 3 }] }, Army { name: "Bears", points: 500, squads: [Stack { id: "footmen", n: 2 }] }]
+            a.map = 0
+            a.points = 500
+            a.go(.Play)
+            a.random_army()
+            let army = a.army()
+            a.draft()
+            // Only looking loses nothing, and an army that came by chance is let go without a question.
+            a.drafted()
+            assert a.screen is .Play && a.army() == army && a.army_title() == RANDOM
+            a.draft()
+            a.want(.Take(0))
+            assert a.popup is .None && a.army_title() == "Wolves" && a.army().len() == 3
+            assert a.copy_note().contains("Made for 1000 points") && a.copy_note().contains("copy for 500")
+            // Smaller for this match. The army for 1000 points stays as it was, also when this one is saved.
+            a.counts[foot] = 1
+            assert a.armies[0].counts(a.book)[foot] == 3 && a.unsaved()
+            a.save_work()
+            assert a.armies.len() == 3 && a.armies[0].counts(a.book)[foot] == 3 && a.armies[2].points == 500 && a.armies[2].name == "Wolves 2" && a.copy_note().is_empty()
+            a.drafted()
+            assert a.screen is .Play && a.army_title() == "Wolves 2" && a.army().len() == 1
+            // Back there it is still the one that is marked.
+            a.draft()
+            assert a.picked == .Some(2) && !a.unsaved()
+            // Deleting another one doesn't move the mark, and deleting this one leaves it in the match.
+            a.delete_armies([0])
+            assert a.picked == .Some(1) && a.armies[1].name == "Wolves 2" && !a.unsaved()
+            a.delete_armies([1])
+            assert a.picked is .None && a.army().len() == 1 && a.armies.len() == 1
+        }
+    }
+}
+
+test "the large card doesn't stay over the next screen" {
+    provide { std.sys.Host } {
+        let a = load()?
+        let area = Area { x: 0, y: 0, w: 9, h: 9 }
+        a.hover = .Some((0, area, area))
+        a.hover_until = a.now + 9.0
+        a.go(.Armies)
+        assert a.hover is .None && a.hover_until < a.now
+    }
+}
+
+/// The squads to choose from.
+fn App.muster(mut a: App, at: Area, points: i32, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    panel(at)
+    let x = at.x + 18
+    let w = at.w - 36
+    a.find.owned = OWNED
+    let copies = a.stock()
+    let top = at.y + 24 + a.find.seals_row(x, at.y + 14, w, [k.0 > 0 for k in kinds_of(a.book, copies)])
+    if a.find.tools(a.book, Area { x, y: top, w, h: 80 }, !a.naming) { a.popup = .Gifts }
+    let list = a.find.pick(a.book, copies)
+    let inner = Area { x: x - 4, y: top + 88, w: w + 8, h: at.y + at.h - top - 88 - 16 }
+    let columns = std.num.max((inner.w - 14) / 148, 3)
+    let cw = (inner.w - 14) / columns
+    let tall: i32 = 132
+    let rows = (list.len().to_i32() + columns - 1) / columns
+    let up = a.units.clip(inner, rows * tall + 6)
+    a.pointed = .None
+    for n in 0..list.len() {
+        let i = list[n]
+        let c = Area { x: inner.x + 4 + n.to_i32() % columns * cw, y: inner.y + 4 + n.to_i32() / columns * tall - up, w: cw - 8, h: tall - 8 }
+        if c.y + c.h < inner.y || c.y > inner.y + inner.h { continue }
+        let used = a.counts[i]
+        let more = used < copies[i]
+        // The minus lies on the card, so it is asked first.
+        let less = Area { x: c.x + 7, y: c.y + c.h - 62, w: 30, h: 30 }
+        let plus = Area { x: less.x + 33, ..less }
+        let (mx, my) = mouse()
+        let on_step = used > 0 && (less.has(mx, my) || plus.has(mx, my))
+        let most = a.book.units[i].stats.most()
+        let block = if more || used >= most { no_room(a.book, a.counts, i, points) } else { if a.drawn_units() { "There are no more of these." } else { "You own no more of these." } }
+        let room = block.is_empty()
+        let (over, hit) = tile_card(a.book, i, c, more || used > 0, used > 0, a.now, mut kit.art)
+        if over { a.pointed = .Some((i, c)) }
+        let tally = "$used of ${std.num.min(copies[i], most)}"
+        let tw = width(tally, 16) + 14
+        fill(Area { x: c.x + c.w - tw - 5, y: c.y + c.h - 58, w: tw, h: 24 }, tint(INK, 200))
+        text(tally, c.x + c.w - tw + 2, c.y + c.h - 55, 16, if used > 0 { GOLD } else { PAPER })
+        if used > 0 {
+            if step_button(less, false, true) { a.count(i, false) }
+            if step_button(plus, true, room) { a.count(i, true) }
+        }
+        let right = over && raylib.RL.IsMouseButtonPressed(raylib.MOUSE_BUTTON_RIGHT)
+        if right && used > 0 { a.count(i, false) }
+        if hit && !on_step {
+            if room {
+                a.count(i, true)
+            } else {
+                a.notice = block
+                a.noted = a.now
+            }
+        }
+    }
+    unclip()
+    if list.is_empty() { centred(if a.drawn_units() { "None of the units for this match fits these filters." } else { "No squad of yours fits these filters." }, at.x + at.w / 2, inner.y + 60, 20, DIM) }
+}
+
+/// The army on the table: its name, its squads, what it costs, what the last points buy and what to think about.
+/// Whether the match shall have it, and whether to save it.
+fn App.roster(mut a: App, at: Area, points: i32, drafting: bool) -> (bool, bool) needs { raylib.RL, Lettering } {
+    a.fit_extras(points)
+    panel(at)
+    let x = at.x + 18
+    let w = at.w - 36
+    let hint = ""
+    // Squads drawn for everyone make no army to keep.
+    let own = !a.drawn_units()
+    let pen = Area { x: x + w - 36, y: at.y + 12, w: 36, h: 34 }
+    let enter = pressed(raylib.KEY_ENTER)
+    let was_naming = a.naming
+    if a.naming {
+        let line = Area { x, y: at.y + 12, w: w - 42, h: 34 }
+        field(a.slip.shaken(line), a.army_name, "Name this army")
+        if Lettering.sheet().awake { a.slip.typed(mut a.army_name, LONGEST_ARMY, false) }
+        hint = a.slip.words()
+        let (mx, my) = mouse()
+        // A click anywhere else is done with it too.
+        if enter || clicked() && !line.has(mx, my) { a.naming = false }
+        let _ = icon_button(pen, I_CHECK, "", false, true)
+    } else {
+        let (name, size) = slim(if a.spent() == 0 && a.army_name.is_empty() { "New army" } else { a.army_title() }, w - if own { 44 } else { 0 }, 28, 18)
+        carve(name, x, at.y + 14 + (28 - size) / 2, size, GOLD)
+        if own && icon_button(pen, I_PENCIL, "", false, true) {
+            if a.army_name.is_empty() && a.spent() > 0 { a.army_name = a.army_title() }
+            a.slip = Slip {}
+            a.naming = true
+        }
+    }
+    let spent = a.total()
+    let y = at.y + 54
+    let over = spent > points
+    carve("$spent", x, y, 28, if over { BAD } else { PAPER })
+    ending(if over { "${spent - points} too many" } else { "${points - spent} of $points points left" }, x + w, y + 6, 20, if over { BAD } else { DIM })
+    let bar = Area { x, y: y + 34, w, h: 8 }
+    fill(bar, tint(0x000000, 150))
+    fill(Area { w: std.num.min(w * spent / points, w), ..bar }, rgb(if over { BAD } else { GOLD }))
+    y += 52
+    let oaths = rules.oaths_of(a.book, a.army())
+    if !oaths.is_empty() {
+        let oath = rules.chosen(a.extras) ?? oaths[0]
+        let choice = oaths.len() > 1
+        icon(I_DROP, x, y - 2, 20, BRIGHT_BLOOD)
+        text(short(if choice && rules.LATE_OATHS { "One of these oaths" } else { "Oath: ${rules.OATHS[oath].name}" }, w - 26, 16), x + 26, y, 16, DIM)
+        let (mx, my) = mouse()
+        if (Area { x, y: y - 4, w, h: 24 }).has(mx, my) { hint = "${rules.OATHS[oath].name}\n${rules.OATHS[oath].help}\n${if choice { "Choose it by its seal." } else { "It is the oath of the faction with the most points. With ${rules.OATH_SHARE}% of the points in another one you may choose." }}" }
+        y += 26
+        if choice {
+            let (at, taken) = oath_seals(a.book, oaths, if rules.LATE_OATHS { rules.NO_OATH } else { oath }, x + 26, y)
+            if at is .Some(o) {
+                hint = "${rules.OATHS[o].name}\n${rules.OATHS[o].help}\n${if rules.LATE_OATHS { "You choose when your bowl is full." } else if o == oath { "This is the oath of your army." } else { "Click to choose this oath." }}"
+                if taken && !rules.LATE_OATHS { a.extras = rules.chose(a.extras, .Some(o)) }
+            }
+            y += OATH_SEAL + 12
+        }
+    }
+    let copied = a.copy_note()
+    for said in [copied.clone(), a.left_note()] { if !said.is_empty() { y = paragraph(said, x, y, w, 16, PAPER) + 8 } }
+    if a.drawn_units() { y = paragraph("The same units for all: every army of this match is built from the squads on the left.", x, y, w, 16, GOLD) + 8 }
+    let copies = a.stock()
+    let alarms = warnings(a.book, a.counts, points)
+    if not_owned(a.book, a.counts, copies) is .Some(why) { alarms.push("${title(why)}.") }
+    // An icon at the first line of each, and the colour. Advice is quieter than a warning.
+    let lines: Vec<(Option<i32>, str, u32)> = []
+    let thoughts = [(I_WARN, l.clone(), GOLD) for l in alarms]
+    let word = advice(a.book, a.counts)
+    if !word.is_empty() { thoughts.push((I_GEAR, word, DIM)) }
+    for l in thoughts {
+        let mark: Option<i32> = .Some(l.0)
+        for part in move wrap(l.1, w - 26, 16) {
+            lines.push((mark, part, l.2))
+            mark = .None
+        }
+    }
+    let feet = lines.len().to_i32() * 20 + EXTRAS_TALL + 14 + 116
+    let used = [u for u in 0..a.counts.len() if a.counts[u] > 0]
+    let inner = Area { x, y, w, h: at.y + at.h - y - feet - 8 }
+    // Under each kind stand the player's own squads of it, by name.
+    let squads: Vec<Vec<u64>> = []
+    for u in used {
+        let all = if a.drawn_units() { [] } else { a.roll.of(a.book.units[u].id) }
+        squads.push([all[k] for k in 0..std.num.min(all.len(), a.counts[u])])
+    }
+    let long: i32 = 0
+    for s in squads { long += 44 + s.len().to_i32() * 19 }
+    let up = a.rows.clip(inner, long)
+    let next = inner.y - up
+    for n in 0..used.len() {
+        let u = used[n]
+        let row = Area { x, y: next, w: w - 12, h: 40 + squads[n].len().to_i32() * 19 }
+        next += row.h + 4
+        if row.y + row.h < inner.y || row.y > inner.y + inner.h { continue }
+        let s = a.book.units[u].stats
+        well(row)
+        fill(Area { w: 4, ..row }, rgb(wax_of(people_of(a.book, u))))
+        icon(charge_of(s), row.x + 12, row.y + 9, 22, PAPER)
+        text(short(title(a.book.units[u].id), row.w - 172, 20), row.x + 42, row.y + 2, 20, if s.cost > rules.heaviest(points) { BAD } else { PAPER })
+        text("${s.cost} each", row.x + 42, row.y + 22, 16, DIM)
+        let right = row.x + row.w
+        if step_button(Area { x: right - 106, y: row.y + 4, w: 32, h: 32 }, false, true) { a.count(u, false) }
+        centred("${a.counts[u]}", right - 56, row.y + 9, 20, GOLD)
+        if step_button(Area { x: right - 36, y: row.y + 4, w: 32, h: 32 }, true, a.counts[u] < copies[u] && no_room(a.book, a.counts, u, points).is_empty()) { a.count(u, true) }
+        if squads[n].is_empty() { continue }
+        let (over, hit) = touched(Area { y: row.y + 40, h: row.h - 40, ..row })
+        for k in 0..squads[n].len() {
+            let v = a.roll.squads[squads[n][k]]
+            let y = row.y + 39 + k.to_i32() * 19
+            text(v.name, row.x + 42, y, 16, if over { GOLD } else { PAPER })
+            if v.matches > 0 { ending("${v.felled} felled in ${v.matches}", right - 32, y, 16, DIM) }
+            icon(I_PENCIL, right - 26, y + 1, 16, if over { GOLD } else { DIM })
+        }
+        if over { a.tip = "Records and names\n\"3 felled in 2\" means 3 enemy squads felled in 2 matches. Click to see what these squads have done, or to give them another name." }
+        if hit {
+            a.calling = .Some(u)
+            a.renamed = .None
+            a.popup = .Squads
+        }
+    }
+    unclip()
+    if used.is_empty() {
+        let _ = paragraph("Click squads to add them. A right click takes one out again.", x, inner.y + 8, w, 20, DIM)
+    }
+    y = at.y + at.h - feet
+    let bought = a.extras_box(x, y, w, points)
+    if !bought.is_empty() { hint = bought }
+    y += EXTRAS_TALL
+    for l in lines {
+        if l.0 is .Some(i) { icon(i, x, y + 1, 16, l.2) }
+        text(l.1, x + 24, y, 16, l.2)
+        y += 20
+    }
+    let foot = at.y + at.h - 18
+    let fits = online.affordable(a.book, a.army(), points) && not_owned(a.book, a.counts, copies) is .None
+    let tools = foot - 102
+    // The step back, Random and Clear share a row. Clear is last: where Undo is, the mouse lies after "Change".
+    let third = (w - 16) * 2 / 7
+    if button(Area { x: x + w - third, y: tools, w: third, h: 38 }, "Clear", false, a.spent() > 0) {
+        a.mark()
+        a.counts = Vec.filled(a.counts.len(), 0)
+    }
+    let mix = Area { x: x + third + 8, y: tools, w: w - 16 - 2 * third, h: 38 }
+    let (mx, my) = mouse()
+    if a.spent() > 0 && !fits {
+        if button(mix, "Trim to fit", false, true) {
+            a.mark()
+            a.counts = trim_army(a.book, [std.num.min(a.counts[u], copies[u]) for u in 0..copies.len()], points)
+        }
+    } else {
+        if mix.has(mx, my) { hint = "Random\nMakes another army by chance for $points points. Nothing is saved." }
+        if icon_button(mix, I_MIX, "Random", false, copies.any({ n => n > 0 })) { a.shuffle() }
+    }
+    let undo = Area { x, y: tools, w: third, h: 38 }
+    if undo.has(mx, my) { hint = "Undo\nTakes back the last change to the squads." }
+    if button(undo, "Undo", false, !a.before_that.is_empty()) { a.undo() }
+    let next = Area { x, y: foot - 56, w, h: 56 }
+    let keeps = own && a.spent() > 0 && (a.picked is .None || a.unsaved() || !copied.is_empty())
+    let saved = !keeps && a.picked is .Some(_)
+    let done = if !drafting {
+        (false, big_button(next, if saved { "Saved" } else { "Save army" }, if a.spent() == 0 { "choose squads first" } else { "" }, keeps, 0.0) || keeps && enter && !was_naming)
+    } else if own {
+        let save = icon_button(Area { w: 100, ..next }, if saved { I_CHECK } else { I_FLAG }, if saved { "Saved" } else { "Save" }, false, keeps)
+        (big_button(Area { x: x + 108, w: w - 108, ..next }, "Use this army", if fits { slight(spent, points) } else if a.spent() == 0 { "choose squads first" } else { "it doesn't fit yet" }, fits, 0.0), save)
+    } else { (big_button(next, "Use this army", if fits { slight(spent, points) } else if a.spent() == 0 { "choose squads first" } else { "it doesn't fit yet" }, fits, 0.0), false) }
+    // Left of the panel, or it would lie over the button that saves.
+    tooltip(hint, 0, at.x)
+    done
+}
+
+/// The way from a unit to the large card beside it.
+fn strip(from: Area, card: Area) -> Area {
+    if card.x >= from.x + from.w { Area { x: from.x + from.w, w: card.x - from.x - from.w, ..from } } else { Area { x: card.x + card.w, w: from.x - card.x - card.w, ..from } }
+}
+
+test "the mouse finds a way from a unit to its card on either side, and the card keeps what is beneath from the mouse" {
+    let unit = Area { x: 400, y: 200, w: 100, h: 140 }
+    for card in [Area { x: 514, y: 80, w: 350, h: 600 }, Area { x: 36, y: 80, w: 350, h: 600 }] {
+        for x in std.num.min(unit.x, card.x)..std.num.max(unit.x + unit.w, card.x + card.w) { assert unit.has(x, 250) || card.has(x, 250) || strip(unit, card).has(x, 250) }
+        let u = Under { piece: std.sync.Atomic.new(0), fence: std.sync.Atomic.new(0), overlay: std.sync.Atomic.new(0) }
+        assert !u.covers(card.x, card.y)
+        u.cover(.Some(card))
+        assert u.covers(card.x, card.y) && u.covers(card.x + 349, card.y + 599) && !u.covers(card.x + 350, card.y) && !u.blocks(card.x, card.y)
+        u.cover(.None)
+        assert !u.covers(card.x, card.y)
+    }
+}
+
+/// The full card of the unit under the mouse, once it has rested there a moment.
+fn App.hover_card(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    let room = Lettering.sheet()
+    if a.now - a.noted < 2.5 && !a.notice.is_empty() {
+        let w = width(a.notice, 20) + 40
+        let at = Area { x: (room.w - w) / 2, y: room.h - 74, w, h: 44 }
+        slab(WAX, at)
+        centred(a.notice, room.w / 2, at.y + 11, 20, 0xfff1dc)
+    }
+    Lettering.overlay(.None)
+    let (mx, my) = mouse()
+    if a.hover is .Some((i, source, card)) && !(card.has(mx, my) && pressing()) {
+        if card.has(mx, my) || source.has(mx, my) || strip(source, card).has(mx, my) { a.hover_until = a.now + 0.3 }
+        if a.now <= a.hover_until {
+            full_card(a.book, a.lore, i, card, if a.drawn_units() { .None } else { .Some(a.mine.copies(a.book)[i]) }, .None, a.now, mut kit.art, mut a.dwell)
+            a.pointed = .None
+            return
+        }
+    }
+    a.hover = .None
+    a.hover_until = -1.0
+    let .Some((i, c)) = a.pointed else {
+        a.resting = .None
+        return
+    }
+    if a.resting is .Some((j, since)) && j == i {
+        if a.now - since < 0.45 { return }
+        let w: i32 = 350
+        let most = std.num.min(room.h - 40, 680)
+        let h = card_height(a.book, a.lore, i, w, most)
+        // On the side with more room, so the list stays in view.
+        let x = std.num.clamp(if c.x + c.w / 2 > room.w / 2 { c.x - w - 14 } else { c.x + c.w + 14 }, 20, room.w - w - 20)
+        let card = Area { x, y: std.num.clamp(c.y - 120, 20, room.h - h - 20), w, h }
+        a.hover = .Some((i, c, card))
+        a.hover_until = a.now + 0.3
+        full_card(a.book, a.lore, i, card, if a.drawn_units() { .None } else { .Some(a.mine.copies(a.book)[i]) }, .None, a.now, mut kit.art, mut a.dwell)
+    } else {
+        a.resting = .Some((i, a.now))
+    }
+}
+
+/// Takes saved armies away. The one on the table for a match stays there, and is no saved one any more.
+fn App.delete_armies(mut a: App, gone: Vec<u64>) needs { std.sys.Env, std.sys.Fs } {
+    a.armies = without(a.armies, gone)
+    a.keep_armies()
+    a.ticked.clear()
+    a.before_that = []
+    let here = a.picked ?? return
+    let before = [g for g in gone if g < here].len()
+    let lost = gone.contains(here)
+    let changed = a.unsaved()
+    a.picked = if lost { .None } else { .Some(here - before) }
+    if !changed { a.settled() } else { a.began.picked = a.picked }
+    if lost && a.screen is .Armies {
+        if a.armies.is_empty() { a.start_fresh() } else { a.take_army(std.num.min(here - before, a.armies.len() - 1)) }
+    }
+}
+
+/// Asks before armies are gone for good: the ticked ones, or the one shown. True when done.
+fn App.ask_delete(mut a: App) -> bool needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs } {
+    let gone: Vec<u64> = a.ticked.clone()
+    if gone.is_empty() && a.picked is .Some(i) { gone.push(i) }
+    gone = [i for i in gone if i < a.armies.len()]
+    if gone.is_empty() { return true }
+    curtain()
+    let room = Lettering.sheet()
+    let at = Area { x: room.w / 2 - 260, y: room.h / 2 - 130, w: 520, h: 260 }
+    parchment(at)
+    let one = gone.len() == 1
+    carve_centred(if one { "Delete this army?" } else { "Delete ${gone.len()} armies?" }, room.w / 2, at.y + 44, 38, SEPIA)
+    centred(if one { "\"${short(a.armies[gone[0]].name, 200, 20)}\" can't be brought back. You keep the squads." } else { "This can't be undone. You keep the squads." }, room.w / 2, at.y + 98, 20, SEPIA)
+    if big_button(Area { x: at.x + 50, y: at.y + 160, w: 200, h: 52 }, if one { "Delete" } else { "Delete ${gone.len()}" }, "", true, 0.0) {
+        a.delete_armies(gone)
+        return true
+    }
+    button(Area { x: at.x + 270, y: at.y + 160, w: 200, h: 52 }, "Keep", false, true)
+}
+
+/// Asks before an army that isn't saved is thrown away. True when done.
+fn App.ask_discard(mut a: App) -> bool needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs } {
+    curtain()
+    let room = Lettering.sheet()
+    let at = Area { x: room.w / 2 - 280, y: room.h / 2 - 130, w: 560, h: 260 }
+    parchment(at)
+    carve_centred("Save this army?", room.w / 2, at.y + 44, 38, SEPIA)
+    centred(if a.picked is .Some(_) { "If you don't, your changes to it are lost." } else { "If you don't, it is lost." }, room.w / 2, at.y + 98, 20, SEPIA)
+    // Without a squad there is nothing to save.
+    if big_button(Area { x: at.x + 30, y: at.y + 160, w: 200, h: 52 }, "Save", "", a.spent() > 0, 0.0) {
+        a.save_and_go()
+        return true
+    }
+    if button(Area { x: at.x + 242, y: at.y + 160, w: 138, h: 52 }, "Don't save", false, true) {
+        a.grant()
+        return true
+    }
+    button(Area { x: at.x + 392, y: at.y + 160, w: 138, h: 52 }, "Keep working", false, true)
+}
+
+/// Saves the army on the table and goes on. Where that fails, the player stays with it and reads why.
+fn App.save_and_go(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    a.notice = ""
+    a.save_work()
+    if a.notice.is_empty() { a.grant() }
+}
+
+test "an army is saved by names and read back" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let counts: Vec<u64> = Vec.filled(book.units.len(), 0)
+        counts[3] = 2
+        counts[40] = 1
+        let a = Army { name: "Mine", points: 2000, squads: stacks(book, counts), extras: rules.EXTRA_BANNER }
+        let again = std.json.decode<Barracks>(std.json.encode(Barracks { armies: [a] }))?
+        // An army saved before there were extras has none.
+        let old = std.json.decode<Barracks>("{\"armies\":[{\"name\":\"Old\",\"points\":1000,\"squads\":[]}]}")?
+        assert again.armies[0].extras == rules.EXTRA_BANNER && old.armies[0].extras == 0
+        // The extras count against the limit in the list, and once the army is chosen.
+        assert again.armies[0].cost(book) == cost_of(book, counts) + 20 && old.armies[0].cost(book) == 0
+        let chooser = load()?
+        chooser.screen = .Armies
+        chooser.armies = [again.armies[0].clone()]
+        chooser.take_army(0)
+        assert chooser.total() == again.armies[0].cost(book) && chooser.total() == chooser.spent() + 20
+        assert again.armies[0].counts(book) == counts && again.armies[0].points == 2000 && again.armies[0].name == "Mine"
+        // Extras that don't fit are counted nowhere, and that is said, as is a unit that isn't there any more.
+        let odd = Army { name: "Odd", points: cost_of(book, counts) + 10, squads: [Stack { id: "moon-cows", n: 2 }, Stack { id: book.units[3].id.clone(), n: 2 }, Stack { id: book.units[40].id.clone(), n: 1 }], extras: rules.EXTRA_BANNER | rules.EXTRA_CHARM }
+        chooser.armies = [odd.clone()]
+        chooser.take_army(0)
+        assert chooser.extras == rules.EXTRA_CHARM && chooser.total() == odd.cost(book) && !chooser.unsaved()
+        assert chooser.left_note() == "Left out, because it doesn't fit: Banner. 2 squads aren't shown: this version doesn't know the unit."
+        assert cost_of(book, Army { name: "Old", squads: [Stack { id: "nobody", n: 3 }] }.counts(book)) == 0
+    }
+}
+
+test "a saved army with absurd numbers is read without a crash" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let id = book.units[3].id.clone()
+        let wild = Army { name: "Wild", squads: [Stack { id: id.clone(), n: 4_000_000_000 }, Stack { id, n: std.u64.MAX }] }
+        assert wild.counts(book)[3] == MOST_KEPT && wild.cost(book) > 0
+    }
+}
+
+test "filling an army keeps what was chosen" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let rng = std.rand.seeded(3)
+        let copies: Vec<u64> = Vec.filled(book.units.len(), 2)
+        let counts: Vec<u64> = Vec.filled(book.units.len(), 0)
+        counts[book.find("footmen") ?? 0] = 2
+        fill_up(mut rng, book, mut counts, copies, 1000)
+        assert counts[book.find("footmen") ?? 0] == 2 && cost_of(book, counts) <= 1000
+        assert fitting(book, counts, copies, 1000).is_empty() && cost_of(book, counts) > 800
+        for n in counts { assert n <= 2 }
+    }
+}
+
+test "a big army is trimmed to a small match" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let rng = std.rand.seeded(7)
+        for _ in 0..200 {
+            let counts: Vec<u64> = Vec.filled(book.units.len(), 0)
+            for u in rules.draft(mut rng, book, .None, 3000) { counts[u] += 1 }
+            for points in SIZES {
+                let less = trim_army(book, counts, points)
+                let army: Vec<u64> = []
+                for u in 0..less.len() {
+                    assert less[u] <= counts[u]
+                    for _ in 0..less[u] { army.push(u) }
+                }
+                assert online.affordable(book, army, points)
+                // It doesn't throw away more than it must.
+                assert cost_of(book, less) * 10 >= points * 6
+            }
+        }
+        let small: Vec<u64> = Vec.filled(book.units.len(), 0)
+        small[0] = 2
+        assert trim_army(book, small, 1000) == small
+    }
+}
+
+test "warnings tell what an army lacks" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let counts: Vec<u64> = Vec.filled(book.units.len(), 0)
+        assert warnings(book, counts, 1000).is_empty()
+        counts[book.find("catapult") ?? 0] = 1
+        assert warnings(book, counts, 1000).contains("Nobody here can hold a shrine or a base.")
+        counts[book.find("footmen") ?? 0] = 1
+        assert !warnings(book, counts, 1000).contains("Nobody here can hold a shrine or a base.")
+        assert warnings(book, counts, 1000).contains("No good answer to flyers.")
+        counts[book.find("archers") ?? 0] = 1
+        assert warnings(book, counts, 1000).is_empty()
+        assert warnings(book, counts, 100).len() > 0
+        // Flyers and engines are 60% of an army at most.
+        let guns: Vec<u64> = Vec.filled(book.units.len(), 0)
+        let gun = book.find("catapult") ?? 0
+        while no_room(book, guns, gun, 1000).is_empty() { guns[gun] += 1 }
+        assert guns[gun] == 2 || no_room(book, guns, gun, 1000) == "Only 3 of a kind in an army."
+        let bolts = book.find("ballista") ?? 0
+        while no_room(book, guns, bolts, 1000).is_empty() { guns[bolts] += 1 }
+        assert loose_in(book, guns) <= 600 && loose_in(book, guns) > 300 && no_room(book, guns, bolts, 1000).contains("engines")
+        guns[bolts] += 1
+        assert not_owned(book, guns, guns) is .None && not_owned(book, guns, Vec.filled(guns.len(), 1)) == .Some("you own 1 of these ${guns[gun]} ${title(book.units[gun].id)}")
+        let fewer = trim_army(book, guns, 1000)
+        assert warnings(book, guns, 1000)[0].contains("flyers and engines") && loose_in(book, fewer) <= 600 && fewer[gun] + fewer[bolts] == guns[gun] + guns[bolts] - 1
+    }
+}
+
+test "clockwork without a keeper gets advice, not a warning" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let counts: Vec<u64> = Vec.filled(book.units.len(), 0)
+        for id in ["footmen", "archers"] { counts[book.find(id) ?? 0] = 1 }
+        assert advice(book, counts).is_empty()
+        counts[book.find("tin-soldiers") ?? 0] = 1
+        assert advice(book, counts).contains("keeper") && warnings(book, counts, 1000).is_empty()
+        counts[book.find("lock-breakers") ?? 0] = 1
+        assert advice(book, counts).is_empty()
+    }
+}
+
+test "a saved army with too many of a kind is read, warned about and mended" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let foot = book.find("footmen") ?? 0
+        let counts = Army { name: "Old", points: 1000, squads: [Stack { id: "footmen", n: 5 }, Stack { id: "archers", n: 2 }] }.counts(book)
+        assert counts[foot] == 5 && warnings(book, counts, 1000) == ["Footmen: too many. Only 3 of a kind in an army."]
+        let mended = trim_army(book, counts, 1000)
+        assert mended[foot] == 3 && mended[book.find("archers") ?? 0] == 2 && warnings(book, mended, 1000).is_empty()
+        // A third one may join, but no fourth, however many the player owns.
+        mended[foot] = 2
+        assert fitting(book, mended, counts, 1000).contains(foot)
+        mended[foot] = 3
+        assert !fitting(book, mended, counts, 1000).contains(foot)
+        let dragon = book.find("chained-dragon") ?? 0
+        counts = Vec.filled(book.units.len(), 0)
+        counts[dragon] = 1
+        assert no_room(book, counts, dragon, 3000) == "Only one dragon in an army." && warnings(book, counts, 3000).find({ w => w.contains("dragon") }) is .None
+        // All dragons count together, and the dearest stays.
+        let bones = book.find("bone-dragon") ?? 0
+        assert no_room(book, counts, bones, 3000) == "Only one dragon in an army."
+        counts[bones] = 2
+        assert [w.clone() for w in warnings(book, counts, 3000) if w == "Only one dragon in an army."].len() == 1
+        assert trim_army(book, counts, 3000)[dragon] == 1 && trim_army(book, counts, 3000)[bones] == 0
+        // An army from before this limit opens, says so and is mended. The second copy stays until its owner trades it in.
+        let tower = book.find("clock-tower") ?? 0
+        let towers = Army { name: "Old", points: 1000, squads: [Stack { id: "clock-tower", n: 2 }] }
+        assert warnings(book, towers.counts(book), 1000).contains("Clock tower: too many. Only one of these in an army.")
+        assert trim_army(book, towers.counts(book), 1000)[tower] == 1 && spare(book, tower, 2, [towers]) == 1
+        assert spare(book, foot, 7, [Army { name: "Old", squads: [Stack { id: "footmen", n: 5 }] }]) == 4
+    }
+}
+
+test "new names are never taken twice" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let counts: Vec<u64> = Vec.filled(book.units.len(), 0)
+        assert new_name(book, counts, []) == "New army"
+        counts[0] = 1
+        let armies: Vec<Army> = [Army { name: "Humans" }, Army { name: "Humans 2" }]
+        assert new_name(book, counts, armies) == "Humans 3"
+        // Squads of two factions get no faction's name.
+        counts[book.find("tin-soldiers") ?? 0] = 1
+        assert new_name(book, counts, armies) == "Army 3" && new_name(book, counts, [Army { name: "Army 2" }, Army { name: "x" }]) == "Army 3"
+    }
+}
+
+test "random reshuffles one army, and several are deleted together" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let rng = std.rand.seeded(5)
+        let mine = rules.Collection { owned: Map.new() }
+        for u in book.units { mine.owned.insert(u.id.clone(), 2) }
+        let a = App { book: book.clone(), lore: [], words: [], armies: [], boards: [], points: 1000, counts: Vec.filled(book.units.len(), 0), mine, name: "", relay: "", rng: move rng }
+        a.screen = .Armies
+        a.start_fresh()
+        a.counts[book.find("footmen") ?? 0] = 2
+        let by_hand = a.counts.clone()
+        for _ in 0..20 { a.shuffle() }
+        // Twenty shuffles later there is still no saved army, and one step leads back.
+        assert a.armies.is_empty() && a.spent() > 800 && a.spent() <= 1000 && a.unsaved()
+        let last = a.work()
+        a.shuffle()
+        assert a.before_that.len() == 21 && a.before_that[20] == last
+        // A single squad comes back too, and then the steps before it.
+        let there = [u for u in 0..a.counts.len() if a.counts[u] > 0][0]
+        let whole = a.work()
+        a.count(there, false)
+        assert a.work() != whole
+        a.undo()
+        assert a.work() == whole
+        for _ in 0..30 { a.undo() }
+        assert a.counts == by_hand && a.before_that.is_empty()
+        // Saving puts a new one behind the others and a changed one in its own place.
+        let armies: Vec<Army> = [Army { name: "${n}" } for n in 0..6]
+        assert put_army(mut armies, .None, Army { name: "new" }) == 6 && put_army(mut armies, .Some(2), Army { name: "two", squads: stacks(book, by_hand) }) == 2
+        assert armies.len() == 7 && armies[2].counts(book) == by_hand
+        assert [r.name.clone() for r in without(armies, [0, 3, 6])] == ["1", "two", "4", "5"] && without(armies, []).len() == 7
+    }
+}
+
+test "extras that no longer fit are given up, the dearest first" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let a = App { book: book.clone(), lore: [], words: [], armies: [], boards: [], points: 1000, counts: Vec.filled(book.units.len(), 0), mine: rules.Collection { owned: Map.new() }, name: "", relay: "", rng: std.rand.seeded(1) }
+        let foot = book.find("footmen") ?? 0
+        a.counts[foot] = 1
+        a.extras = rules.EXTRA_BANNER | rules.EXTRA_CHARM | rules.EXTRA_SHIELDS
+        let cost = book.units[foot].stats.cost
+        a.fit_extras(cost + 35)
+        assert a.extras == rules.EXTRA_BANNER | rules.EXTRA_CHARM | rules.EXTRA_SHIELDS
+        a.fit_extras(cost + 16)
+        assert a.extras == rules.EXTRA_CHARM | rules.EXTRA_SHIELDS
+        a.fit_extras(cost + 4)
+        assert a.extras == 0
+    }
+}
+
+test "the oath of an army stays as chosen while enough of its faction is there" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let a = App { book: book.clone(), lore: [], words: [], armies: [], boards: [], points: 1000, counts: Vec.filled(book.units.len(), 0), mine: rules.Collection { owned: Map.new() }, name: "", relay: "", rng: std.rand.seeded(1) }
+        let foot = book.find("footmen") ?? 0
+        let other = book.units.find_index({ u => u.faction == "orcs" }) ?? 0
+        a.counts[foot] = 2
+        a.counts[other] = 1
+        let oaths = rules.oaths_of(book, a.army())
+        assert oaths.len() == 2
+        a.extras = rules.chose(rules.EXTRA_BANNER, .Some(oaths[1]))
+        a.fit_extras(1000)
+        assert rules.chosen(a.extras) == .Some(oaths[1])
+        // Points for no extra at all: the oath costs nothing.
+        a.fit_extras(a.spent())
+        assert a.extras == rules.chose(0, .Some(oaths[1]))
+        a.counts[if book.units[foot].faction == rules.OATHS[oaths[1]].people { foot } else { other }] = 0
+        a.fit_extras(1000)
+        assert a.extras == 0
+    }
+}

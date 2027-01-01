@@ -1,0 +1,127 @@
+#!/usr/bin/env python3
+"""How fast the game draws: pack/measure GAME WIDTHxHEIGHT|full [scene,scene,...]
+
+Plays the scenes of game/measure.blood without a frame limit (or with BLOOD_GAME_FPS=60, and each for BLOOD_GAME_SECONDS), at the quality BLOOD_GAME_QUALITY (0 to 2), in a window of that size on $DISPLAY, and prints a table.
+Its save and settings are temporary. Run it from the root of the repository, with nobody at the mouse.
+  open_s   until the pictures are there, and cpu_s the processor time of all threads for it; jolt_ms is the slowest frame meanwhile
+  work     what the game does before it hands the frame over; wait is the rest of the frame
+  pixels   the width it draws, which is more than the window's on a screen with small pixels
+  away     share of frames without the focus, when the game draws at most 60 in a second
+  main     processor time of the main thread, own1% and own_max its slowest frames: a busy computer can't stretch these
+           Windows tells only the average, and the slowest are those of work.
+  all      processor time of all threads; gpu, ram and vram as the system counts them.
+           0 where it does not tell (a Mac only knows all and ram, Windows no gpu and vram)
+"""
+import ctypes, glob, json, os, re, shutil, subprocess, sys, tempfile, time
+
+game, size, names = sys.argv[1], sys.argv[2], (sys.argv + [""])[3]
+width, height = (1280, 800) if size == "full" else map(int, size.split("x"))
+full = int(size == "full")
+home = tempfile.mkdtemp(prefix="blood-measure-")
+out = f"{home}/frames.txt"
+json.dump({"mode": full, "width": width, "height": height, "master": 0, "quality": int(os.environ.get("BLOOD_GAME_QUALITY", 0))}, open(f"{home}/settings.json", "w"))
+json.dump({"name": "Speed", "coins": 0, "owned": {}, "taught": True}, open(f"{home}/collection.json", "w"))
+# A virtual screen shows one frame in a second until the driver is told not to wait for it.
+env = dict(os.environ, vblank_mode="0", BLOOD_GAME_SAVE=f"{home}/collection.json", BLOOD_GAME_MEASURE=out, BLOOD_GAME_SCENES=names, BLOOD_GAME_STDERR="1")
+
+
+def read(path):
+    try:
+        return open(path).read()
+    except OSError:
+        return ""
+
+
+def used(pid):
+    """Milliseconds of the main thread, of all threads and of the graphics chip, then MB of memory and on the chip."""
+    if not os.path.exists("/proc/self/stat"):
+        rss, spent = (subprocess.run(["ps", "-o", "rss=,time=", "-p", str(pid)], capture_output=True, text=True).stdout.split() + [0, "0:0"])[:2]
+        minutes, seconds = spent.split(":")[-2:]
+        return [0, (int(minutes) * 60 + float(seconds)) * 1000, 0, int(rss) / 1024, 0]
+    number = lambda name, text: float((re.search(name + r"\s+(\d+)", text) or [0, 0])[1])
+    main = float((read(f"/proc/{pid}/task/{pid}/schedstat").split() or [0])[0]) / 1e6
+    stat = read(f"/proc/{pid}/stat").split()
+    clients = [read(f) for f in glob.glob(f"/proc/{pid}/fdinfo/*")]
+    return [main, (int(stat[13]) + int(stat[14])) * 10.0 if stat else 0.0, max([number("drm-engine-gfx:", c) for c in clients] or [0]) / 1e6,
+            number("VmRSS:", read(f"/proc/{pid}/status")) / 1024, max([number("drm-memory-vram:", c) + number("drm-memory-gtt:", c) for c in clients] or [0]) / 1024]
+
+
+def used_on_windows(pid):
+    """The same. Windows counts the ticks of a thread, and the ticks of the clock beside them make them milliseconds."""
+    k = ctypes.WinDLL("kernel32")
+    k.OpenProcess.restype = k.OpenThread.restype = k.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+    k.CloseHandle.argtypes = [ctypes.c_void_p]
+    whole = k.OpenProcess(0x1010, False, pid)
+    if not whole:
+        return [0.0] * 5
+    global main_thread, ticks
+    if not main_thread:
+        # Size, use, thread, process, two priorities, flags. The first thread of a process is its main one.
+        entry, snap = (ctypes.c_uint32 * 7)(28), k.CreateToolhelp32Snapshot(4, 0)
+        more = k.Thread32First(ctypes.c_void_p(snap), entry)
+        while more and entry[3] != pid:
+            more = k.Thread32Next(ctypes.c_void_p(snap), entry)
+        k.CloseHandle(snap)
+        main_thread = k.OpenThread(0x0040, False, entry[2])
+        own, a, t = ctypes.c_uint64(), ctypes.c_uint64(), time.perf_counter()
+        k.QueryThreadCycleTime(ctypes.c_void_p(-2), ctypes.byref(a))
+        while time.perf_counter() - t < 0.2:
+            pass
+        k.QueryThreadCycleTime(ctypes.c_void_p(-2), ctypes.byref(own))
+        ticks = (own.value - a.value) / 200
+    main, every = ctypes.c_uint64(), ctypes.c_uint64()
+    k.QueryThreadCycleTime(ctypes.c_void_p(main_thread), ctypes.byref(main))
+    k.QueryProcessCycleTime(ctypes.c_void_p(whole), ctypes.byref(every))
+    # Two numbers of 4 bytes, then sizes: the second is the memory in use now.
+    memory = (ctypes.c_size_t * 9)(72)
+    k.K32GetProcessMemoryInfo(ctypes.c_void_p(whole), memory, 72)
+    k.CloseHandle(whole)
+    return [main.value / ticks, every.value / ticks, 0, memory[2] / 1e6, 0]
+
+
+main_thread, ticks = None, 1.0
+if os.name == "nt":
+    used = used_on_windows
+marker = re.compile(r"^(\S+) Stretch\.(Next|Opening|Early|Playing) (\d+)$", re.M)
+marks, focused, began = [], False, time.time()
+play = subprocess.Popen([os.path.abspath(game)], env=env, stdout=subprocess.DEVNULL, stderr=open(f"{home}/errors.txt", "w"))
+while play.poll() is None and time.time() - began < 280:
+    # An unfocused window draws at most 60 frames a second.
+    if not focused and shutil.which("xdotool"):
+        focused = subprocess.run(["xdotool", "search", "--name", "^OathBlood$", "windowfocus"], capture_output=True).returncode == 0
+    found = marker.findall(read(out))
+    if len(found) > len(marks):
+        marks += [(time.time(), used(play.pid))] * (len(found) - len(marks))
+    time.sleep(0.02)
+if play.poll() is None:
+    play.kill()
+text = read(out)
+chip = "" if os.name == "nt" else subprocess.run("glxinfo -B | sed -n 's/^OpenGL renderer string: //p'", shell=True, capture_output=True, text=True).stdout.strip()
+load = os.getloadavg()[0] if hasattr(os, "getloadavg") else 0
+print(f"{os.path.basename(game)} {size}, drawn by {chip or 'unknown'}, load {load:.0f}, ended with {play.returncode}")
+if play.returncode:
+    print(read(f"{home}/errors.txt")[-2000:])
+print(f"{'scene':13}{'pixels':>7}{'away':>5}{'open_s':>7}{'cpu_s':>6}{'jolt_ms':>8}{'frames':>7}{'fps':>6}{'avg_ms':>7}{'p99':>7}{'slow1%':>7}{'worst':>7}{'>16.7':>6}{'work':>6}{'wait':>6}{'main':>6}{'own1%':>7}{'own_max':>8}{'all':>6}{'gpu':>6}{'ram_MB':>7}{'vram_MB':>8}")
+parts = marker.split(text)[1:]
+opened = first = 0.0
+for i in range(0, len(parts), 4):
+    name, part, pixels = parts[i:i + 3]
+    at = i // 4
+    frames = [tuple(map(float, p.split()[:3])) + (p.endswith("away"),) for p in parts[i + 3].replace("\n", "").split(",") if p]
+    if not frames or at + 1 >= len(marks):
+        continue
+    times = sorted(f[0] for f in frames)
+    if part == "Opening":
+        opened, jolt = marks[at + 1][0] - marks[at][0], times[-1]
+        spent = (marks[at + 1][1][1] - marks[at][1][1]) / 1000
+        first = first or marks[0][0] - began
+    if part != "Playing":
+        continue
+    n, total = len(times), sum(times)
+    slow = times[-max(n // 100, 1):]
+    own = sorted((q[2] - p[2]) / 1e6 for p, q in zip(frames, frames[1:])) if frames[-1][2] else sorted(f[1] for f in frames)
+    a, b = marks[at][1], marks[at + 1][1]
+    work = sum(f[1] for f in frames) / n
+    main, every, gpu = [(b[k] - a[k]) / n for k in range(3)]
+    print(f"{name:13}{pixels:>7}{100 * sum(f[3] for f in frames) / n:4.0f}%{opened:7.1f}{spent:6.1f}{jolt:8.0f}{n:7}{1000 * n / total:6.0f}{total / n:7.2f}{times[min(n * 99 // 100, n - 1)]:7.2f}{sum(slow) / len(slow):7.1f}{times[-1]:7.0f}{100 * sum(t > 16.7 for t in times) / n:5.1f}%{work:6.2f}{total / n - work:6.2f}{main:6.2f}{sum(own[-len(slow):]) / len(slow):7.1f}{own[-1]:8.1f}{every:6.2f}{gpu:6.1f}{b[3]:7.0f}{b[4]:8.0f}")
+print(f"The window's first frame came after {first:.1f} s. Every frame is in {out}")

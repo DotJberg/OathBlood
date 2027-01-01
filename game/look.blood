@@ -1,0 +1,596 @@
+namespace game
+
+// The look of the interface: cut stone, sealing wax, parchment, and the marks of the peoples. The pictures
+// come from `art/interface.py`, which says how `sheet.png` is laid out.
+
+/// The pictures every screen needs. They stay loaded.
+@derive(Copy)
+pub struct Paints { sheet: raylib.Texture, seals: raylib.Texture, title: raylib.Texture, slate: raylib.Texture, vellum: raylib.Texture, wall: raylib.Texture, doors: raylib.Texture, tavern: Option<raylib.Texture> }
+
+/// They are read side by side, because one after another they were half of the time until the title.
+fn Paints.load() -> Paints needs { raylib.RL, raylib.Pixels, std.tasks.Tasks } {
+    let names: Vec<str> = ["sheet", "seals", "title", "slate", "vellum", "backdrop", "doors", "recruiting", "icon"]
+    let all = std.tasks.par_map(names, { n => open_image("data/art/interface/$n.png") })
+    let none = raylib.RL.GetShapesTexture()
+    // The window wears the O with the drop, as the program's file does. On a Mac the package has it.
+    if all[8] is .Some(icon) {
+        if !(std.os.target() is .MacOs) { raylib.RL.SetWindowIconFrom(icon, rect(0.0, 0.0, 1024.0, 1024.0)) }
+        raylib.Pixels.UnloadImage(icon)
+    }
+    let t: Vec<Option<raylib.Texture>> = [if i is .Some(image) { Option.Some(upload_image(image)) } else { Option.None } for i in all[..8]]
+    Paints { sheet: t[0] ?? none, seals: t[1] ?? none, title: t[2] ?? none, slate: t[3] ?? none, vellum: t[4] ?? none, wall: t[5] ?? none, doors: t[6] ?? none, tavern: t[7] }
+}
+
+/// A picture from a file, if it is there.
+fn painting(path: str) -> Option<raylib.Texture> needs { raylib.RL, raylib.Pixels } { .Some(upload_image(open_image(path)?)) }
+
+/// Puts a picture on the graphics card and frees it here.
+fn upload_image(image: raylib.Image) -> raylib.Texture needs { raylib.RL, raylib.Pixels } {
+    let t = raylib.RL.LoadTextureFromImage(image)
+    raylib.Pixels.UnloadImage(image)
+    raylib.RL.GenTextureMipmaps(mut t)
+    raylib.RL.SetTextureFilter(t, raylib.TEXTURE_FILTER_TRILINEAR)
+    t
+}
+
+/// Pixels of the sheet in one unit.
+const GRAIN: i32 = 3
+const WHITE: raylib.Color = raylib.Color { r: 255, g: 255, b: 255, a: 255 }
+
+// Buttons, from the top of the sheet down.
+const STONE: i32 = 0
+const STONE_OVER: i32 = 1
+const STONE_DOWN: i32 = 2
+const STONE_OFF: i32 = 3
+const BONE: i32 = 4
+const WAX: i32 = 5
+const WAX_OVER: i32 = 6
+const WAX_DOWN: i32 = 7
+
+/// Part of a texture, in its pixels, over an area.
+fn stamp(t: raylib.Texture, from: raylib.Rectangle, a: Area, color: raylib.Color) needs { raylib.RL, Lettering } { raylib.RL.DrawTexturePro(t, from, place(a), point(0.0, 0.0), 0.0, color) }
+
+/// A slab as long as needed: the ends stay as they are, and the middle is cut to length.
+fn slab(kind: i32, a: Area) needs { raylib.RL, Lettering } {
+    cut_slab(824 + kind * 128, 0, a, 1.0)
+    if Lettering.watched() { Lettering.see(SEE_COVER, place(a), if kind == BONE { "lit" } else if kind == STONE_OFF { "off" } else { "" }) }
+}
+
+/// The light behind a slab of wax. It is cut like the wax, so it follows every bump, and reaches 8 units out.
+fn halo(a: Area, share: f32) needs { raylib.RL, Lettering } { cut_slab(2468, 8, a, share) }
+
+/// A slab that starts at row `top` of the sheet, with `rim` units more around it than the area.
+fn cut_slab(top: i32, rim: i32, a: Area, share: f32) needs { raylib.RL, Lettering } {
+    let sheet = Lettering.paints().sheet
+    let r3 = rim * GRAIN
+    // One that is lower than the 40 units on the sheet shrinks as a whole: a middle squeezed into a line would show.
+    let rows: Vec<(i32, i32, i32, i32)> = if a.h < 40 { [(0, 2 * r3 + 120, a.y - rim, a.h + 2 * rim)] } else { [(0, r3 + 42, a.y - rim, rim + 14), (r3 + 42, 36, a.y + 14, a.h - 28), (r3 + 78, 42 + r3, a.y + a.h - 14, 14 + rim)] }
+    // Pieces one over the other: where their stone is on the sheet, and how much, then the place in the slab, the width and the share.
+    let parts: Vec<(i32, i32, i32, i32, f32)> = []
+    // How far the stone at the right end is from the same place at the left end.
+    let far = 1200 - a.w * GRAIN
+    if a.w < 84 {
+        // Too narrow for a middle: the left end fades into the right one, and both keep their corners.
+        let fade = std.num.max(std.num.min(28, a.w - 16) / 2, 0)
+        let x = a.w / 2 - fade
+        let end = x + 2 * fade
+        parts.push((-r3, r3 + end * GRAIN, -rim, rim + end, 1.0))
+        parts.push((far + end * GRAIN, (a.w - end) * GRAIN + r3, end, a.w - end + rim, 1.0))
+        for n in 0..fade { parts.push((far + (x + 2 * n) * GRAIN, 2 * GRAIN, x + 2 * n, 2, (n.to_f32() + 0.5) / fade.to_f32())) }
+    } else {
+        let room = a.w - 28
+        let cut = std.num.min(room * GRAIN, 1200 - 28 * GRAIN)
+        // Neighbours show different parts of the stone.
+        let start = 14 * GRAIN + (a.x * 7 + a.y * 13).abs() % (1200 - 28 * GRAIN - cut + 1)
+        parts.push((-r3, r3 + 14 * GRAIN, -rim, rim + 14, 1.0))
+        parts.push((start, cut, 14, room, 1.0))
+        parts.push((1200 - 14 * GRAIN, 14 * GRAIN + r3, a.w - 14, 14 + rim, 1.0))
+        // The stone of the ends fades into the middle, so no seam shows.
+        for n in 0i32..7 {
+            let x = 14 + n * 4
+            let tone = 1.0 - (n + 1).to_f32() / 8.0
+            parts.push((x * GRAIN, 4 * GRAIN, x, 4, tone))
+            parts.push((far + (a.w - x - 4) * GRAIN, 4 * GRAIN, a.w - x - 4, 4, tone))
+        }
+    }
+    for r in rows {
+        for p in parts { stamp(sheet, rect((r3 + p.0).to_f32(), (top + r.0).to_f32(), p.1.to_f32(), r.1.to_f32()), Area { x: a.x + p.2, y: r.2, w: p.3, h: r.3 }, glass(0xffffff, share * p.4)) }
+    }
+}
+
+/// Where the frames are on the sheet.
+const STONE_FRAME: (i32, i32) = (1216, 824)
+const TORN_FRAME: (i32, i32) = (1592, 824)
+const GOLD_FRAME: (i32, i32) = (1216, 1200)
+const CARD_FRAME: (i32, i32) = (1592, 1200)
+
+/// A frame around an area. Its sides repeat, every other piece turned round, so they meet.
+fn border(from: (i32, i32), a: Area, corner: i32, color: raylib.Color) needs { raylib.RL, Lettering } {
+    let sheet = Lettering.paints().sheet
+    let c = std.num.min(corner, std.num.min(a.w, a.h) / 2)
+    let (x, y) = (from.0.to_f32(), from.1.to_f32())
+    let k = (corner * GRAIN).to_f32()
+    let far = 360.0 - k
+    let mid = 360 - 2 * corner * GRAIN
+    stamp(sheet, rect(x, y, k, k), Area { x: a.x, y: a.y, w: c, h: c }, color)
+    stamp(sheet, rect(x + far, y, k, k), Area { x: a.x + a.w - c, y: a.y, w: c, h: c }, color)
+    stamp(sheet, rect(x, y + far, k, k), Area { x: a.x, y: a.y + a.h - c, w: c, h: c }, color)
+    stamp(sheet, rect(x + far, y + far, k, k), Area { x: a.x + a.w - c, y: a.y + a.h - c, w: c, h: c }, color)
+    for (at, long, turned) in pieces(a.w - 2 * c, mid / GRAIN) {
+        let (start, wide) = if turned { (x + k + mid.to_f32() - (long * GRAIN).to_f32(), -(long * GRAIN).to_f32()) } else { (x + k, (long * GRAIN).to_f32()) }
+        stamp(sheet, rect(start, y, wide, k), Area { x: a.x + c + at, y: a.y, w: long, h: c }, color)
+        stamp(sheet, rect(start, y + far, wide, k), Area { x: a.x + c + at, y: a.y + a.h - c, w: long, h: c }, color)
+    }
+    for (at, long, turned) in pieces(a.h - 2 * c, mid / GRAIN) {
+        let (start, tall) = if turned { (y + k + mid.to_f32() - (long * GRAIN).to_f32(), -(long * GRAIN).to_f32()) } else { (y + k, (long * GRAIN).to_f32()) }
+        stamp(sheet, rect(x, start, k, tall), Area { x: a.x, y: a.y + c + at, w: c, h: long }, color)
+        stamp(sheet, rect(x + far, start, k, tall), Area { x: a.x + a.w - c, y: a.y + c + at, w: c, h: long }, color)
+    }
+}
+
+/// Cuts a length into pieces of at most `step`: where each begins, how long it is, and whether it is turned round.
+fn pieces(length: i32, step: i32) -> Vec<(i32, i32, bool)> {
+    let out: Vec<(i32, i32, bool)> = []
+    let at: i32 = 0
+    while at < length {
+        out.push((at, std.num.min(step, length - at), out.len() % 2 == 1))
+        at += step
+    }
+    out
+}
+
+/// A picture that repeats, 341 units wide, over an area.
+fn cover(t: raylib.Texture, a: Area, color: raylib.Color) needs { raylib.RL, Lettering } {
+    stamp(t, rect((a.x * GRAIN).to_f32(), (a.y * GRAIN).to_f32(), (a.w * GRAIN).to_f32(), (a.h * GRAIN).to_f32()), a, color)
+    if color.a > 200 && Lettering.watched() { Lettering.see(SEE_COVER, place(a), "") }
+}
+
+/// A panel of slate in a stone border.
+fn panel(a: Area) needs { raylib.RL, Lettering } {
+    cover(Lettering.paints().slate, a.inset(4), WHITE)
+    border(STONE_FRAME, a, 32, WHITE)
+    if Lettering.watched() { Lettering.see(SEE_COVER, place(a), "") }
+}
+
+/// A hollow in the stone for lists and small groups.
+fn well(a: Area) needs { raylib.RL, Lettering } {
+    fill(a, tint(0x0b0908, 120))
+    outline(a, 1, tint(0x000000, 150))
+    fill(Area { y: a.y + a.h - 1, h: 1, ..a }, tint(0xffffff, 26))
+}
+
+/// A dark plate for words that would drown in the wall or the battle behind them.
+fn backing(a: Area) needs { raylib.RL, Lettering } {
+    fill(a, tint(0x120f0d, 205))
+    outline(a, 1, rgb(0x5c4e3f))
+}
+
+/// Centred words on a plate of their own.
+fn backed(s: str, x: i32, y: i32, size: i32, hex: u32) needs { raylib.RL, Lettering } {
+    if s.is_empty() { return }
+    let w = width(s, size) + 32
+    backing(Area { x: x - w / 2, y: y - 6, w, h: size + 14 })
+    centred(s, x, y, size, hex)
+}
+
+/// A cloth banner with folded ends, 64 units wide for each 15 of its height. Without a colour it is what a defeat leaves of one: dark and torn.
+fn ribbon(a: Area, hex: Option<u32>) needs { raylib.RL, Lettering } {
+    let sheet = Lettering.paints().sheet
+    let .Some(cloth) = hex else { return stamp(sheet, rect(0.0, 3120.0, 2048.0, 480.0), a, WHITE) }
+    stamp(sheet, rect(0.0, 1984.0, 2048.0, 480.0), a, rgb(cloth))
+    stamp(sheet, rect(0.0, 2640.0, 2048.0, 480.0), a, WHITE)
+}
+
+/// A sheet of parchment.
+fn parchment(a: Area) needs { raylib.RL, Lettering } {
+    fill(Area { x: a.x + 12, y: a.y + 14, w: a.w - 16, h: a.h - 12 }, tint(0x000000, 90))
+    cover(Lettering.paints().vellum, a.inset(15), WHITE)
+    border(TORN_FRAME, a, 32, WHITE)
+}
+
+/// The wall behind every menu, over the whole window.
+fn wall() needs { raylib.RL, Lettering } {
+    let t = Lettering.paints().wall
+    let (w, h) = (raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+    let k = std.f32.max(w / t.width.to_f32(), h / t.height.to_f32())
+    let (sw, sh) = (w / k, h / k)
+    raylib.RL.DrawTexturePro(t, rect((t.width.to_f32() - sw) / 2.0, (t.height.to_f32() - sh) / 2.0, sw, sh), rect(0.0, 0.0, w, h), point(0.0, 0.0), 0.0, WHITE)
+}
+
+// ---- Marks, seals and icons ----
+
+/// How many peoples there are, in the order of `units.txt`.
+const PEOPLES: u64 = 18
+/// The colour of each people's wax.
+const WAXES: [u32; 18] = [
+    0x3f73ba, 0x5f9443, 0xb54530, 0x768391, 0x34a39c, 0xcbd6e0, 0xd5cbae, 0x7f69bf, 0x2c7299, 0x92785f, 0xa5b33a, 0xdb8c2a
+    0x92a685, 0xad2f5c, 0xc27a4c, 0xcf74a0, 0xd2b04c, 0x4fa9e2
+]
+/// The seal of them all together, after the last people.
+const PACT: u64 = PEOPLES
+
+fn wax_of(people: u64) -> u32 { if people < WAXES.len() { WAXES[people] } else { 0xb52a22 } }
+
+/// Which people a unit belongs to, as a number.
+fn people_of(book: rules.Book, i: u64) -> u64 {
+    let n: u64 = 0
+    for u in 1..i + 1 {
+        if book.units[u].faction != book.units[u - 1].faction { n += 1 }
+    }
+    n
+}
+
+/// The faction with the most points among a player's squads, as a number, or none without any. The squads that fell
+/// count as well.
+fn faction_of(book: rules.Book, m: rules.Match, player: u64) -> Option<u64> {
+    let points: Vec<i32> = Vec.filled(rules.factions(book).len(), 0)
+    for q in m.squads { if q.owner == player { points[people_of(book, q.kind)] += book.units[q.kind].stats.cost } }
+    let best: u64 = 0
+    for p in 1..points.len() { if points[p] > points[best] { best = p } }
+    if points[best] > 0 { .Some(best) } else { .None }
+}
+
+test "an army's seal is that of the faction with the most points, not of its first squad" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let (human, dwarf) = (book.find("militia") ?? 0, book.units.find_index({ u => u.faction == "dwarves" }) ?? 0)
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[human, dwarf, dwarf, dwarf], [human]], teams: [0, 1], seed: 4, people: [0] })
+        let names = rules.factions(book)
+        assert faction_of(book, m, 0) is .Some(p) && names[p] == "dwarves"
+        assert faction_of(book, m, 1) is .Some(p) && names[p] == book.units[human].faction
+        assert faction_of(book, m, 7) is .None
+    }
+}
+
+/// For each people, how many of its units `counts` has any of, and how many units it has.
+fn kinds_of(book: rules.Book, counts: Vec<u64>) -> Vec<(i32, i32)> {
+    let out: Vec<(i32, i32)> = []
+    for u in 0..counts.len() {
+        if u == 0 || book.units[u].faction != book.units[u - 1].faction { out.push((0, 0)) }
+        let p = out.len() - 1
+        out[p] = (out[p].0 + if counts[u] > 0 { 1 } else { 0 }, out[p].1 + 1)
+    }
+    out
+}
+
+/// A people's mark in one colour.
+fn mark(people: u64, a: Area, color: raylib.Color) needs { raylib.RL, Lettering } {
+    if people < PEOPLES { stamp(Lettering.paints().sheet, rect((people * 128).to_f32() + 4.0, 4.0, 120.0, 120.0), a, color) }
+}
+
+/// A people's wax seal. `part` is 0 for the whole seal, 1 for its left half and 2 for its right half.
+fn seal(people: u64, a: Area, part: u64, color: raylib.Color) needs { raylib.RL, Lettering } {
+    let n = std.num.min(people, PACT)
+    stamp(Lettering.paints().seals, rect((n % 7 * 256).to_f32(), ((part * 3 + n / 7) * 256).to_f32(), 256.0, 256.0), a, color)
+}
+
+// The icons in the order `art/marks.py` draws them.
+const I_SWORD: i32 = 0
+const I_SWORDS: i32 = 1
+const I_SPEAR: i32 = 2
+const I_ARROW: i32 = 3
+const I_BOW: i32 = 4
+const I_HOOF: i32 = 5
+const I_WHEEL: i32 = 6
+const I_BOULDER: i32 = 7
+const I_CROWN: i32 = 8
+const I_FLAME: i32 = 9
+const I_FANG: i32 = 10
+const I_WING: i32 = 11
+const I_DROP: i32 = 12
+const I_PERSON: i32 = 13
+const I_CUIRASS: i32 = 14
+const I_SHIELD: i32 = 15
+const I_WARD: i32 = 16
+const I_SHELL: i32 = 17
+const I_TIDE: i32 = 18
+const I_BOOT: i32 = 19
+const I_EYE: i32 = 20
+const I_COIN: i32 = 21
+const I_LENS: i32 = 22
+const I_LOCK: i32 = 23
+const I_COPY: i32 = 24
+const I_PENCIL: i32 = 25
+const I_BIN: i32 = 26
+const I_WARN: i32 = 27
+const I_CHECK: i32 = 28
+const I_CROSS: i32 = 29
+const I_RIGHT: i32 = 30
+const I_LEFT: i32 = 31
+const I_GEAR: i32 = 32
+const I_BOOK: i32 = 33
+const I_SCALES: i32 = 34
+const I_HOURGLASS: i32 = 35
+const I_SHRINE: i32 = 36
+const I_FLAG: i32 = 37
+const I_SKULL: i32 = 38
+const I_STAR: i32 = 39
+const I_CHEST: i32 = 40
+const I_LINK: i32 = 41
+const I_MIX: i32 = 42
+const I_CARDS: i32 = 43
+const I_KEEP: i32 = 44
+const I_STRONGER: i32 = 45
+const I_WEAKER: i32 = 46
+const I_SMOKE: i32 = 47
+const I_SNOW: i32 = 48
+const I_CLOVEN: i32 = 49
+/// The shield without its cross, and what goes on it where a way leads into a house or to another floor.
+const I_PLAQUE: i32 = 50
+const I_DOORWAY: i32 = 51
+const I_CLIMB: i32 = 52
+const I_UPSTAIRS: i32 = 53
+const I_DOWNSTAIRS: i32 = 54
+const I_SHUT_EYE: i32 = 55
+
+fn icon_from(n: i32) -> raylib.Rectangle {
+    rect((n % 21 * 96).to_f32() + 2.0, (128 + n / 21 * 96).to_f32() + 2.0, 92.0, 92.0)
+}
+
+fn icon(i: i32, x: i32, y: i32, size: i32, hex: u32) needs { raylib.RL, Lettering } { stamp(Lettering.paints().sheet, icon_from(i), Area { x, y, w: size, h: size }, rgb(hex)) }
+
+/// What a unit fights with, or what it is. A leader has the same signs and a crown above its seal, or all of them would look alike.
+fn charge_of(s: rules.Stats) -> i32 {
+    if s.class == rules.MONSTER { return I_FANG }
+    match s.class {
+        rules.FLYER => I_WING
+        rules.CAVALRY => I_HOOF
+        _ => if s.has(rules.MEND) || s.skill == rules.SURGE { I_DROP } else if s.class == rules.ENGINE && s.attack != rules.ARROW { I_BOULDER } else { attack_icon(s.attack) }
+    }
+}
+
+fn attack_icon(attack: u64) -> i32 { match attack { 0 => I_SWORDS, 1 => I_SPEAR, rules.ARROW => I_BOW, rules.SIEGE => I_BOULDER, _ => I_FLAME } }
+
+fn role_icon(role: str) -> i32 { match role { "infantry" => I_SWORDS, "spears" => I_SPEAR, "ranged" => I_BOW, "cavalry" => I_HOOF, "siege" => I_BOULDER, _ => I_STAR } }
+
+// ---- Flags ----
+
+/// The flag of a unit nobody has painted yet: its people's colour, divided its own way, with what it fights with.
+fn flag(book: rules.Book, i: u64, a: Area, faded: bool) needs { raylib.RL, Lettering } {
+    let sheet = Lettering.paints().sheet
+    let u = book.units[i]
+    let people = people_of(book, i)
+    let base = wax_of(people)
+    let pale = if faded { 0.45 } else { 1.0 }
+    // As much of the cloth as has the shape of the area.
+    let (w, h) = (a.w.to_f32(), a.h.to_f32())
+    let k = std.f32.min(240.0 / w, 192.0 / h)
+    let (sw, sh) = (w * k, h * k)
+    let (dx, dy) = ((240.0 - sw) / 2.0, (192.0 - sh) / 2.0)
+    stamp(sheet, rect(dx, 616.0 + dy, sw, sh), a, rgb(shade(base, 0.72 * pale)))
+    let way = (i * 5 + people * 3) % 8
+    let second = if i % 3 == 0 { shade(PAPER, pale) } else if i % 3 == 1 { shade(0x17110d, 1.0) } else { shade(GOLD, 0.8 * pale) }
+    stamp(sheet, rect((way * 256).to_f32() + dx, 416.0 + dy, sw, sh), a, tint(second, if i % 3 == 1 { 120 } else { 96 }))
+    let size = std.num.min(a.w, a.h) * 62 / 100
+    let c = charge_of(u.stats)
+    let x = a.x + (a.w - size) / 2
+    let y = a.y + (a.h - size) / 2
+    let off = std.num.max(size / 30, 1)
+    stamp(sheet, icon_from(c), Area { x: x + off, y: y + off * 2, w: size, h: size }, tint(0x000000, 170))
+    icon(c, x, y, size, shade(PAPER, pale))
+}
+
+/// The same on the board, as a small standard in the side's colour. `x` and `y` are its middle, in points.
+fn standard(u: rules.UnitType, x: f32, y: f32, r: f32, color: raylib.Color) needs { raylib.RL, Lettering } {
+    let sheet = Lettering.paints().sheet
+    let here = point(0.0, 0.0)
+    let whole = raylib.Color { a: color.a, ..WHITE }
+    let box = rect(x - r * 0.95, y - r * 1.1, r * 1.9, r * 2.28)
+    blob(point(x, y + r * 0.98), r * 0.8, r * 0.18, tint(0x000000, 90))
+    raylib.RL.DrawLineEx(point(x, y - r), point(x, y + r), std.f32.max(r * 0.09, 1.0), tint(0x4a3520, color.a))
+    raylib.RL.DrawTexturePro(sheet, rect(256.0, 616.0, 160.0, 192.0), box, here, 0.0, color)
+    raylib.RL.DrawTexturePro(sheet, rect(432.0, 616.0, 160.0, 192.0), box, here, 0.0, whole)
+    let size = r * 1.05
+    raylib.RL.DrawTexturePro(sheet, icon_from(charge_of(u.stats)), rect(x - size / 2.0 + r * 0.05, y - size * 0.62 + r * 0.07, size, size), here, 0.0, tint(0x000000, color.a / 2))
+    raylib.RL.DrawTexturePro(sheet, icon_from(charge_of(u.stats)), rect(x - size / 2.0, y - size * 0.62, size, size), here, 0.0, tint(PAPER, color.a))
+}
+
+// ---- Maps ----
+
+/// Which symbol stands for a tile on parchment, if any.
+fn symbol_of(t: rules.Tile, seed: u32) -> Option<i32> {
+    match t.ground {
+        .Forest => .Some((chance(seed) * 2.99).to_i32())
+        .Hill => .Some(3 + (seed % 2).to_i32())
+        .Water => .Some(5)
+        .Ford => .Some(6)
+        .Marsh => .Some(7)
+        .Road => .Some(8)
+        .Bridge => .Some(9)
+        .Wall => .Some(10)
+        .LowWall => .Some(11)
+        .Rubble => .Some(12)
+        .Building => .Some(12 + t.floors)
+        .Shrine => .Some(16)
+        .Stumps => .Some(17)
+        .Rocks => .Some(20)
+        .Hedge => .Some(21)
+        .Crops => .Some(22)
+        .Crates | .Powder => .Some(23)
+        .Trench => .Some(24)
+        .Plain | .Stubble => .None
+    }
+}
+
+fn chart_from(n: i32) -> raylib.Rectangle { rect((1216 + n % 12 * 64 + 4).to_f32(), (1580 + n / 12 * 64 + 4).to_f32(), 56.0, 56.0) }
+
+/// Where the flags stand on the chart of a map, and the numbers of their places. The shrine that friends hold together
+/// shows for itself.
+fn flags_of(b: rules.Board) -> Vec<(rules.Spot, u64)> { if b.waves() > 0 { [] } else { [(b.starts[i].base, i) for i in 0..b.starts.len()] } }
+
+/// Draws a piece of the sheet, but only what lies inside `frame`. Lists cut with scissors already, so this cuts by hand.
+fn stamp_within(sheet: raylib.Texture, from: raylib.Rectangle, to: raylib.Rectangle, frame: raylib.Rectangle, color: raylib.Color) needs { raylib.RL } {
+    let (x0, y0) = (std.f32.max(to.x, frame.x), std.f32.max(to.y, frame.y))
+    let (x1, y1) = (std.f32.min(to.x + to.width, frame.x + frame.width), std.f32.min(to.y + to.height, frame.y + frame.height))
+    if x1 <= x0 || y1 <= y0 { return }
+    let (kx, ky) = (from.width / to.width, from.height / to.height)
+    raylib.RL.DrawTexturePro(sheet, rect(from.x + (x0 - to.x) * kx, from.y + (y0 - to.y) * ky, (x1 - x0) * kx, (y1 - y0) * ky), rect(x0, y0, x1 - x0, y1 - y0), point(0.0, 0.0), 0.0, color)
+}
+
+/// Where the flag of the base at `x`, `y` stands on a map drawn on `ground`, `k` to a tile. At the edge it moves inward
+/// until all of it, outline too, is on the map.
+fn flag_place(ground: raylib.Rectangle, x: i32, y: i32, k: f32, scale: f32) -> raylib.Rectangle {
+    let size = std.f32.max(k * 2.4, 15.0 * scale)
+    let px = std.f32.clamp(ground.x + (x.to_f32() + 0.5) * k - size * 0.28, ground.x + 1.0, std.f32.max(ground.x + ground.width - size - 1.0, ground.x + 1.0))
+    let py = std.f32.clamp(ground.y + (y.to_f32() + 0.9) * k - size, ground.y + 1.0, std.f32.max(ground.y + ground.height - size - 1.0, ground.y + 1.0))
+    rect(px, py, size, size)
+}
+
+/// The flags of a map before anybody knows who starts where: in the colours of the places for a room, where they stay,
+/// and all alike for whoever plays alone. With allies nobody is red, see `side_at`.
+fn flag_hues(friends: bool, allies: bool) -> Vec<u32> { if friends { [SIDES[if allies && n == RED { VIOLET } else { n }] for n in 0..SIDES.len()] } else { Vec.filled(SIDES.len(), GOLD) } }
+
+/// A board drawn as an old map, with the banners of the bases in the `hues` of their places. The area must be on parchment.
+fn chart(b: rules.Board, hues: Vec<u32>, a: Area) needs { raylib.RL, Lettering } {
+    let sheet = Lettering.paints().sheet
+    let whole = place(a)
+    let k = std.f32.min(whole.width / b.w.to_f32(), whole.height / b.h.to_f32())
+    let left = whole.x + (whole.width - k * b.w.to_f32()) / 2.0
+    let top = whole.y + (whole.height - k * b.h.to_f32()) / 2.0
+    let ground = rect(left, top, k * b.w.to_f32(), k * b.h.to_f32())
+    paint(ground, tint(0x7d8a4e, 70))
+    // First what lies flat, then what stands up and reaches over the tile behind.
+    for tall in [false, true] {
+        for y in 0..b.h {
+            for x in 0..b.w {
+                let t = b.tile(x, y)
+                let .Some(n) = symbol_of(t, (y * 97 + x).to_u32()) else { continue }
+                if tall == (t.ground is .Water | .Ford | .Marsh | .Road | .Bridge | .Wall | .Trench | .Crops) { continue }
+                let grow = if tall { if t.ground is .Shrine { 0.55 } else { 0.16 } } else { 0.0 }
+                // A house or a great tree is one symbol over all its tiles.
+                let whole = b.whole(x, y)
+                if whole.x != x || whole.y != y { continue }
+                stamp_within(sheet, chart_from(n), rect(left + (x.to_f32() - grow) * k, top + (y.to_f32() - grow) * k, k * (whole.w.to_f32() + 2.0 * grow), k * (whole.h.to_f32() + 2.0 * grow)), ground, WHITE)
+            }
+        }
+    }
+    let flag = rect(1604.0, 1648.0, 56.0, 56.0)
+    for (base, place) in flags_of(b) {
+        let to = flag_place(ground, base.x, base.y, k, Lettering.sheet().scale)
+        for d in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] { stamp_within(sheet, flag, rect(to.x + d.0, to.y + d.1, to.width, to.height), ground, rgb(SEPIA)) }
+        stamp_within(sheet, flag, to, ground, rgb(hues[place]))
+    }
+    raylib.RL.DrawRectangleLinesEx(ground, std.f32.max(Lettering.sheet().scale, 1.0), rgb(SEPIA))
+}
+
+// ---- Lists longer than their place ----
+
+/// How far a list is scrolled, in units, and whether its bar is being dragged.
+@derive(Copy)
+struct Scroll { y: f32 = 0.0, held: bool = false }
+
+/// Starts a list. What follows is drawn moved up by the number this returns, and cut off at the edges, until `unclip`.
+fn Scroll.clip(mut s: Scroll, a: Area, length: i32) -> i32 needs { raylib.RL, Lettering } {
+    let most = std.num.max(length - a.h, 0).to_f32()
+    let (mx, my) = mouse()
+    if a.has(mx, my) { s.y -= raylib.RL.GetMouseWheelMove() * 60.0 }
+    if most > 0.0 {
+        let bar = Area { x: a.x + a.w - 10, y: a.y + 2, w: 8, h: a.h - 4 }
+        let long = std.num.max(bar.h * a.h / length, 30)
+        if (Area { x: bar.x - 6, w: 18, ..bar }).has(mx, my) && clicked() { s.held = true }
+        if !raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT) { s.held = false }
+        if s.held { s.y = (my - bar.y - long / 2).to_f32() / (bar.h - long).to_f32() * most }
+        s.y = std.f32.clamp(s.y, 0.0, most)
+        fill(bar, tint(0x000000, 110))
+        fill(Area { y: bar.y + (s.y / most * (bar.h - long).to_f32()).to_i32(), h: long, ..bar }, rgb(if s.held || bar.inset(-5).has(mx, my) { GOLD } else { 0x8a7a62 }))
+    } else {
+        s.y = 0.0
+    }
+    let r = place(a)
+    scissor(r.x.to_i32(), r.y.to_i32(), r.width.to_i32(), r.height.to_i32())
+    Lettering.fence(.Some(a))
+    s.y.to_i32()
+}
+
+/// Makes sure a piece of the list from `top` to `low` shows.
+fn Scroll.show(mut s: Scroll, a: Area, top: i32, low: i32) {
+    if top.to_f32() < s.y { s.y = top.to_f32() }
+    if low.to_f32() > s.y + a.h.to_f32() { s.y = (low - a.h).to_f32() }
+}
+
+fn unclip() needs { raylib.RL, Lettering } {
+    unscissor()
+    Lettering.fence(.None)
+}
+
+test "a frame's sides are cut to length" {
+    assert pieces(100, 56) == [(0, 56, false), (56, 44, true)]
+    assert pieces(0, 56).is_empty()
+}
+
+test "on every map, in every mode and from every side, whoever plays alone is blue around their own flag" {
+    provide { std.sys.Host } {
+        let a = load()?
+        a.name = "Ada"
+        for n in 0..a.boards.len() {
+            a.choose_map(n)
+            let flags = flags_of(a.board())
+            for mode in a.board().modes.clone() {
+                a.goal = mode.goal
+                let sides = a.board().starts.len()
+                for (attacks, teams) in [(false, false), (true, false), (false, true)] {
+                    if attacks && !(a.goal is .Siege) || teams && (sides != 4 || a.goal is .Base | .Waves) { continue }
+                    a.attacks = attacks
+                    a.teams = teams
+                    // Chance decides who starts where.
+                    let mine: Set<u64> = Set.new()
+                    for _ in 0..6u64 {
+                        a.start_alone()
+                        let .Some(b) = std.mem.take(mut a.resumed) else { return assert false }
+                        let (seen, bases) = (Set<u64>.new(), b.bases())
+                        for p in 0..b.m.players.len() {
+                            assert seen.insert(b.side(p)) && b.side(p) < SIDES.len() && (b.side(p) == 0) == (p == b.me)
+                            // Everyone stands around the flag of their colour.
+                            if b.m.goal is .Waves { continue }
+                            let place = b.m.players[p].start
+                            assert bases.contains((flags[place].0, p, b.side(p))) && flags[place].1 == place && side_at(b.m, place, b.me) == b.side(p)
+                            for i in 0..b.m.squads.len() { if b.m.squads[i].owner == p && b.m.zone_of(b.m.squads[i].at) is .Some(z) { assert z == place } }
+                        }
+                        mine.insert(b.m.players[b.me].start)
+                        // The defenders of a keep hold it in the colour of its flag.
+                        if a.goal is .Siege { assert (flags[b.m.players[b.me].start].0 == b.m.keep()) == !attacks && b.team() == (if attacks { rules.ATTACKERS } else { rules.DEFENDERS }) }
+                        a.line.hang_up()
+                    }
+                    assert mine.len() == 1 || !(a.goal is .Siege)
+                }
+            }
+        }
+    }
+}
+
+test "among several people everyone sees the colours of the places" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("first-landing", std.sys.Fs.read_text("data/maps/first-landing.txt")?)?
+        for seed in 1..9u64 {
+            let setup = rules.Setup { goal: .Rout, armies: [[0], [0], [0], [0]], teams: [0, 1, 0, 1], seed, people: [0, 2] }
+            let m = rules.Match.new(board, book, setup)
+            for me in [0u64, 2] { for p in 0..4u64 { assert !lone(m, me) && SIDES[side_of(m, p, me)] == flag_hues(true, true)[m.players[p].start] && side_of(m, p, me) != RED } }
+            let alone = rules.Match.new(board, book, rules.Setup { people: [2], ..setup })
+            assert lone(alone, 2) && side_of(alone, 2, 2) == 0
+            let seen: Set<u64> = Set.new()
+            for p in 0..4u64 { assert seen.insert(side_of(alone, p, 2)) }
+        }
+    }
+}
+
+test "on every map the flags stay inside the frame, however small or wide it is drawn" {
+    provide { std.sys.Host } {
+        let a = load()?
+        let seen: u64 = 0
+        for b in a.boards {
+            for (scale, wide, high) in [(1.0f32, 66.0f32, 66.0f32), (2.0, 132.0, 132.0), (1.0, 300.0, 120.0), (1.0, 640.0, 480.0), (3.0, 1500.0, 900.0)] {
+                let k = std.f32.min(wide / b.w.to_f32(), high / b.h.to_f32())
+                let ground = rect(7.0, 5.0, k * b.w.to_f32(), k * b.h.to_f32())
+                for (base, _) in flags_of(b) {
+                    let f = flag_place(ground, base.x, base.y, k, scale)
+                    assert f.x >= ground.x + 1.0 && f.y >= ground.y + 1.0
+                    assert f.x + f.width <= ground.x + ground.width - 0.99 && f.y + f.height <= ground.y + ground.height - 0.99
+                    seen += 1
+                }
+            }
+        }
+        assert seen > 0
+    }
+}

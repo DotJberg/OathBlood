@@ -1,0 +1,48 @@
+namespace relay
+
+test "the first start makes a password and a key, and later ones keep them" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let s = load("/home/me/state/blood-server")?
+        assert s.password.len() == 12 && s.key.len() == 64 && s.reach is .Home && s.port == 47400
+        assert load("/home/me/state/blood-server")? == s
+        // The owner chooses, and what is left empty is made anew.
+        let file = "/home/me/state/blood-server/$FILE"
+        std.sys.Fs.write(file, std.bytes.of_str("password my-own-password\r\nreach open\r\naddress blood.example\n"))?
+        let mine = load("/home/me/state/blood-server")?
+        assert mine.password == "my-own-password" && mine.reach is .Open && mine.address == "blood.example" && mine.key.len() == 64 && mine.key != s.key
+        assert load("/home/me/state/blood-server")? == mine
+        std.sys.Fs.write(file, std.bytes.of_str("password short\n"))?
+        let why = try { let _ = load("/home/me/state/blood-server")?; "" } catch { Trouble { why } => why, _ => ? }
+        assert s.set("password", "größtes-geheimnis") is .Some(_) && s.set("password", "tab\tin-between") is .Some(_)
+        assert why.contains("at least 12") && std.sys.Fs.read_text(file)? == "password short\n"
+    }
+}
+
+test "settings are checked, and secrets don't belong behind the program's name" {
+    let s = Settings { password: "a password", key: "k" }
+    assert s.take(["--reach", "tunnel", "--idle-stop", "60", "--port", "5000"]) is .None
+    assert s.reach is .Tunnel && s.idle_stop == 60 && s.port == 5000
+    let wrong: Vec<Vec<str>> = [["--password", "my-own-password"], ["--key", "k"], ["--reach"], ["reach", "open"], ["--reach", "all"], ["--port", "0"], ["--port", "70000"], ["--address", "a b"], ["--address", "a/b"], ["--color", "red"]]
+    for bad in wrong {
+        assert s.take(bad) is .Some(_)
+    }
+    assert s.set("address", "203.0.113.5:5000") is .None && s.set("address", "") is .None
+}
+
+test "a folder where others can write is no place for the password" {
+    // Windows has no such modes, and `load` doesn't look for them there.
+    if std.os.target() is .Windows { return }
+    provide { std.os.Libc, std.sys.Host } {
+        let base = std.r#test.TempDir.with_prefix("server")?.keep()
+        std.sys.Fs.create_dir_mode("$base/mine", 0o700)?
+        std.sys.Fs.create_dir_mode("$base/ours", 0o700)?
+        let ours = std.os.into_raw(std.sys.Fs.open("$base/ours", .Read)?)
+        std.os.fchmod(ours, 0o777)?
+        std.sys.Fs.close_quiet(std.os.from_raw(ours))
+        std.sys.Fs.symlink("$base/mine", "$base/link")?
+        assert load("$base/mine")? == load("$base/link")?
+        let why = try { let _ = load("$base/ours")?; "" } catch { Trouble { why } => why, _ => ? }
+        assert why.contains("chmod 700") && !std.sys.Fs.exists("$base/ours/$FILE")?
+        std.sys.Fs.remove_tree(base)?
+    }
+}

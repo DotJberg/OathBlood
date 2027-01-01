@@ -1,0 +1,330 @@
+namespace online
+
+// A server with its own way in, over real sockets: who gets in, and what others on the way can do.
+
+/// The address of this computer, as if it had been looked up.
+layer Guide.Here: Guide {
+    fn ask(host: str) -> () {}
+    fn answer() -> Option<Place> { .Some(Place { host: "blood.test", hosts: ["127.0.0.1"] }) }
+}
+
+/// Everyone calls from this computer, or from far away.
+layer Callers.Near: Callers {
+    fn address(socket: std.os.Fd) -> u32 { 0xc0a80105 }
+    fn narrow(door: i32) -> () {}
+}
+layer Callers.Tunnel: Callers {
+    fn address(socket: std.os.Fd) -> u32 { 0x7f000001 }
+    fn narrow(door: i32) -> () {}
+}
+layer Callers.Outside: Callers {
+    fn address(socket: std.os.Fd) -> u32 { 0x08080808 }
+    fn narrow(door: i32) -> () {}
+}
+
+/// One game's line to the server: the wire and what carries it.
+linear struct Phone { wire: Wire, up: Uplink, line: str }
+
+fn Phone.call(line: str, call: Call, now: u64) -> Phone needs { std.sys.Net } { Phone { wire: call.wire(line, now), up: Uplink.new(), line: line.clone() } }
+
+fn Phone.pump(move p: Phone, now: u64) -> Phone needs { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    let Phone { wire, up, line } = move p
+    let next = up.pump(mut wire, line, now)
+    wire.pump(now)
+    Phone { wire, up: next, line }
+}
+
+fn Phone.close(move p: Phone) needs { std.sys.Net } {
+    let Phone { up, .. } = move p
+    up.close()
+}
+
+bundle Street = { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Fs, Callers }
+
+/// Lets a server and one caller talk until the caller hears something or is cut off.
+fn talk(mut g: Gate, mut r: Relay, move p: Phone, now: u64) -> (Phone, str) needs { Street } {
+    let phone = move p
+    for _ in 0..20_000u64 {
+        phone = phone.pump(now)
+        g.pump(mut r, now)
+        r.pump(now)
+        g.pump(mut r, now)
+        if phone.wire.next() is .Some(text) { return (phone, text) }
+        if !phone.wire.open { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+    }
+    let why = phone.wire.why.clone()
+    (phone, why)
+}
+
+/// What one caller hears first.
+fn hear(mut g: Gate, mut r: Relay, line: str, call: Call, now: u64) -> str needs { Street } {
+    let (phone, text) = talk(mut g, mut r, Phone.call(line, call, now), now)
+    phone.close()
+    text
+}
+
+/// Looks until so many have called, however slow the sockets are.
+fn knocked(mut g: Gate, mut r: Relay, calls: u32, now: u64) needs { Street } {
+    for _ in 0..5000u64 {
+        g.pump(mut r, now)
+        r.pump(now)
+        for n in g.calls.values() { if n >= calls { return } }
+        std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+    }
+    assert false
+}
+
+test "a server's address says where it is and what to expect there" {
+    let mark = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+    assert Address.of("Blood.test:1  my word ") == Address { host: "blood.test", port: 1, mark: "", word: "my word" }
+    assert Address.of("a.ts.net") == Address { host: "a.ts.net", port: 443, mark: "", word: "" }
+    assert Address.of("1.2.3.4/${std.text.lower(mark)} w") == Address { host: "1.2.3.4", port: GATE_PORT, mark: mark.clone(), word: "w" }
+    assert Address.of("1.2.3.4:x/$mark w").port == 0
+    assert address_problem("a.ts.net") is .None && address_problem("1.2.3.4:5/$mark") is .None && address_problem("localhost:47400") is .None
+    assert address_problem("1.2.3.4") == .Some(NO_MARK) && address_problem("1.2.3.4/ABC") == .Some(NO_MARK) && address_problem("a.b/${mark[1..]}0") == .Some(NO_MARK)
+    assert address_problem("") is .Some(_) && address_problem("a:99999") is .Some(_) && address_problem("a b") is .Some(_)
+    for a in [0x7f000001u32, 0x0a010203, 0xac100001, 0xac1fffff, 0xc0a80105, 0xa9fe0101] { assert at_home(a) }
+    for a in [0x08080808u32, 0xac200001, 0xac0f0001, 0xc0a90001, 0x64400001, 0] { assert !at_home(a) }
+}
+
+test "the right line gets in, a wrong password or none doesn't, and another server is left alone" {
+    provide { std.sys.Host, Guide.Here, Callers.Near } {
+        let now = std.sys.Clock.now()
+        let key = new_key()?
+        let g = Gate.open(std.sys.SocketAddr.localhost(0), key, false, now)?
+        defer g.close()
+        let r = Relay.new("", "open sesame", now)
+        let place = "blood.test:${g.port}"
+        assert hear(mut g, mut r, "$place/${g.mark} open sesame", .Host, now).starts_with("0 ")
+        assert hear(mut g, mut r, "$place/${g.mark} open sesamo", .Host, now).contains(WRONG_WORD)
+        assert hear(mut g, mut r, "$place/${g.mark}", .Host, now).contains(WRONG_WORD)
+        // Without the mark, or with another one, the caller hangs up and the server never hears the password.
+        let heard = r.next
+        assert hear(mut g, mut r, "$place open sesame", .Host, now) == NO_MARK
+        assert hear(mut g, mut r, "$place/${"A".repeat(24)} open sesame", .Host, now) == STRANGER
+        assert r.next == heard + 2 && r.wrongs.len() == 2
+        // The mark stays the same when the server starts again.
+        let again = Gate.open(std.sys.SocketAddr.localhost(0), key, false, now)?
+        assert again.mark == g.mark && again.greeting.view_of() != g.greeting.view_of()
+        again.close()
+    }
+}
+
+test "callers from outside only get in once the owner opens the server" {
+    provide { std.sys.Host, Guide.Here, Callers.Outside } {
+        let now = std.sys.Clock.now()
+        for open in [false, true] {
+            let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, open, now)?
+            let r = Relay.new("", "open sesame", now)
+            let text = hear(mut g, mut r, "blood.test:${g.port}/${g.mark} open sesame", .Host, now)
+            assert if open { text.starts_with("0 ") } else { text == SILENT && r.next == 1 }
+            g.close()
+        }
+    }
+}
+
+test "after ten wrong passwords an address has to wait, even with the right one" {
+    provide { std.sys.Host, Guide.Here, Callers.Near } {
+        let now = std.sys.Clock.now()
+        let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
+        defer g.close()
+        let r = Relay.new("", "open sesame", now)
+        let line = "blood.test:${g.port}/${g.mark}"
+        for n in 0..WRONGS { assert hear(mut g, mut r, "$line word$n", .Host, now).contains(WRONG_WORD) }
+        assert hear(mut g, mut r, "$line open sesame", .Host, now).contains(TOO_OFTEN)
+        assert hear(mut g, mut r, "$line open sesame", .Host, now + WRONGS_FOR).starts_with("0 ")
+    }
+}
+
+test "after ten invites that fit no room an address has to wait, even with the right one" {
+    provide { std.sys.Host, Guide.Here, Callers.Near } {
+        let now = std.sys.Clock.now()
+        let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
+        defer g.close()
+        let r = Relay.new("", "open sesame", now)
+        // A relay that has just started doesn't count codes it doesn't know: they may be from before.
+        r.lenient = 0
+        let line = "blood.test:${g.port}/${g.mark}"
+        let (host, said) = talk(mut g, mut r, Phone.call("$line open sesame", .Host, now), now)
+        let (code, pass) = (said.split(" ")[1].clone(), pass_of(said.split(" ")[2]))
+        let wrong = std.json.encode(News.Refused { why: NO_ROOM })
+        for n in 0..WRONGS { assert hear(mut g, mut r, line, if n % 2 == 0 { .Join { code: code.clone(), pass: "${pass[1..]}A" } } else { .Join { code: "ABC-DEF", pass: pass.clone() } }, now) == wrong }
+        assert hear(mut g, mut r, line, .Join { code: code.clone(), pass: pass.clone() }, now).contains(TOO_OFTEN)
+        // Ten minutes later it is heard again. By then the host's line has gone silent, which is all it says.
+        assert hear(mut g, mut r, line, .Join { code: code.clone(), pass: pass.clone() }, now + WRONGS_FOR).contains(HOST_AWAY)
+        host.close()
+    }
+}
+
+test "a stranger in a tunnel can't lock out the others" {
+    provide { std.sys.Host, Guide.Here, Callers.Tunnel } {
+        let now = std.sys.Clock.now()
+        let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
+        defer g.close()
+        let r = Relay.new("", "open sesame", now)
+        let line = "blood.test:${g.port}/${g.mark}"
+        for n in 0..WRONGS { assert hear(mut g, mut r, "$line word$n", .Host, now).contains(WRONG_WORD) }
+        assert hear(mut g, mut r, "$line open sesame", .Host, now).starts_with("0 ")
+    }
+}
+
+test "nobody who listens in hears the password, or gets in by saying the same again" {
+    provide { std.sys.Host, Guide.Here, Callers.Near } {
+        let now = std.sys.Clock.now()
+        let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
+        defer g.close()
+        let r = Relay.new("", "opensesame", now)
+        // Someone on the way, who writes down everything the caller says and passes it on.
+        let way = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.Net.close_quiet(move way)
+        std.sys.Net.set_nonblocking(way, true)?
+        let there = std.sys.Net.local_port(way)?
+        let near: i32 = -1
+        let far = Wire.dial(std.sys.SocketAddr.localhost(g.port), now)?
+        let phone = Phone.call("blood.test:$there/${g.mark} opensesame", .Host, now)
+        let (from_caller, to_caller, tape) = (std.bytes.Bytes.new(), std.bytes.Bytes.new(), std.bytes.Bytes.new())
+        let answer = ""
+        for _ in 0..20_000u64 {
+            phone = phone.pump(now)
+            if near < 0 { if (try std.sys.Net.accept_nonblocking(way)) is .Ok(fd) { near = std.os.into_raw(move fd) } }
+            if near >= 0 {
+                let _ = trade(near, mut from_caller, mut to_caller, LONGEST)
+                tape.push_bytes(from_caller.view_of())
+                let _ = trade(far.socket, mut to_caller, mut from_caller, LONGEST)
+            }
+            g.pump(mut r, now)
+            r.pump(now)
+            g.pump(mut r, now)
+            if phone.wire.next() is .Some(text) { answer = text; break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+        }
+        assert answer.starts_with("0 ") && r.rooms.len() == 1
+        phone.close()
+        let heard = std.enc.hex_str(tape.view_of())
+        assert tape.len() > 200 && !heard.contains(std.enc.hex_str(std.bytes.of_str("opensesame").view_of()))
+        // The same bytes once more, all at once.
+        let thief = Wire.dial(std.sys.SocketAddr.localhost(g.port), now)?
+        let caller = thief.socket
+        let (got, open) = (std.bytes.Bytes.new(), true)
+        for _ in 0..5000u64 {
+            open = trade(caller, mut got, mut tape, LONGEST)
+            g.pump(mut r, now)
+            r.pump(now)
+            g.pump(mut r, now)
+            if !open { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 500_000 })
+        }
+        assert !open && r.rooms.len() == 1
+        thief.close()
+        far.close()
+        std.sys.Net.close_quiet(std.os.from_raw(near))
+    }
+}
+
+test "a stranger who floods the way in gets twelve lines, and noise costs the line" {
+    provide { std.sys.Host, Guide.Here, Callers.Near } {
+        let now = std.sys.Clock.now()
+        let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, true, now)?
+        defer g.close()
+        let r = Relay.new("", "opensesame", now)
+        let port = g.port
+        let crowd = [Wire.dial(std.sys.SocketAddr.localhost(port), now)? for _ in 0..60u64]
+        knocked(mut g, mut r, 60, now)
+        assert r.callers.len() == LINES_EACH && g.doors.len() == LINES_EACH
+        // The last ones are in, because those who had said nothing for longer made room.
+        assert r.callers[0].id > LINES_EACH
+        // They say nothing sensible, and much of it.
+        for c in mut crowd { c.outbox.push_str(letters(300_000)) }
+        for _ in 0..5000u64 {
+            if r.callers.is_empty() && g.doors.len() == 0 { break }
+            for c in mut crowd { c.trade(now) }
+            g.pump(mut r, now)
+            for d in g.doors { assert d.rx.len() <= FEW }
+            r.pump(now)
+            std.sys.Clock.sleep(std.time.Duration { ns: 500_000 })
+        }
+        assert r.callers.is_empty() && g.doors.len() == 0
+        for c in mut crowd { c.close() }
+        // Silent ones have to go too.
+        let quiet = Wire.dial(std.sys.SocketAddr.localhost(port), now)?
+        knocked(mut g, mut r, 61, now)
+        assert r.callers.len() == 1
+        r.pump(now + HUSH + 1)
+        g.pump(mut r, now + HUSH + 1)
+        g.pump(mut r, now + HUSH + PARTING + 2)
+        assert r.callers.is_empty() && g.doors.len() == 0
+        quiet.close()
+        // An address that calls all the time isn't greeted any more, until the next minute.
+        for n in 61..CALLS_EACH {
+            let c = Wire.dial(std.sys.SocketAddr.localhost(port), now)?
+            knocked(mut g, mut r, n + 1, now)
+            c.close()
+        }
+        let line = "blood.test:$port/${g.mark} opensesame"
+        assert hear(mut g, mut r, line, .Host, now) == SILENT
+        assert hear(mut g, mut r, line, .Host, now + 61 * SECOND).starts_with("0 ")
+    }
+}
+
+test "silent lines don't keep out the others in the house, but nobody who plays has to go" {
+    provide { std.sys.Host, Guide.Here, Callers.Near } {
+        let now = std.sys.Clock.now()
+        let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, true, now)?
+        defer g.close()
+        let r = Relay.new("", "opensesame", now)
+        let port = g.port
+        let crowd = [Wire.dial(std.sys.SocketAddr.localhost(port), now)? for _ in 0..LINES_EACH]
+        knocked(mut g, mut r, LINES_EACH.to_u32(), now)
+        assert hear(mut g, mut r, "blood.test:$port/${g.mark} opensesame", .Host, now).starts_with("0 ")
+        // Once all of them are in a lobby, the next one has to wait.
+        for _ in 0..200u64 {
+            g.pump(mut r, now)
+            r.pump(now)
+            if r.callers.len() < LINES_EACH && g.doors.len() < LINES_EACH { break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 500_000 })
+        }
+        crowd.push(Wire.dial(std.sys.SocketAddr.localhost(port), now)?)
+        knocked(mut g, mut r, LINES_EACH.to_u32() + 2, now)
+        assert r.callers.len() == LINES_EACH
+        let ids = [c.id for c in r.callers]
+        for c in mut r.callers { c.code = "PLAYING"; c.host = true }
+        crowd.push(Wire.dial(std.sys.SocketAddr.localhost(port), now)?)
+        knocked(mut g, mut r, LINES_EACH.to_u32() + 3, now)
+        assert [c.id for c in r.callers] == ids
+        for c in mut crowd { c.close() }
+    }
+}
+
+test "long messages pass a server's own way in, both ways" {
+    provide { std.sys.Host, Guide.Here, Callers.Near } {
+        let now = std.sys.Clock.now()
+        let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
+        defer g.close()
+        let r = Relay.new("", "opensesame", now)
+        let line = "blood.test:${g.port}/${g.mark} opensesame"
+        let (host, first) = talk(mut g, mut r, Phone.call(line, .Host, now), now)
+        let guest = Phone.call(line, .Join { code: first.split(" ")[1].clone(), pass: pass_of(first.split(" ")[2]) }, now)
+        guest.wire.put(letters(150_000))
+        let sent = false
+        let came = ""
+        let back = ""
+        for _ in 0..20_000u64 {
+            guest = guest.pump(now)
+            host = host.pump(now)
+            g.pump(mut r, now)
+            r.pump(now)
+            g.pump(mut r, now)
+            if host.wire.next() is .Some(text) {
+                came = text.clone()
+                if !sent { host.wire.put("${text.split(" ")[0]} ${letters(900_000)}") }
+                sent = true
+            }
+            if guest.wire.next() is .Some(text) { back = text; break }
+            std.sys.Clock.sleep(std.time.Duration { ns: 200_000 })
+        }
+        assert came.ends_with(letters(150_000)) && back == letters(900_000)
+        guest.close()
+        host.close()
+    }
+}

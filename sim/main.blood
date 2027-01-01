@@ -1,0 +1,435 @@
+namespace sim
+
+/// Plays many matches between computer players, without graphics, and reports what wins.
+@derive(cli.Command)
+pub struct Options {
+    @cli.Command(positional: true, help: "Map name, such as crossroads")
+    map: str
+    @cli.Command(short: "n", help: "Matches to play", default: "1000")
+    games: u64
+    @cli.Command(short: "p", help: "Points per army. 0 uses what the map recommends", default: "0")
+    points: i32
+    @cli.Command(short: "g", help: "rout, base, shrines, siege or waves", default: "shrines")
+    goal: str
+    @cli.Command(short: "a", help: "mixed: any units. faction: one faction per army. hard: what a hard computer player brings, from three factions", default: "mixed")
+    armies: str
+    @cli.Command(short: "l", help: "How well the computer plays: easy, normal or hard", default: "normal")
+    level: str
+    @cli.Command(help: "Every other player plays at this level instead", default: "")
+    rival: str
+    @cli.Command(help: "Turns a hard player tries out before it plays one. 0 for as many as in the game", default: "0")
+    trials: i32
+    @cli.Command(help: "Write a line for every army to this file, for fitting prices", default: "")
+    csv: str
+    @cli.Command(help: "Give each army up to this many percent more or fewer points, for fitting prices", default: "0")
+    spread: u64
+    @cli.Command(help: "Every second army has one of these squads, separated by commas, to measure only them", default: "")
+    with: str
+    @cli.Command(help: "Every other player has this extra, counted from 0 as in the rules, and that many points fewer for squads. -1 for none", default: "-1")
+    extra: i32
+    @cli.Command(help: "Rounds the keep must hold in a siege. 0 uses the map's", default: "0")
+    rounds: i32
+    @cli.Command(help: "Every other player has no blood oath, to see what an oath is worth. Needs one faction per army")
+    trial: bool
+    @cli.Command(help: "Every other player chooses an oath. late: when the bowl is full. any: one it may have, by chance. Or factions, separated by commas: the first of them it may have", default: "")
+    oath: str
+    @cli.Command(help: "How strong the waves are and how well they fight: easy, normal or hard", default: "normal")
+    horde: str
+    @cli.Command(help: "All waves together, in percent of what the friends bring. 0 goes by how strong they are", default: "0")
+    size: i32
+    @cli.Command(help: "Two teams of two on a four-player map")
+    teams: bool
+    @cli.Command(help: "Everybody brings the same army, and every two matches are the same but for who plays at which level")
+    mirror: bool
+    @cli.Command(help: "What every other player knows about houses and hiding, as the sum of rules.WALLS and the others. -1 for everything", default: "-1")
+    knows: i32
+    @cli.Command(help: "Same seed, same matches", default: "1")
+    seed: u64
+}
+
+pub struct BadOption { pub why: str }
+
+/// A person needs about this long to give one squad its order.
+const SECONDS_PER_ORDER: u64 = 10
+
+/// One army's match: what it brought, where it stood and how it did.
+struct Side { army: Vec<u64>, start: u64, team: u64, sworn: bool, oath: u64, kite: Kite }
+
+/// Attacks from two tiles or farther, how often the squad then walked away from the nearest enemy, and how often
+/// nobody could reach it there on the next turn, seen or not.
+@derive(Copy)
+struct Kite { shots: u64 = 0, backs: u64 = 0, clear: u64 = 0 }
+
+/// Where squads stood when their turns ended: all of them, those in a house, those upstairs, and those in a house who
+/// could shoot at an enemy from there.
+@derive(Copy)
+struct Stand { squads: u64 = 0, indoors: u64 = 0, upstairs: u64 = 0, aimed: u64 = 0 }
+
+fn Stand.count(mut t: Stand, m: rules.Match, p: u64) {
+    for i in 0..m.squads.len() {
+        let s = m.squads[i]
+        if s.owner != p || s.hp == 0 { continue }
+        let u = m.stats[s.kind]
+        t.squads += 1
+        if !(m.board.tile(s.at.x, s.at.y).ground is .Building) { continue }
+        t.indoors += 1
+        if s.at.floor > 0 { t.upstairs += 1 }
+        if u.far > 1 && u.attack != rules.SIEGE && m.squads.find_index({ e => e.hp > 0 && m.players[e.owner].team != m.team_of(i) && m.can_hit(u, s.at, e.at, m.stats[e.kind].class) }) is .Some(_) { t.aimed += 1 }
+    }
+}
+
+struct Played {
+    /// By level: first whoever plays at `level`, then at `rival`.
+    stands: Vec<Stand>
+    sides: Vec<Side>
+    winner: Option<u64>
+    rounds: i32
+    orders: u64
+    timed_out: bool
+    /// What each team has left, in percent.
+    left: Vec<i32>
+    /// Points of enemy army each unit type destroyed, by position in the book.
+    dealt: Vec<i64>
+}
+
+struct Plan { board: rules.Board, book: rules.Book, goal: rules.Goal, points: i32, one_faction: bool, hard: bool, oath: str, with: Vec<u64>, spread: u64, teams: bool, level: rules.Level, rival: rules.Level, horde: rules.Level, size: i32, trials: i32, extra: i32, trial: bool, mirror: bool, knows: i32, seed: u64 }
+
+/// What stands in the extras of an army that chooses its oath.
+fn choice(plan: Plan, army: Vec<u64>, luck: u64) -> u32 {
+    if plan.oath.is_empty() { return 0 }
+    if plan.oath == "late" { return rules.LATE }
+    let may = rules.oaths_of(plan.book, army)
+    if may.is_empty() { return 0 }
+    if plan.oath == "any" { return rules.chose(0, .Some(may[luck % may.len()])) }
+    for f in plan.oath.split(",") { if may.find({ o => rules.OATHS[o].people == f }) is .Some(o) { return rules.chose(0, .Some(o)) } }
+    0
+}
+
+fn play(plan: Plan, game: u64) -> Played fails { rules.Illegal } {
+    let rng = std.rand.seeded(std.rand.splitmix_word(plan.seed, if plan.mirror { game / 2 } else { game }))
+    let players = plan.board.starts.len()
+    let names = rules.factions(plan.book)
+    rng.shuffle(mut names)
+    let armies: Vec<Vec<u64>> = []
+    let teams: Vec<u64> = []
+    for p in 0..players {
+        let faction: Option<str> = if plan.one_faction { .Some(names[p % names.len()].clone()) } else { .None }
+        let share = 100 - plan.spread + rng.below(2 * plan.spread + 1)
+        let points = plan.points * share.to_i32() / 100
+        if plan.extra >= 0 && (p + game) % 2 == 0 { points -= rules.EXTRAS[plan.extra.to_u64()].cost }
+        // Not in every army, or nobody could tell when all of these squads are too cheap.
+        let army: Vec<u64> = if plan.with.is_empty() || rng.below(2) == 0 { [] } else { [plan.with[rng.below(plan.with.len())]] }
+        for u in army { points -= plan.book.units[u].stats.cost }
+        // The squad that is already in counts for how many of a kind there may be.
+        let more = if plan.hard && army.is_empty() { rules.rival_army(mut rng, plan.book, plan.board, plan.goal, points, .Hard) } else if army.is_empty() { rules.draft(mut rng, plan.book, faction, points) } else {
+            rules.draft_from(mut rng, plan.book, [std.num.max(plan.book.units[u].stats.most().to_i32() - rules.alike(plan.book, army, u).to_i32(), 0).to_u64() for u in 0..plan.book.units.len()], points)
+        }
+        for u in more { army.push(u) }
+        armies.push(if plan.mirror && p > 0 { armies[0].clone() } else { army })
+        // Whoever attacks a keep goes first.
+        teams.push(if plan.goal is .Waves { rules.DEFENDERS } else if plan.goal is .Siege { 1 - p % 2 } else if plan.teams { p % 2 } else { p })
+    }
+    let waves: Vec<u64> = []
+    if plan.goal is .Waves {
+        let (army, sizes) = rules.horde(mut rng, plan.book, plan.board.waves(), plan.points * players.to_i32() * plan.size / 100)
+        armies.push(army)
+        teams.push(rules.ATTACKERS)
+        waves = sizes
+    }
+    let luck = if plan.oath == "any" { rng.next() } else { 0 }
+    let m = rules.Match.new(plan.board, plan.book, rules.Setup { goal: plan.goal, armies: armies.clone(), teams, seed: rng.next(), extras: [(if plan.extra >= 0 && (p + game) % 2 == 0 { 1u32 << plan.extra.to_u32() } else { 0 }) + if (p + game) % 2 == 0 { choice(plan, armies[p], luck) } else { 0 } for p in 0..players], waves })
+    // The players have their goes in the order of their numbers, so a player's number is its place in the first round.
+    // Armies and starts are by chance, so nothing is lost.
+    m.order = [p for p in 0..armies.len()]
+    m.turn = 0
+    if plan.trial { for p in 0..players { if (p + game) % 2 == 1 { m.players[p].people = rules.NO_OATH } } }
+    let bots = [rules.Bot.new(m, rng.next(), if m.horde(p) { plan.horde } else if (p + game) % 2 == 0 { plan.level } else { plan.rival }) for p in 0..armies.len()]
+    if plan.knows >= 0 { for p in 0..bots.len() { if (p + game) % 2 == 1 { bots[p].knows = bots[p].knows & plan.knows.to_u32() } } }
+    if plan.trials > 0 { for p in 0..bots.len() { if bots[p].trials > 0 { bots[p].trials = plan.trials } } }
+    let dealt: Vec<i64> = Vec.filled(plan.book.units.len(), 0)
+    let orders: u64 = 0
+    let kites: Vec<Kite> = Vec.filled(armies.len(), Kite {})
+    let stands: Vec<Stand> = [Stand {}, Stand {}]
+    while !m.over {
+        let p = m.turn
+        let squads = m.squads.clone()
+        let round = m.round
+        bots[p].play(mut m)?
+        if !m.horde(p) { orders += 1 }
+        // Where its squads stand when the last of them has had its go.
+        if !m.horde(p) && m.chosen is .None && (m.round != round || !m.has_go(p)) { stands[(p + game) % 2].count(m, p) }
+        if m.orders[m.orders.len() - 1] is .Act { squad, to, target, .. } {
+            let u = m.stats[m.squads[squad].kind]
+            let was = squads[squad]
+            if target is .Some(.Squad(d)) && u.attack != rules.SIEGE && to.steps_to(squads[d].at) > 1 { kites[p].shots += 1 }
+            if was.struck && u.far > 1 && gap(m, squad, m.squads[squad].at) > gap(m, squad, was.at) {
+                kites[p].backs += 1
+                if out_of_reach(m, squad) { kites[p].clear += 1 }
+            }
+        }
+        for e in m.events {
+            if e is .Hit { by, squad, damage, .. } {
+                let v = m.stats[m.squads[squad].kind]
+                let points = (v.cost * damage).to_i64() * 100 / v.hp.to_i64()
+                dealt[m.squads[by].kind] += if m.team_of(by) == m.team_of(squad) { -points } else { points }
+            }
+        }
+        m.events.clear()
+    }
+    let last = m.last_round()
+    let brought: Vec<i32> = Vec.filled(m.score.len(), 0)
+    for p in m.players { brought[p.team] += p.brought }
+    let left = [100 * m.standing(t) / std.num.max(brought[t], 1) for t in 0..brought.len()]
+    let sides = [Side { army: armies[p].clone(), start: m.players[p].start, team: m.players[p].team, sworn: m.players[p].sworn, oath: m.players[p].people, kite: kites[p] } for p in 0..armies.len()]
+    Played { stands, sides, winner: m.winner, rounds: m.round, orders, timed_out: m.round == last, left, dealt }
+}
+
+/// Tiles from a place to the nearest enemy of a squad.
+fn gap(m: rules.Match, i: u64, at: rules.Spot) -> i32 {
+    let near: i32 = 999
+    for e in m.squads { if e.hp > 0 && m.players[e.owner].team != m.team_of(i) { near = std.num.min(near, at.steps_to(e.at)) } }
+    near
+}
+
+fn out_of_reach(m: rules.Match, i: u64) -> bool {
+    m.squads.find_index({ e => e.hp > 0 && m.players[e.owner].team != m.team_of(i) && m.squads[i].at.steps_to(e.at) <= m.stats[e.kind].moves + m.stats[e.kind].far }) is .None
+}
+
+/// Wins out of matches for one thing being compared, such as a start position.
+@derive(Copy)
+struct Tally { won: u64 = 0, played: u64 = 0 }
+
+fn Tally.add(mut t: Tally, won: bool, times: u64) {
+    t.played += times
+    if won { t.won += times }
+}
+
+fn Tally.rate(t: Tally) -> f64 { if t.played == 0 { 0.0 } else { t.won.to_f64() * 100.0 / t.played.to_f64() } }
+
+/// How far a rate can be from the truth by chance, in percent points (two standard errors).
+fn Tally.noise(t: Tally) -> f64 {
+    let p = t.rate() / 100.0
+    if t.played == 0 { 100.0 } else { 200.0 * (p * (1.0 - p) / t.played.to_f64()).sqrt() }
+}
+
+fn Tally.verdict(t: Tally, fair: f64) -> str {
+    let off = t.rate() - fair
+    if off.abs() < std.num.max(t.noise() * 1.5, 2.0) { "ok" } else if off > 0.0 { "TOO STRONG" } else { "TOO WEAK" }
+}
+
+fn fixed(x: f64, digits: u64) -> str { std.text.fmt_f64_fixed(x, digits) }
+
+fn pad(s: str, width: u64) -> str {
+    let out = s.clone()
+    while out.len() < width { out.push(" ") }
+    out
+}
+
+fn line(name: str, t: Tally, fair: f64) -> str {
+    "  ${pad(name, 16)} ${pad("${fixed(t.rate(), 1)}%", 7)} +-${pad(fixed(t.noise(), 1), 5)} ${t.verdict(fair)}\n"
+}
+
+/// How friends did against the waves, and which people helped most.
+fn report_waves(plan: Plan, games: Vec<Played>, seconds: f64) -> str {
+    let n = games.len().to_f64()
+    let held = Tally {}
+    let rounds: u64 = 0
+    let orders: u64 = 0
+    let late: u64 = 0
+    let left: Vec<i64> = [0, 0]
+    let fell: Vec<u64> = Vec.filled((plan.board.wave_rounds() + 1).to_u64(), 0)
+    let names = rules.factions(plan.book)
+    let faction: Vec<Tally> = Vec.filled(names.len(), Tally {})
+    for g in games {
+        let won = g.winner == .Some(rules.DEFENDERS)
+        held.add(won, 1)
+        rounds += g.rounds.to_u64()
+        orders += g.orders
+        if g.timed_out && won { late += 1 }
+        for t in 0..2u64 { left[t] += g.left[t].to_i64() }
+        if !won { fell[g.rounds.to_u64()] += 1 }
+        if !plan.one_faction { continue }
+        for f in 0..names.len() {
+            if g.sides.find_index({ s => names[f] == plan.book.units[s.army[0]].faction && s.team == rules.DEFENDERS }) is .Some(_) { faction[f].add(won, 1) }
+        }
+    }
+    let out = "${plan.board.name}: ${games.len()} matches in ${fixed(seconds, 1)} s, ${plan.points} points, ${plan.board.starts.len()} friends against ${plan.board.waves()} waves\n"
+    out.push("  the shrine held in ${fixed(held.rate(), 1)}% +-${fixed(held.noise(), 1)}, in ${fixed(late.to_f64() * 100.0 / n, 1)}% only because the rounds ran out\n")
+    out.push("  at the end the friends had ${fixed(left[0].to_f64() / n, 0)}% left and the horde ${fixed(left[1].to_f64() / n, 0)}%\n")
+    out.push("  ${fixed(rounds.to_f64() / n, 1)} rounds, about ${fixed(orders.to_f64() / n * SECONDS_PER_ORDER.to_f64() / 60.0, 0)} minutes at $SECONDS_PER_ORDER seconds per order\n  Rounds it fell in:")
+    for r in 0..fell.len() { if fell[r] > 0 { out.push(" $r:${fell[r]}") } }
+    out.push("\n")
+    if plan.one_faction { for f in 0..names.len() { out.push(line(names[f], faction[f], held.rate())) } }
+    out
+}
+
+fn report(plan: Plan, games: Vec<Played>, seconds: f64) -> str {
+    if plan.goal is .Waves { return report_waves(plan, games, seconds) }
+    let players = plan.board.starts.len()
+    let book = plan.book
+    let sides = if plan.teams { 2 } else { players }
+    let fair = 100.0 / sides.to_f64()
+    let turn: Vec<Tally> = Vec.filled(players, Tally {})
+    let start: Vec<Tally> = Vec.filled(players, Tally {})
+    let unit: Vec<Tally> = Vec.filled(book.units.len(), Tally {})
+    let dealt: Vec<i64> = Vec.filled(book.units.len(), 0)
+    let names = rules.factions(book)
+    let faction: Vec<Tally> = Vec.filled(names.len(), Tally {})
+    let with: Vec<Tally> = Vec.filled(names.len(), Tally {})
+    let without: Vec<Tally> = Vec.filled(names.len(), Tally {})
+    let kept: Vec<u64> = Vec.filled(names.len(), 0)
+    let draws: u64 = 0
+    let late: u64 = 0
+    let rounds: u64 = 0
+    let orders: u64 = 0
+    let squads: u64 = 0
+    let levels: Vec<Tally> = Vec.filled(2, Tally {})
+    for n in 0..games.len() {
+        let g = games[n]
+        rounds += g.rounds.to_u64()
+        orders += g.orders
+        if g.timed_out { late += 1 }
+        for u in 0..dealt.len() { dealt[u] += g.dealt[u] }
+        if g.winner is .None {
+            draws += 1
+            continue
+        }
+        for p in 0..players {
+            let s = g.sides[p]
+            let won = g.winner == .Some(s.team)
+            squads += s.army.len()
+            turn[p].add(won, 1)
+            levels[(p + n) % 2].add(won, 1)
+            start[s.start].add(won, 1)
+            for u in s.army { unit[u].add(won, 1) }
+            // Giants can't bring anyone for the fewest points.
+            if plan.one_faction && !s.army.is_empty() {
+                for f in 0..names.len() {
+                    if names[f] != book.units[s.army[0]].faction { continue }
+                    faction[f].add(won, 1)
+                    if (p + n) % 2 == 0 { with[f].add(won, 1) } else { without[f].add(won, 1) }
+                    if s.sworn { kept[f] += 1 }
+                }
+            }
+        }
+    }
+    let n = games.len().to_f64()
+    let minutes = orders.to_f64() / n * SECONDS_PER_ORDER.to_f64() / 60.0
+    let out = "${plan.board.name}: ${games.len()} matches in ${fixed(seconds, 1)} s, ${plan.points} points, ${players} players\n"
+    out.push("  ${fixed(rounds.to_f64() / n, 1)} rounds, ${fixed(squads.to_f64() / n / players.to_f64(), 1)} squads each, about ${fixed(minutes, 0)} minutes at $SECONDS_PER_ORDER seconds per order\n")
+    out.push("  ${fixed(late.to_f64() * 100.0 / n, 1)}% ran out of rounds, ${fixed(draws.to_f64() * 100.0 / n, 1)}% were draws\n")
+    if plan.level != plan.rival || plan.knows >= 0 || !plan.oath.is_empty() {
+        out.push("\nWins by level\n")
+        out.push(line("level", levels[0], fair))
+        out.push(line("rival", levels[1], fair))
+    }
+    out.push("\nSquads at the end of their round: in a house, upstairs, in a house with someone to shoot at\n")
+    for k in 0..2u64 {
+        let t = Stand {}
+        for g in games { t = Stand { squads: t.squads + g.stands[k].squads, indoors: t.indoors + g.stands[k].indoors, upstairs: t.upstairs + g.stands[k].upstairs, aimed: t.aimed + g.stands[k].aimed } }
+        let all = std.num.max(t.squads, 1).to_f64() / 100.0
+        out.push("  ${pad(if k == 0 { "level" } else { "rival" }, 16)} ${fixed(t.indoors.to_f64() / all, 2)}% ${fixed(t.upstairs.to_f64() / all, 2)}% ${fixed(t.aimed.to_f64() / all, 2)}% of ${t.squads}\n")
+    }
+    out.push("\nWins by place in the first round (fair is ${fixed(fair, 1)}%)\n")
+    for p in 0..players { out.push(line("place ${p + 1}", turn[p], fair)) }
+    out.push("\nWins by start position\n")
+    for p in 0..players { out.push(line("start ${p + 1}", start[p], fair)) }
+    if plan.one_faction {
+        out.push("\nWins by faction\n")
+        for f in 0..names.len() { out.push(line(names[f], faction[f], fair)) }
+    }
+    if plan.one_faction && plan.trial {
+        out.push("\nWhat an oath is worth: wins with it, without it, the difference, and in how many matches it was kept\n")
+        for f in 0..names.len() {
+            out.push("  ${pad(names[f], 16)} ${pad("${fixed(with[f].rate(), 1)}%", 7)} ${pad("${fixed(without[f].rate(), 1)}%", 7)} ${pad(fixed(with[f].rate() - without[f].rate(), 1), 6)} +-${pad(fixed(with[f].noise() + without[f].noise(), 1), 5)} ${fixed(kept[f].to_f64() * 100.0 / std.num.max(with[f].played, 1).to_f64(), 0)}%\n")
+        }
+    }
+    out.push("\nWins of armies with each unit, and enemy points it destroyed per 100 points it cost\n")
+    let ranked = [u for u in 0..book.units.len()]
+    ranked.sort_by { a, b => (unit[b].rate() * 1000.0).to_i64().cmp((unit[a].rate() * 1000.0).to_i64()) }
+    for u in ranked {
+        if unit[u].played == 0 { continue }
+        let cost = unit[u].played.to_f64() * book.units[u].stats.cost.to_f64()
+        let row = line(book.units[u].id, unit[u], fair).trim()
+        out.push("  ${pad(row, 46)} ${fixed(dealt[u].to_f64() / cost, 0)}\n")
+    }
+    out
+}
+
+/// One line per army: the match, 1 if it won, its place in the first round, the start, its oath (0 without, 1 not kept, 2 kept, and with --oath ten times its number in rules.OATHS, from 1, on top), rounds and
+/// orders of the match, shots, steps back and how many of those out of reach, what its side has left of its points in percent, then the position in the book of each squad.
+fn table(plan: Plan, games: Vec<Played>) -> str {
+    let out = ""
+    for g in 0..games.len() {
+        for p in 0..games[g].sides.len() {
+            let s = games[g].sides[p]
+            out.push("$g ${if games[g].winner == .Some(s.team) { "1" } else { "0" }} $p ${s.start} ${if plan.oath.is_empty() || s.oath == rules.NO_OATH { "" } else { "${s.oath + 1}" }}${if s.sworn { "2" } else if s.oath != rules.NO_OATH { "1" } else { "0" }} ${games[g].rounds} ${games[g].orders} ${s.kite.shots} ${s.kite.backs} ${s.kite.clear} ${games[g].left[s.team]}")
+            for u in s.army { out.push(" $u") }
+            out.push("\n")
+        }
+    }
+    out
+}
+
+fn level_of(name: str) -> rules.Level fails { BadOption } {
+    match name {
+        "easy" => .Easy
+        "normal" => .Normal
+        "hard" => .Hard
+        _ => fail BadOption { why: "level must be easy, normal or hard" }
+    }
+}
+
+fn plan_of(o: Options) -> Plan needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rules.BadData, BadOption } {
+    let units = rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?
+    let matchups = rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)?
+    let board = rules.parse_board(o.map, std.sys.Fs.read_text("data/maps/${o.map}.txt")?)?
+    let .Some(goal) = rules.goal_of(o.goal) else { fail BadOption { why: "goal must be rout, base, shrines, siege or waves" } }
+    // Any map can be tried with any goal, but a siege has to be drawn for it.
+    if board.mode(goal) is .None {
+        if goal is .Siege | .Waves { fail BadOption { why: "this map isn't made for that goal" } }
+        board.modes.push(rules.Mode { goal })
+    }
+    if o.rounds > 0 { board.modes = [rules.Mode { rounds: o.rounds, ..m } for m in board.modes] }
+    let level = level_of(o.level)?
+    let rival = if o.rival.is_empty() { level } else { level_of(o.rival)? }
+    if !(o.armies is "mixed" | "faction" | "hard") { fail BadOption { why: "armies must be mixed, faction or hard" } }
+    if !(o.oath is "" | "late" | "any") { for f in o.oath.split(",") { if rules.OATHS.find_index({ k => k.people == f }) is .None { fail BadOption { why: "no oath of $f" } } } }
+    if o.games == 0 { fail BadOption { why: "play at least one match" } }
+    if o.spread > 90 { fail BadOption { why: "spread must be 90 or less" } }
+    if o.teams && board.starts.len() != 4 { fail BadOption { why: "teams need a four-player map" } }
+    if o.extra >= rules.EXTRAS.len().to_i32() { fail BadOption { why: "no such extra" } }
+    let book = rules.Book { units, matchups }
+    let with: Vec<u64> = []
+    if !o.with.is_empty() {
+        if o.armies == "faction" { fail BadOption { why: "with needs mixed armies" } }
+        for id in o.with.split(",") { with.push(book.find(id) ?? fail BadOption { why: "no unit $id" }) }
+    }
+    let points = if o.points > 0 { o.points } else { board.points }
+    Plan { board, book, goal, points, one_faction: o.armies == "faction", hard: o.armies == "hard", oath: o.oath.clone(), with, spread: o.spread, teams: o.teams || board.paired(goal), level, rival, horde: level_of(o.horde)?, size: if o.size > 0 { o.size } else { rules.horde_size(level_of(o.horde)?) }, trials: o.trials, extra: o.extra, trial: o.trial, mirror: o.mirror, knows: o.knows, seed: o.seed }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let o = cli.parse<Options>(std.os.args())?
+            let plan = plan_of(o)?
+            let games = [g for g in 0..o.games]
+            let began = std.perf.now_ns()
+            let played = std.tasks.par_map_dynamic(games, 4, { g => try play(plan, g) })
+            let seconds = (std.perf.now_ns() - began).to_f64() / 1e9
+            let done: Vec<Played> = []
+            for r in move played { done.push((move r)?) }
+            if !o.csv.is_empty() { std.sys.Fs.write(o.csv, std.bytes.of_str(table(plan, done)))? }
+            std.sys.Stdio.write_out(report(plan, done, seconds))?
+            0
+        } catch {
+            rules.BadData { file, line, why } => { std.sys.Stdio.eprintln("$file line $line: $why"); 1 }
+            rules.Illegal { why } => { std.sys.Stdio.eprintln("a computer player broke the rules: $why"); 1 }
+            BadOption { why } => { std.sys.Stdio.eprintln(why); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("can't read or write $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a data file is not text"); 1 }
+            u => cli.report(u)
+        }
+    }
+}

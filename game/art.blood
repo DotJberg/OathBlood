@@ -1,0 +1,1119 @@
+namespace game
+
+// Pictures of units, loaded when a match needs them and freed after it.
+//
+// `data/art/units/<id>.png` is a sheet of 8 columns by 5 rows, one row for each of `ROWS`, unused cells empty. A
+// fighter faces right and stands on the point at 50% of the cell's width and 82% of its height. `<id>.mask.png`
+// is white where the team colour goes. `<id>.b.png` is a second look for every other fighter. A unit with no
+// sheet keeps its token. The sheet of a unit with the skill `breath` has a sixth row of 8 for it, which leaves the
+// mouth with the fourth. While that row is empty the dragon strikes instead.
+//
+// `data/art/terrain/<name>.png` stands on a tile the same way, as a single picture: see `TERRAIN`. A picture
+// that repeats over the ground is `data/art/ground/<name>.png` and covers 4 by 4 tiles.
+//
+// A release has most of them smaller, as a pair: the colours in `<name>.jpg` and the opacity in `<name>.alpha.png`.
+// Its sheets are `<id>.tight.png`, or such a pair, with a list: see `pack/tighten`.
+// The rest of the game knows them by the name of the picture they replace.
+
+const COLUMNS: i32 = 8
+const ROWS: [i32; 5] = [6, 8, 8, 3, 6]
+const ROW_COUNT: i32 = 5
+const BREATH_ROW: u64 = 5
+/// Pixels of a picture in one board tile: 96 for each of the 1.54 world units.
+const TILE_PIXELS: f32 = 147.84
+/// How big people are beside the landscape. Their pictures have a man almost as tall as a tile.
+const PEOPLE: f32 = 0.52
+/// The same for what stands on the ground, whose pictures have twice as many pixels to a tile.
+const LANDSCAPE: f32 = 0.5
+/// Empty pixels between fighters, so small copies of the picture don't mix them.
+const GAP: i32 = 6
+const ATLAS: i32 = 2048
+/// Bytes of pictures on the graphics card, on a screen 1080 pixels high; one twice as high gets twice as many. Above
+/// `ROOMY` units come at half their size, which shows from close by: two armies of 16 units each stay below it. The land
+/// does so above `LAND`, to leave room for them. Above `FULL` units that are gone make room, and new ones have no second
+/// look. What the player sees first is asked for first.
+const LAND: i64 = 400_000_000
+const ROOMY: i64 = 650_000_000
+const FULL: i64 = 800_000_000
+/// Seconds after which the pictures of a unit that is gone may go too. Its fallen lie on the ground for a while.
+const GONE: f64 = 10.0
+
+/// One cell of a sheet without its empty border. `dx` and `dy` lead from the ground point to its corner.
+@derive(Copy, Eq)
+struct Cell { x: i32, y: i32, w: i32 = 0, h: i32 = 0, dx: i32 = 0, dy: i32 = 0 }
+
+/// A sheet cut up, in one team's colour. `job` is what asked for it. `damaged` means that a file can't be read.
+struct Cut { job: Job, cells: Vec<Cell> = [], w: i32 = 0, h: i32 = 0, pixels: Vec<u8> = [], left: f32 = 0.0, right: f32 = 0.0, damaged: bool = false }
+
+/// `stand` marks a picture for `Art.stands`, and `design` is its place there. `match_no` tells which match it was for, and
+/// `first` that the player has to see it at the start. `ground` marks a picture for `Art.grounds`, which is taken whole, and
+/// so is a `card` for `Art.portraits`.
+struct Job { path: str, mask: str = "", color: u32 = 0xffffff, slot: u64, columns: i32 = 1, rows: i32 = 1, stand: bool = false, design: u64 = 0, half: bool = false, match_no: u32 = 0, first: bool = false, ground: bool = false, card: bool = false }
+
+/// `grain` is how many pixels of the sheet became one.
+/// `used` is when a unit was last asked for. What stands there reaches from `left` to `right` of its ground point, in tiles.
+struct Look { cells: Vec<Cell>, texture: raylib.Texture, grain: f32, left: f32 = 0.0, right: f32 = 0.0, used: f64 = 0.0, panes: Vec<Pane> = [] }
+
+pub struct Art {
+    /// The names of the files there are.
+    units: Set<str>
+    terrain: Set<str>
+    cards: Set<str>
+    faces: Map<str, i32>
+    looks: Vec<Look> = []
+    /// The bytes they take on the graphics card.
+    held: i64 = 0
+    /// When this frame began, in seconds, and how many times more pixels than 1080 rows the screen has.
+    now: f64 = 0.0
+    fine: f64 = 1.0
+    /// For each unit, team colour and look: a position in `looks`, -1 for no picture, -2 for not asked yet.
+    slots: Vec<i32> = []
+    /// The names of the ground pictures, and which lands have their own of each.
+    ground_files: Set<str>
+    own_ground: Vec<bool> = []
+    /// How many of them ever came, so that whoever keeps a picture of the land notices.
+    grounds_came: u32 = 0
+    /// Which of `grounds` were asked for in the finer picture that belongs to the light, `<name>.fine.png`.
+    sharp: Vec<bool> = []
+    /// The bytes that all of those take beyond the coarse ones.
+    finer: i64 = 0
+    /// For each land and each of `KINDS`: its pictures in the order of their names, as positions in `looks` once they
+    /// are there, and whose it takes. A tile chooses among all of them, so that it looks the same in every game.
+    stands: Vec<Vec<Option<u64>>> = []
+    homes: Vec<u64> = []
+    asked: Vec<bool> = []
+    /// Which of `stands` are being loaded, or are there.
+    coming: Vec<bool> = []
+    /// The land whose water, fords and marsh the whole map has.
+    sea: u64 = 0
+    /// For each land and each of `GROUNDS`, and those that never came yet.
+    grounds: Vec<Option<raylib.Texture>> = []
+    wanted: Vec<u64> = []
+    /// The bits that smoke, fire and stone are made of.
+    effects: Option<raylib.Texture> = .None
+    /// The portraits that are there: of which unit, and when it was last shown.
+    portraits: Vec<(u64, raylib.Texture, f64)> = []
+    /// Units whose portrait is wanted, and how many of them, the first ones, were asked for already.
+    sitters: Vec<u64> = []
+    seated: u64 = 0
+    /// The names of all units, which are also those of their files.
+    names: Vec<str> = []
+    match_no: u32 = 0
+    /// How many pictures this match asked for and how many came. Then the same for those the player has to see at the
+    /// start, which are all it asks for while `early`.
+    sent: u32 = 0
+    came: u32 = 0
+    first: u32 = 0
+    first_came: u32 = 0
+    early: bool = true
+    /// A picture can't be read, and whether the player knows.
+    damaged: bool = false
+    told: bool = false
+    /// The big things on the map, which one covers each tile, and the tiles they were found for.
+    parts: Vec<Part> = []
+    part_at: Vec<i32> = []
+    /// Trees and rocks that would hide a camp or a shrine: the tile, and which way they stand aside.
+    low: Vec<(u64, f32)> = []
+    laid: Vec<rules.Tile> = []
+    laid_on: str = ""
+    /// The first tile of the field that each tile with crops belongs to.
+    fields: Vec<u64> = []
+    /// The big things as the match began.
+    begun: Vec<Part> = []
+    /// Houses that come down now, and since when.
+    sinking: Vec<(Part, f32)> = []
+    /// The land as it was last drawn, for as long as nothing in it moves: of what, and whether it is there yet.
+    land: Option<raylib.RenderTexture> = .None
+    land_of: str = ""
+    land_drawn: bool = false
+    /// How the grounds meet on this map, and of which land that is, see `Battle.edges`.
+    edges: Vec<Edge> = []
+    edges_of: str = ""
+    light: Light = Light {}
+}
+
+fn files(folder: str) -> Set<str> needs { std.sys.Fs } fails { rules.BadData } {
+    let found = std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return Set.new() }
+    let names: Set<str> = Set.new()
+    for f in found { names.insert(f.name.clone()) }
+    let out: Set<str> = Set.new()
+    for n in names.items_view() {
+        let (base, other) = if n.ends_with(".jpg") { ("${n[..n.len() - 4]}", ".alpha.png") } else if n.ends_with(".alpha.png") { ("${n[..n.len() - 10]}", ".jpg") } else {
+            out.insert(n.replace(".tight.", "."))
+            continue
+        }
+        if !names.contains("$base$other") { fail half("$folder/$n", "$base$other") }
+        out.insert("$base.png".replace(".tight.", "."))
+    }
+    out
+}
+
+fn half(file: str, other: str) -> rules.BadData { rules.BadData { file: file.clone(), line: 0, why: "$other is missing beside it" } }
+
+/// The files of a folder and those of every land's folder in it.
+fn land_files(folder: str) -> Set<str> needs { std.sys.Fs } fails { rules.BadData } {
+    let out = files(folder)?
+    for land in rules.LANDS {
+        if land.is_empty() { continue }
+        for f in files("$folder/$land")?.items_view() { out.insert("$land/$f") }
+    }
+    out
+}
+
+/// How far down the faces are in each portrait, by the name of the unit, in percent of the height.
+fn parse_faces(text: str) -> Map<str, i32> {
+    let out: Map<str, i32> = Map.new()
+    for l in text.split("\n") {
+        let at = l.find(":") catch { std.NotFound { .. } => continue }
+        out.insert("${l[..at]}", std.num.parse_i32("${l[at + 1..].trim()}") ?? continue)
+    }
+    out
+}
+
+fn Art.new() -> Art needs { std.sys.Fs } fails { rules.BadData } { Art { units: files("data/art/units")?, terrain: land_files("data/art/terrain")?, ground_files: land_files("data/art/ground")?, cards: files("data/art/cards")?, light: Light.new(), faces: parse_faces(std.sys.Fs.read_text("data/faces.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }) } }
+
+/// How many rows the sheet of a unit has. `pack/tighten` counts the same way.
+fn rows_of(u: rules.Stats) -> i32 { if u.skill == rules.BREATH { ROW_COUNT + 1 } else { ROW_COUNT } }
+
+fn slot_of(kind: u64, side: u64, second: bool) -> u64 { (kind * SIDES.len() + side) * 2 + if second { 1 } else { 0 } }
+
+/// Asks for the pictures of these units in these colours of `SIDES`, unless that happened already. Until they
+/// arrive the squads are tokens. `half` loads them at half the size, for matches with very many units.
+fn Art.want(mut a: Art, book: rules.Book, who: Vec<(u64, u64)>, half: bool) needs { Workshop } {
+    if a.slots.is_empty() { a.slots = Vec.filled(book.units.len() * SIDES.len() * 2, -2) }
+    // Everyone's first look before anyone's second.
+    for second in [false, true] {
+        for (kind, side) in who {
+            let slot = slot_of(kind, side, second)
+            if a.slots[slot] >= 0 { a.looks[a.slots[slot].to_u64()].used = a.now }
+            if a.slots[slot] != -2 { continue }
+            a.slots[slot] = -1
+            let name = "${book.units[kind].id}${if second { ".b" } else { "" }}"
+            if !a.units.contains("$name.png") { continue }
+            let mask = if a.units.contains("$name.mask.png") { "data/art/units/$name.mask.png" } else { "" }
+            a.ask(Job { path: "data/art/units/$name.png", mask, color: SIDES[side], slot, columns: COLUMNS, rows: rows_of(book.units[kind].stats), half })
+        }
+    }
+}
+
+fn Art.ask(mut a: Art, move j: Job) needs { Workshop } {
+    a.sent += 1
+    if a.early { a.first += 1 }
+    Workshop.cut(Job { match_no: a.match_no, first: a.early, ..j })
+}
+
+/// Counts a picture that came. False if it was for another match.
+fn Art.note(mut a: Art, c: Cut) -> bool {
+    if c.job.match_no != a.match_no { return false }
+    a.came += 1
+    if c.job.first { a.first_came += 1 }
+    a.damaged = a.damaged || c.damaged
+    true
+}
+
+/// Whether everything is there that the player has to see at the start.
+fn Art.ready(a: Art) -> bool { a.first_came >= a.first && a.wanted.is_empty() }
+
+/// Whether nothing is on its way any more.
+fn Art.all_here(a: Art) -> bool { a.ready() && a.came >= a.sent }
+
+/// What to tell the player about files that can't be read, once.
+fn Art.trouble(mut a: Art) -> str {
+    if !a.damaged || a.told { return "" }
+    a.told = true
+    "Some pictures of the game are damaged, so parts of it look plain. Download the game again."
+}
+
+/// Whether there is room for this many bytes more below a limit.
+fn Art.room(a: Art, limit: i64, more: i64) -> bool { (a.held + more).to_f64() <= limit.to_f64() * a.fine }
+
+/// The slot of the unit whose pictures nobody has asked for in the longest time, if that is long ago.
+fn Art.oldest(a: Art) -> Option<u64> {
+    let best: Option<u64> = .None
+    let since = a.now - GONE
+    for i in 0..a.slots.len() / 2 {
+        // One that is still on its way is needed.
+        if a.slots[i * 2] < 0 { continue }
+        let used = a.looks[a.slots[i * 2].to_u64()].used
+        if used < since {
+            since = used
+            best = .Some(i * 2)
+        }
+    }
+    best
+}
+
+/// Frees both looks of a unit. If it comes back it is asked for again.
+fn Art.drop(mut a: Art, slot: u64) needs { raylib.RL } {
+    for s in slot..slot + 2 {
+        if a.slots[s] >= 0 {
+            let l = a.slots[s].to_u64()
+            a.held -= bytes(a.looks[l].texture.width, a.looks[l].texture.height)
+            raylib.RL.UnloadTexture(a.looks[l].texture)
+            a.looks[l].texture.id = 0
+        }
+        a.slots[s] = -2
+    }
+}
+
+/// Takes in pictures that are ready, for a few thousandths of a second: several small ones, or a large one. Called
+/// before anything is drawn, because it may free some. While the board is still `dark` it takes longer: nothing moves then.
+fn Art.receive(mut a: Art, dark: bool) needs { raylib.RL, Workshop } {
+    a.now = raylib.RL.GetTime()
+    a.fine = std.f64.clamp(raylib.RL.GetRenderHeight().to_f64() / 1080.0, 1.0, 2.0)
+    for n in a.seated..a.sitters.len() { Workshop.cut(Job { path: a.card_path(a.sitters[n]), slot: a.sitters[n], match_no: a.match_no, card: true }) }
+    a.seated = a.sitters.len()
+    let until = a.now + if dark { 0.03 } else { 0.004 }
+    while raylib.RL.GetTime() < until {
+        let .Some(c) = Workshop.ready() else { return }
+        if c.job.card {
+            if c.job.match_no == a.match_no { a.take_portrait(c) }
+            continue
+        }
+        if c.job.ground {
+            if a.note(c) { a.take_ground(c) }
+            continue
+        }
+        let size = bytes(c.w, c.h)
+        if c.job.match_no == a.match_no && !c.job.half && !a.room(if c.job.stand { LAND } else { ROOMY }, size) {
+            Workshop.cut(Job { half: true, ..c.job })
+            continue
+        }
+        if !a.note(c) || c.cells.is_empty() { continue }
+        while !a.room(FULL, size) {
+            let .Some(slot) = a.oldest() else { break }
+            a.drop(slot)
+        }
+        if !a.room(FULL, size) && !c.job.stand && c.job.slot % 2 == 1 { continue }
+        a.held += size
+        a.take(c.job, upload(c))
+    }
+}
+
+/// What a picture takes on the graphics card, with its smaller copies.
+fn bytes(w: i32, h: i32) -> i64 { w.to_i64() * h.to_i64() * 16 / 3 }
+
+fn Art.take(mut a: Art, j: Job, move l: Look) {
+    l.used = a.now
+    if j.stand { l.panes = a.light.panes_of(j.path) }
+    if j.stand { a.stands[j.slot][j.design] = .Some(a.looks.len()) } else { a.slots[j.slot] = a.looks.len().to_i32() }
+    a.looks.push(move l)
+}
+
+/// The picture of a unit, or `.None`. The first look stands in for a missing second one.
+fn Art.look(a: Art, kind: u64, side: u64, second: bool) -> Option<u64> {
+    if a.slots.is_empty() { return .None }
+    let at = a.slots[slot_of(kind, side, second)]
+    if at < 0 { at = a.slots[slot_of(kind, side, false)] }
+    if at < 0 { .None } else { .Some(at.to_u64()) }
+}
+
+/// What can stand on a tile. Every land of `rules.LANDS` may have a folder with its own pictures of these, and
+/// whatever it lacks comes from the common ones. `rocks.png` may be followed by `rocks-2.png` and so on:
+/// the tiles take turns.
+const THINGS: [str; 35] = [
+    "forest", "rocks", "crops", "crates", "trench", "hill", "rubble", "shrine", "stumps", "crops-cut"
+    "trench-right", "trench-short", "crops-front", "trench-front", "detail"
+    "shrine", "shrine", "shrine", "shrine", "shrine", "base", "base", "base", "base", "base", "keep", "keep", "keep", "keep", "keep", "powder", "spores", "trench-left", "spill", "breach"
+]
+const FOREST: u64 = 0
+const ROCKS: u64 = 1
+const CROPS: u64 = 2
+const CRATES: u64 = 3
+const TRENCH: u64 = 4
+const HILL: u64 = 5
+const RUBBLE: u64 = 6
+const OPEN_SHRINE: u64 = 7
+const STUMPS: u64 = 8
+const STUBBLE: u64 = 9
+/// Earth over the open ends of a trench, or over both of one that is a single tile.
+const TRENCH_RIGHT: u64 = 10
+const TRENCH_SHORT: u64 = 11
+const CROPS_FRONT: u64 = 12
+const TRENCH_FRONT: u64 = 13
+const DETAIL: u64 = 14
+/// From here on there is one for each of `SIDES`.
+const HELD_SHRINE: u64 = 15
+const BASE: u64 = 20
+const KEEP: u64 = 25
+const POWDER: u64 = 30
+const SPORES: u64 = 31
+const TRENCH_LEFT: u64 = 32
+/// The stones of a broken side wall, and the hole in the roof above it. Both are for a west side.
+const HOLE_STONES: u64 = 33
+const ROOF_HOLE: u64 = 34
+/// Things that join their neighbours have 16 pictures each: 1 for a side that goes up the screen, 2 right, 4 down, 8 left.
+const JOINED: [str; 4] = ["wall", "low-wall", "hedge", "bridge"]
+const WALL: u64 = 35
+const LOW_WALL: u64 = 51
+const HEDGE: u64 = 67
+/// It is open along its path, and has a rail on its other sides unless they are open too.
+const BRIDGE: u64 = 83
+const BRIDGES: [u64; 7] = [5, 7, 10, 11, 13, 14, 15]
+/// From here on there are the things in `LARGE`, each in all `SPANS`.
+const LARGE_FROM: u64 = 99
+const KINDS: u64 = LARGE_FROM + 15 * 7
+
+/// The files with the pictures of one thing in one folder.
+fn Art.pictures(a: Art, folder: str, kind: u64) -> Vec<str> {
+    if kind >= LARGE_FROM {
+        let all = ["$folder${large_name(kind, n)}" for n in 0..6u64]
+        return [f.clone() for f in all if a.terrain.contains("$f.png")]
+    }
+    if kind >= WALL {
+        let one = "$folder${JOINED[(kind - WALL) / 16]}-${(kind - WALL) % 16}"
+        return [f.clone() for f in [one, "$one-2", "$one-3"] if a.terrain.contains("$f.png")]
+    }
+    let out: Vec<str> = []
+    let name = "$folder${THINGS[kind]}"
+    for n in 0..8u64 {
+        let one = if kind is DETAIL | SPORES { "$name-${n + 1}" } else if n == 0 { name.clone() } else { "$name-${n + 1}" }
+        if !a.terrain.contains("$one.png") { break }
+        out.push(one)
+    }
+    out
+}
+
+/// What else a thing needs: what it leaves when it falls, whose it may become, and what joins it.
+fn company(kind: u64) -> Vec<u64> {
+    if kind >= LARGE_FROM {
+        let (what, size) = ((kind - LARGE_FROM) / SPANS.len(), (kind - LARGE_FROM) % SPANS.len())
+        if what < L_OPEN {
+            let all = [large(n, size) for n in 0..L_RUIN + 1 if n % L_OPEN <= what]
+            all.push(HOLE_STONES)
+            all.push(ROOF_HOLE)
+            return all
+        }
+        if what == L_TREE { return [large(L_TREE, size), large(L_ROOTS, size), large(L_STUMP, size)] }
+        return [kind]
+    }
+    if kind >= BRIDGE { return [BRIDGE + n for n in BRIDGES] }
+    if kind >= WALL {
+        let first = kind - (kind - WALL) % 16
+        let all = [n for n in first..first + 16]
+        if kind < HEDGE { all.push(RUBBLE) }
+        return all
+    }
+    if kind == OPEN_SHRINE || kind >= HELD_SHRINE && kind < BASE { return [OPEN_SHRINE, HELD_SHRINE, HELD_SHRINE + 1, HELD_SHRINE + 2, HELD_SHRINE + 3, HELD_SHRINE + 4] }
+    match kind {
+        FOREST => [FOREST, STUMPS]
+        CROPS => [CROPS, CROPS_FRONT, STUBBLE]
+        TRENCH => [TRENCH, TRENCH_FRONT, TRENCH_LEFT, TRENCH_RIGHT, TRENCH_SHORT]
+        _ => [kind]
+    }
+}
+
+/// Whether there is a picture of a thing for a land, its own or the common one.
+fn Art.has(a: Art, land: u64, kind: u64) -> bool { !a.pictures("", kind).is_empty() || land > 0 && !a.pictures("${rules.LANDS[land]}/", kind).is_empty() }
+
+/// Asks for the pictures of a thing in a land and of what else it needs, once.
+fn Art.want_thing(mut a: Art, land: u64, kind: u64, half: bool) needs { Workshop } {
+    if !a.asked.is_empty() && a.asked[land * KINDS + kind] { return }
+    for k in company(kind) { a.want_one(land, k, half) }
+}
+
+/// Asks for the pictures of a thing in a land without what else it needs, once.
+fn Art.want_one(mut a: Art, land: u64, kind: u64, half: bool) needs { Workshop } {
+    if a.asked.is_empty() {
+        a.stands = [[] for _ in 0..rules.LANDS.len() * KINDS]
+        a.homes = [n % KINDS for n in 0..a.stands.len()]
+        a.asked = Vec.filled(a.stands.len(), false)
+        a.coming = Vec.filled(a.stands.len(), false)
+    }
+    let at = land * KINDS + kind
+    if a.asked[at] { return }
+    let own = if land == 0 { [] } else { a.pictures("${rules.LANDS[land]}/", kind) }
+    let from = if own.is_empty() { kind } else { at }
+    a.homes[at] = from
+    a.asked[at] = true
+    if a.coming[from] { return }
+    a.coming[from] = true
+    let names = if own.is_empty() { a.pictures("", kind) } else { own }
+    a.stands[from] = Vec.filled(names.len(), .None)
+    for design in 0..names.len() {
+        let name = names[design]
+        let owned = kind >= HELD_SHRINE && kind < POWDER && a.terrain.contains("$name.mask.png")
+        a.ask(Job { path: "data/art/terrain/$name.png", mask: if owned { "data/art/terrain/$name.mask.png" } else { "" }, color: if owned { SIDES[(kind - HELD_SHRINE) % SIDES.len()] } else { 0xffffff }, slot: from, stand: true, design, half })
+    }
+}
+
+const GROUNDS: [str; 7] = ["plain", "road", "water", "marsh", "hill", "ford", "forest"]
+
+/// The ground picture under a tile. Everything built stands on plain ground.
+fn ground_index(g: rules.Ground) -> u64 {
+    match g {
+        .Road => 1
+        .Water | .Bridge => 2
+        .Marsh => 3
+        .Hill => 4
+        .Ford => 5
+        .Forest => 6
+        _ => 0
+    }
+}
+
+/// Grounds from the lowest to the highest, as positions in `GROUNDS`. A higher one grows over the edge of a lower one.
+const LAYERS: [u64; 7] = [2, 5, 3, 1, 0, 4, 6]
+
+/// How high a ground lies. Where two lands meet, the later one grows over the other.
+fn layer(ground: u64) -> u64 { (LAYERS.find_index({ n => n == ground % GROUNDS.len() }) ?? 0) * rules.LANDS.len() + ground / GROUNDS.len() }
+
+/// Lands whose water is brown. Between others it would pass for a road.
+const MUDDY: [str; 4] = ["gnawers", "hive", "ryole", "ryole-beasts"]
+
+/// The land whose water a whole map has, or a river would change its colour in a straight line: the one with most of it.
+fn sea_of(board: rules.Board) -> u64 {
+    let wet: Vec<i32> = Vec.filled(rules.LANDS.len(), 0)
+    for y in 0..board.h { for x in 0..board.w { if board.tile(x, y).ground is .Water | .Ford | .Marsh | .Bridge { wet[board.land_at(x, y)] += if MUDDY.any({ q => q == rules.LANDS[board.land_at(x, y)] }) { 1 } else { 10_000 } } } }
+    let best: u64 = 0
+    for n in 1..wet.len() { if wet[n] > wet[best] { best = n } }
+    best
+}
+
+/// Which picture a kind of ground has in a land: the land's own, or the common one.
+fn Art.ground_of(a: Art, land: u64, g: rules.Ground) -> u64 {
+    let own = (if is_wet(ground_index(g)) { a.sea } else { land }) * GROUNDS.len() + ground_index(g)
+    if own < a.own_ground.len() && a.own_ground[own] { own } else { ground_index(g) }
+}
+
+/// Asks for the ground pictures of a board, in the finer ones that belong to the light if `fine`. When that changes the
+/// others are asked for, and what is there stays until they come. Sharp units matter more: where both don't fit, the
+/// ground is coarse.
+fn Art.want_grounds(mut a: Art, board: rules.Board, fine: bool) needs { raylib.RL, raylib.Pixels, Workshop } {
+    if !a.grounds.is_empty() {
+        let fine = fine && a.room(ROOMY, a.finer)
+        for n in 0..a.grounds.len() {
+            if a.sharp[n] == fine || a.grounds[n] is .None { continue }
+            let old = a.ground_path(n)
+            a.sharp[n] = fine
+            if a.ground_path(n) != old { a.ask_ground(n) }
+        }
+        return
+    }
+    if a.effects is .None && open_image("data/art/effects.png") is .Some(i) {
+        let t = raylib.RL.LoadTextureFromImage(i)
+        raylib.Pixels.UnloadImage(i)
+        raylib.RL.GenTextureMipmaps(mut t)
+        raylib.RL.SetTextureFilter(t, raylib.TEXTURE_FILTER_TRILINEAR)
+        a.effects = .Some(t)
+    }
+    a.sea = sea_of(board)
+    a.grounds = Vec.filled(rules.LANDS.len() * GROUNDS.len(), .None)
+    a.sharp = Vec.filled(a.grounds.len(), fine)
+    a.own_ground = [n < GROUNDS.len() || a.ground_files.contains("${rules.LANDS[n / GROUNDS.len()]}/${GROUNDS[n % GROUNDS.len()]}.png") for n in 0..a.grounds.len()]
+    // The common ones stand in for what is missing.
+    a.wanted = [n for n in 0..GROUNDS.len()]
+    let also: Vec<(i32, i32, rules.Ground)> = [(e.x, e.y, e.tile.ground) for e in board.happenings]
+    for y in 0..board.h {
+        for x in 0..board.w {
+            also.push((x, y, board.tile(x, y).ground))
+            also.push((x, y, .Plain))
+        }
+    }
+    for (x, y, g) in also {
+        let n = a.ground_of(board.land_at(x, y), g)
+        if !a.wanted.contains(n) { a.wanted.push(n) }
+    }
+    for n in a.wanted.clone() { a.ask_ground(n) }
+    a.finer = [n for n in a.wanted if a.ground_files.contains("${a.ground_name(n)}.fine.png")].len().to_i64() * (bytes(1184, 1184) - bytes(592, 592))
+}
+
+fn Art.ground_name(a: Art, n: u64) -> str {
+    let land = rules.LANDS[n / GROUNDS.len()]
+    "$land${if land.is_empty() { "" } else { "/" }}${GROUNDS[n % GROUNDS.len()]}"
+}
+
+/// The file of a ground as it is wanted now.
+fn Art.ground_path(a: Art, n: u64) -> str {
+    let name = a.ground_name(n)
+    "data/art/ground/$name${if a.sharp[n] && a.ground_files.contains("$name.fine.png") { ".fine" } else { "" }}.png"
+}
+
+fn Art.ask_ground(mut a: Art, n: u64) needs { Workshop } { a.ask(Job { path: a.ground_path(n), slot: n, ground: true }) }
+
+/// Whether a ground that came is still the one that is wanted. The quality may have changed since, and changed back.
+fn Art.suits(a: Art, c: Cut) -> bool { c.w > 0 && c.job.slot < a.grounds.len() && a.ground_path(c.job.slot) == c.job.path }
+
+fn Art.take_ground(mut a: Art, c: Cut) needs { raylib.RL } {
+    let n = c.job.slot
+    a.wanted = [k for k in a.wanted if k != n]
+    if !a.suits(c) { return }
+    let t = upload(c).texture
+    if a.grounds[n] is .Some(old) { raylib.RL.UnloadTexture(old) }
+    a.grounds[n] = .Some(t)
+    a.grounds_came += 1
+}
+
+/// The picture of a ground, once it is loaded.
+fn Art.ground(a: Art, i: u64) -> Option<raylib.Texture> { if i < a.grounds.len() { a.grounds[i] } else { .None } }
+
+/// Which look a thing has in a land, if its picture is there. `seed` chooses among several.
+fn Art.stand(a: Art, land: u64, kind: u64, seed: u32) -> Option<u64> {
+    if a.stands.is_empty() { return .None }
+    let all = a.stands[a.homes[land * KINDS + kind]]
+    if all.is_empty() { .None } else { all[(chance(seed) * all.len().to_f32() * 0.999).to_u64()] }
+}
+
+/// Frees everything a match loaded.
+fn Art.clear(mut a: Art) needs { raylib.RL } {
+    a.match_no += 1
+    a.sent = 0
+    a.came = 0
+    a.first = 0
+    a.first_came = 0
+    a.early = true
+    for l in a.looks { if l.texture.id != 0 { raylib.RL.UnloadTexture(l.texture) } }
+    for p in a.portraits { raylib.RL.UnloadTexture(p.1) }
+    for g in a.grounds {
+        if g is .Some(t) { raylib.RL.UnloadTexture(t) }
+    }
+    if a.land is .Some(p) { raylib.RL.UnloadRenderTexture(p) }
+    a.light.on = false
+    a.light.drop()
+    a.land = .None
+    a.land_of = ""
+    a.land_drawn = false
+    a.edges.clear()
+    a.edges_of = ""
+    a.grounds.clear()
+    a.sharp.clear()
+    a.looks.clear()
+    a.held = 0
+    a.slots.clear()
+    a.stands.clear()
+    a.asked.clear()
+    a.coming.clear()
+    a.wanted.clear()
+    a.laid.clear()
+    a.begun.clear()
+    a.parts.clear()
+    a.part_at.clear()
+    a.low.clear()
+    a.portraits.clear()
+    a.sitters.clear()
+    a.seated = 0
+}
+
+/// The most portraits that are kept, more than any screen shows at once, and how many may be on their way.
+const PORTRAITS: u64 = 40
+const SITTERS: u64 = 8
+
+/// The card picture of a unit, once it is there. A worker reads it, because that takes longer than a frame may.
+fn Art.portrait(mut a: Art, book: rules.Book, kind: u64) -> Option<raylib.Texture> {
+    for p in mut a.portraits {
+        if p.0 == kind {
+            p.2 = a.now
+            return .Some(p.1)
+        }
+    }
+    // Whoever is still in view when there is room again asks again.
+    if a.sitters.len() < SITTERS && !a.sitters.contains(kind) && a.has_portrait(book, kind) {
+        if a.names.is_empty() { a.names = [u.id.clone() for u in book.units] }
+        a.sitters.push(kind)
+    }
+    .None
+}
+
+/// Whether there is a portrait of this unit, here or still on its way.
+fn Art.has_portrait(a: Art, book: rules.Book, kind: u64) -> bool { a.cards.contains("${book.units[kind].id}.png") }
+
+fn Art.card_path(a: Art, kind: u64) -> str { "data/art/cards/${a.names[kind]}.png" }
+
+fn Art.take_portrait(mut a: Art, c: Cut) needs { raylib.RL } {
+    let kind = c.job.slot
+    a.sitters = [k for k in a.sitters if k != kind]
+    a.seated = a.sitters.len()
+    if c.w == 0 {
+        a.damaged = true
+        a.cards.remove("${a.names[kind]}.png")
+        return
+    }
+    if a.portraits.len() >= PORTRAITS {
+        // The one that nobody has seen for the longest time.
+        let old: u64 = 0
+        for n in 1..a.portraits.len() { if a.portraits[n].2 < a.portraits[old].2 { old = n } }
+        raylib.RL.UnloadTexture((a.portraits.remove(old) ?? return).1)
+    }
+    let t = upload(c).texture
+    raylib.RL.SetTextureWrap(t, raylib.TEXTURE_WRAP_CLAMP)
+    a.portraits.push((kind, t, a.now))
+}
+
+test "portraits are asked for once, a few at a time, and one that is shown counts as seen" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let art = Art.new()?
+        for _ in 0..2 { for kind in 0..SITTERS + 3 { assert art.portrait(book, kind) is .None } }
+        assert art.sitters == [k for k in 0..SITTERS]
+        art.cards.clear()
+        art.sitters.clear()
+        assert art.portrait(book, 0) is .None && art.sitters.is_empty()
+        art.portraits.push((0, raylib.Texture { id: 1, width: 1, height: 1, mipmaps: 1, format: raylib.R8G8B8A8 }, 0.0))
+        art.now = 5.0
+        assert art.portrait(book, 0) is .Some(_) && art.portraits[0].2 == 5.0
+    }
+}
+
+// ---- Cutting up a sheet ----
+
+/// A picture, or nothing if there is none or it is damaged.
+fn open_image(path: str) -> Option<raylib.Image> needs { raylib.Pixels } {
+    load_picture(path) catch {
+        rules.BadData { file, why, .. } => {
+            provide { std.mem.Arena } {
+                raylib.Pixels.TraceLog(raylib.LOG_ERROR, std.ffi.CStr.from_str("$file: $why") catch { std.Malformed { .. } => c"a picture is damaged" })
+            }
+            .None
+        }
+    }
+}
+
+fn load_picture(path: str) -> Option<raylib.Image> needs { raylib.Pixels } fails { rules.BadData } {
+    let base = path[..path.len() - 4]
+    let (colors, opacity) = ("$base.jpg", "$base.alpha.png")
+    match (there(colors), there(opacity)) {
+        (false, false) => load_file(path)
+        (true, false) => fail half(colors, opacity)
+        (false, true) => fail half(opacity, colors)
+        (true, true) => {
+            let .Some(image) = load_file(colors) else { fail rules.BadData { file: colors, line: 0, why: "it can't be read" } }
+            let .Some(alpha) = load_file(opacity) else {
+                raylib.Pixels.UnloadImage(image)
+                fail rules.BadData { file: opacity, line: 0, why: "it can't be read" }
+            }
+            defer raylib.Pixels.UnloadImage(alpha)
+            if (image.width, image.height) != (alpha.width, alpha.height) {
+                raylib.Pixels.UnloadImage(image)
+                fail rules.BadData { file: colors, line: 0, why: "it has another size than $opacity" }
+            }
+            .Some(raylib.Pixels.ImageWithOpacity(image, alpha))
+        }
+    }
+}
+
+fn there(path: str) -> bool needs { raylib.Pixels } {
+    provide { std.mem.Arena } { raylib.Pixels.FileExists(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return false }) }
+}
+
+fn load_file(path: str) -> Option<raylib.Image> needs { raylib.Pixels } {
+    provide { std.mem.Arena } {
+        let c = std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None }
+        let image = if path.ends_with(".jpg") { raylib.Pixels.LoadJpeg(c) } else { raylib.Pixels.LoadImage(c) }
+        if image.width <= 0 || image.height <= 0 { .None } else { .Some(image) }
+    }
+}
+
+/// The pixels of a picture and its width and height. Each pixel has four bytes, or one if `format` is grey.
+fn read_pixels(path: str, format: i32, half: bool) -> (Vec<u8>, i32, i32) needs { raylib.Pixels } {
+    let .Some(file) = open_image(path) else { return ([], 0, 0) }
+    let image = raylib.Pixels.ImageFitted(file, format, if half { 1 } else { 0 })
+    let size = (image.width * image.height * if format == raylib.GRAYSCALE { 1 } else { 4 }).to_u64()
+    let bytes: Vec<u8> = Vec.filled(size, 0)
+    let _ = raylib.Pixels.memcpy(mut bytes, image.data, std.ffi.CSize.from_u64(size))
+    raylib.Pixels.UnloadImage(image)
+    (bytes, image.width, image.height)
+}
+
+/// Reads a sheet, paints the team colour in and packs its cells close together. No cells means it can't be read.
+fn cut(move j: Job) -> Cut needs { raylib.Pixels, std.sys.Fs } {
+    if j.ground || j.card {
+        let (pixels, w, h) = read_pixels(j.path, raylib.R8G8B8A8, false)
+        return Cut { job: j, w, h, pixels, damaged: w == 0 }
+    }
+    // A release has sheets whose cells lie close together, and a list of where they are. Without its list such a sheet is no use.
+    let base = j.path[..j.path.len() - 4]
+    let whole = there(j.path) || there("$base.jpg")
+    let name = if whole { "$base" } else { "$base.tight" }
+    let (from, width, height) = read_pixels("$name.png", raylib.R8G8B8A8, j.half)
+    let mask: Vec<u8> = []
+    if !j.mask.is_empty() {
+        let (m, w, h) = read_pixels("$name.mask.png", raylib.GRAYSCALE, j.half)
+        // In nobody's colour it would be a squad without an owner.
+        if w != width || h != height { return Cut { job: j, damaged: true } }
+        mask = m
+    }
+    let found = if whole { searched(from, width, height, j.columns, j.rows) } else {
+        written(std.sys.Fs.read_text("$name.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }, j.columns * j.rows, j.half, width, height)
+    }
+    if found.is_empty() { return Cut { job: j, damaged: true } }
+    let cells: Vec<Cell> = []
+    let x = GAP
+    let y = GAP
+    let tall: i32 = 0
+    for i in 0..found.len() {
+        let c = found[i].0
+        if x + c.w + GAP > ATLAS {
+            x = GAP
+            y += tall + GAP
+            tall = 0
+        }
+        cells.push(Cell { x, y, ..c })
+        if c.w > 0 { x += c.w + GAP }
+        tall = std.num.max(tall, c.h)
+    }
+    // A sheet without its first fighter isn't finished.
+    if cells[0].w == 0 { return Cut { job: j } }
+    let h = y + tall + GAP
+    let wide = if cells.len() == 1 { cells[0].w + 2 * GAP } else { ATLAS }
+    let pixels: Vec<u8> = Vec.filled((wide * h * 4).to_u64(), 0)
+    let team = rgb(j.color)
+    for i in 0..cells.len() {
+        let c = cells[i]
+        let (left, top) = (found[i].1, found[i].2)
+        for row in 0..c.h {
+            let a = ((top + row) * width + left).to_u64()
+            let b = (((c.y + row) * wide + c.x) * 4).to_u64()
+            for n in 0..c.w.to_u64() {
+                let p = (a + n) * 4
+                let q = b + n * 4
+                let alpha = from[p + 3].to_u32()
+                if alpha == 0 { continue }
+                let m = if mask.is_empty() { 0u32 } else { mask[a + n].to_u32() }
+                // Colours are stored already multiplied by their opacity, so edges stay clean when small.
+                pixels[q] = blend(from[p], team.r, m, alpha)
+                pixels[q + 1] = blend(from[p + 1], team.g, m, alpha)
+                pixels[q + 2] = blend(from[p + 2], team.b, m, alpha)
+                pixels[q + 3] = alpha.to_u8()
+            }
+        }
+    }
+    let (left, right) = if j.stand { standing(pixels, wide, cells[0], TILE_PIXELS / LANDSCAPE / if j.half { 2.0 } else { 1.0 }) } else { (0.0f32, 0.0f32) }
+    Cut { job: j, cells, w: wide, h, pixels, left, right }
+}
+
+/// `Look.left` and `Look.right`, read off a little below the ground point, where a house has its front wall. Its own shadow doesn't count.
+fn standing(pixels: Vec<u8>, width: i32, c: Cell, tile: f32) -> (f32, f32) {
+    let row = (0.1 * tile).to_i32() - c.dy
+    if row < 0 || row >= c.h { return (0.0, 0.0) }
+    let solid = [n for n in 0..c.w if pixels[(((c.y + row) * width + c.x + n) * 4 + 3).to_u64()] > 200]
+    if solid.is_empty() { return (0.0, 0.0) }
+    ((c.dx + solid[0]).to_f32() / tile, (c.dx + solid[solid.len() - 1] + 1).to_f32() / tile)
+}
+
+fn blend(color: u8, team: u8, mask: u32, alpha: u32) -> u8 { (color.to_u32() * (255 * (255 - mask) + team.to_u32() * mask) / 255 * alpha / 65025).to_u8() }
+
+/// The cells of a sheet from the repository, each with its corner in the file.
+fn searched(from: Vec<u8>, width: i32, height: i32, columns: i32, rows: i32) -> Vec<(Cell, i32, i32)> {
+    let (cw, ch) = (width / columns, height / rows)
+    if cw == 0 || ch == 0 { return [] }
+    let out: Vec<(Cell, i32, i32)> = []
+    for n in 0..columns * rows {
+        let (x, y) = (n % columns * cw, n / columns * ch)
+        let c = trim(from, width, x, y, cw, ch)
+        out.push((c, x + cw / 2 + c.dx, y + ch * 82 / 100 + c.dy))
+    }
+    out
+}
+
+/// The same for a sheet of a release, from what `pack/tighten` wrote down. Nothing if that doesn't fit the picture.
+fn written(text: str, count: i32, half: bool, width: i32, height: i32) -> Vec<(Cell, i32, i32)> {
+    let n = [std.num.parse_i32(w) ?? -1 for w in text.replace("\n", " ").trim().split(" ")]
+    if n.len().to_i32() != 2 + count * 6 || n.find({ v => v < 0 || v > 1 << 20 }) is .Some(_) { return [] }
+    if half { for v in mut n { v /= 2 } }
+    let out: Vec<(Cell, i32, i32)> = []
+    for i in 0..count.to_u64() {
+        let q = n.slice(2 + i * 6, 8 + i * 6)
+        if q[0] + q[4] > width || q[1] + q[5] > height || q[2] + q[4] > n[0] || q[3] + q[5] > n[1] { return [] }
+        out.push((Cell { x: 0, y: 0, w: q[4], h: q[5], dx: q[2] - n[0] / 2, dy: q[3] - n[1] * 82 / 100 }, q[0], q[1]))
+    }
+    out
+}
+
+/// The part of a cell that isn't empty.
+fn trim(pixels: Vec<u8>, width: i32, x: i32, y: i32, w: i32, h: i32) -> Cell {
+    let left = w
+    let right: i32 = -1
+    let top = h
+    let bottom: i32 = -1
+    for row in 0..h {
+        for column in 0..w {
+            if pixels[(((y + row) * width + x + column) * 4 + 3).to_u64()] < 6 { continue }
+            left = std.num.min(left, column)
+            right = std.num.max(right, column)
+            top = std.num.min(top, row)
+            bottom = row
+        }
+    }
+    if right < 0 { return Cell { x: 0, y: 0 } }
+    Cell { x: 0, y: 0, w: right - left + 1, h: bottom - top + 1, dx: left - w / 2, dy: top - h * 82 / 100 }
+}
+
+fn upload(c: Cut) -> Look needs { raylib.RL } {
+    let id = raylib.RL.rlLoadTexture(c.pixels, c.w, c.h, raylib.R8G8B8A8, 1)
+    let texture = raylib.Texture { id, width: c.w, height: c.h, mipmaps: 1, format: raylib.R8G8B8A8 }
+    raylib.RL.GenTextureMipmaps(mut texture)
+    raylib.RL.SetTextureFilter(texture, raylib.TEXTURE_FILTER_TRILINEAR)
+    Look { cells: c.cells.clone(), texture, grain: if c.job.half { 2.0 } else { 1.0 }, left: c.left, right: c.right }
+}
+
+/// Draws one cell with its ground point at a place in points. `size` is points for each pixel of the file.
+/// Only between `BeginBlendMode(BLEND_ALPHA_PREMULTIPLY)` and its end.
+/// `mark` tells the light what it is, see `Light.fighter`.
+fn Look.draw(l: Look, cell: u64, x: f32, y: f32, size: f32, face: f32, tone: raylib.Color, mark: f32 = 0.0) needs { raylib.RL } {
+    // Sheets arrive a row at a time. Until a pose is there, the fighter stands.
+    let n = if l.cells[cell].w == 0 { 0 } else { cell }
+    let c = l.cells[n]
+    let w = c.w.to_f32()
+    raylib.RL.DrawTexturePro(l.texture, rect(c.x.to_f32() + mark * l.texture.width.to_f32(), c.y.to_f32(), if face < 0.0 { -w } else { w }, c.h.to_f32()), l.place(n, x, y, size, face), point(0.0, 0.0), 0.0, tone)
+}
+
+/// The standing fighter from the head down as far as it fits, in the colour it has on the board.
+fn Look.bust(l: Look, to: raylib.Rectangle, hex: u32) needs { raylib.RL } {
+    let c = l.cells[0]
+    paint(to, rgb(shade(hex, 0.35)))
+    let (w, h) = (c.w.to_f32(), c.h.to_f32())
+    // All of its width, or all of its height if it is wide.
+    let k = std.f32.max(to.width / w, to.height / h)
+    let (wide, high) = (std.f32.min(to.width / k, w), std.f32.min(to.height / k, h))
+    raylib.RL.BeginBlendMode(raylib.BLEND_ALPHA_PREMULTIPLY)
+    raylib.RL.DrawTexturePro(l.texture, rect(c.x.to_f32() + (w - wide) / 2.0, c.y.to_f32(), wide, high), to, point(0.0, 0.0), 0.0, WHITE)
+    raylib.RL.EndBlendMode()
+}
+
+/// Where that cell lands on the screen.
+fn Look.place(l: Look, cell: u64, x: f32, y: f32, size: f32, face: f32) -> raylib.Rectangle {
+    let c = l.cells[cell]
+    let zoom = size * l.grain
+    let w = c.w.to_f32()
+    rect(if face < 0.0 { x - (c.dx.to_f32() + w) * zoom } else { x + c.dx.to_f32() * zoom }, y + c.dy.to_f32() * zoom, w * zoom, c.h.to_f32() * zoom)
+}
+
+/// The first cell as a house that caves in, `t` from 0 to 1: it breaks into pieces, the middle ones first, which drop
+/// by up to `down` pixels of the screen, turn, and go out in the dust. Nothing comes to lie above `ground`.
+fn Look.draw_broken(l: Look, x: f32, y: f32, size: f32, down: f32, ground: f32, t: f32, seed: u32, grid: (i32, i32)) needs { raylib.RL } {
+    let c = l.cells[0]
+    let r = l.place(0, x, y, size, 1.0)
+    let (nx, ny) = (grid.0.to_f32(), grid.1.to_f32())
+    let (w, h) = (r.width / nx, r.height / ny)
+    for j in 0..grid.1 {
+        for i in 0..grid.0 {
+            let k = seed * 31 + (j * grid.0 + i).to_u32()
+            let (u, v) = (i.to_f32(), j.to_f32())
+            let edge = std.f32.max(((u + 0.5) / nx - 0.5).abs(), ((v + 0.5) / ny - 0.5).abs()) * 2.0
+            let late = 0.25 * edge + 0.2 * chance(k)
+            let f = std.f32.clamp((t - late) / (1.0 - late), 0.0, 1.0)
+            if f >= 1.0 { continue }
+            let small = 1.0 - 0.3 * f
+            let from = rect(c.x.to_f32() + u * c.w.to_f32() / nx, c.y.to_f32() + v * c.h.to_f32() / ny, c.w.to_f32() / nx, c.h.to_f32() / ny)
+            // Nothing slides out in front of the house, or stays in the air behind it.
+            let from_y = r.y + (v + 0.5) * h
+            let end = std.f32.min(std.f32.max(from_y + down, ground + h * (0.5 + chance(k + 900))), r.y + r.height - h * small / 2.0)
+            let to = rect(r.x + (u + 0.5) * w, from_y + (end - from_y) * std.f32.min(1.4 * f * f, 1.0), w * small, h * small)
+            raylib.RL.DrawTexturePro(l.texture, from, to, point(w * small / 2.0, h * small / 2.0), 70.0 * f * (chance(k + 500) - 0.5), faint(shade(0xffffff, 1.0 - 0.45 * f), (1.0 - f) * 2.5))
+        }
+    }
+}
+
+/// A colour for that mode.
+fn faint(hex: u32, share: f32) -> raylib.Color {
+    let k = std.f32.clamp(share, 0.0, 1.0)
+    let c = rgb(hex)
+    raylib.Color { r: (c.r.to_f32() * k).to_u8(), g: (c.g.to_f32() * k).to_u8(), b: (c.b.to_f32() * k).to_u8(), a: (255.0 * k).to_u8() }
+}
+
+test "the team colour goes where the mask is white" {
+    assert blend(200, 100, 0, 255) == 200
+    assert blend(200, 0, 255, 255) == 0
+    assert blend(255, 128, 255, 255) == 128
+    assert blend(255, 255, 0, 128) == 128
+}
+
+test "half the size keeps the colour at the edge" {
+    provide { std.sys.Host, raylib.Pixels } {
+        // 4 by 2 pixels, the first opaque and all others clear.
+        let path = "${std.r#test.TempDir.with_prefix("half")?.keep()}/dot.png"
+        std.sys.Fs.write(path, std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAQAAAACCAYAAAB/qH1jAAAAEElEQVR4nGM4kWL0nwEfAABKWgJewYD15QAAAABJRU5ErkJggg==", .Standard)?)?
+        let (small, w, h) = read_pixels(path, raylib.R8G8B8A8, true)
+        assert w == 2 && h == 1 && small == [200, 100, 50, 63, 0, 0, 0, 0]
+    }
+}
+
+test "a picture in two files is known by its name and gets its opacity, and half a one is refused" {
+    provide { std.sys.Host, raylib.Pixels } {
+        let folder = std.r#test.TempDir.with_prefix("pair")?.keep()
+        // 8 by 8 pixels of one red, the first a quarter opaque, and an opacity of 4 by 8.
+        let colors = std.enc.base64_decode_vec("/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAAIAAgDAREAAhEBAxEB/8QAFAABAAAAAAAAAAAAAAAAAAAAB//EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAHCP/EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/ACwFLDf/2Q==", .Standard)?
+        let opacity = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAgAAAAICAAAAADhZOFXAAAAFUlEQVR42mNw+A8BjP8ZIICJgRwGACTMCEZ59KEaAAAAAElFTkSuQmCC", .Standard)?
+        let narrow = std.enc.base64_decode_vec("iVBORw0KGgoAAAANSUhEUgAAAAQAAAAICAAAAAD7WAHZAAAAFklEQVR42mNw+P//P+N/BgYGJgZ8BACbTARKoxsebQAAAABJRU5ErkJggg==", .Standard)?
+        std.sys.Fs.write("$folder/oak.alpha.png", opacity.clone())?
+        std.sys.Fs.write("$folder/ash.png", opacity)?
+        for wrong in [try { files(folder)?; "" } catch { rules.BadData { file, why, .. } => "$file: $why" }, try { let _ = load_picture("$folder/oak.png")?; "" } catch { rules.BadData { file, why, .. } => "$file: $why" }] {
+            assert wrong.contains("oak.alpha.png: ") && wrong.contains("oak.jpg is missing")
+        }
+        std.sys.Fs.write("$folder/oak.jpg", colors)?
+        let names = files(folder)?
+        assert names.len() == 2 && names.contains("oak.png") && names.contains("ash.png")
+        let (pixels, w, h) = read_pixels("$folder/oak.png", raylib.R8G8B8A8, false)
+        assert w == 8 && h == 8 && pixels[..8] == [199, 60, 19, 64, 199, 60, 19, 255]
+        let (grey, w, h) = read_pixels("$folder/ash.png", raylib.GRAYSCALE, true)
+        assert w == 4 && h == 4 && grey.len() == 16 && grey[1] == 255
+        std.sys.Fs.write("$folder/oak.alpha.png", narrow)?
+        let wrong = try { let _ = load_picture("$folder/oak.png")?; "" } catch { rules.BadData { file, why, .. } => "$file: $why" }
+        assert wrong.contains("oak.jpg: it has another size")
+        // In the middle of a match it is no reason to end the game.
+        assert cut(Job { path: "$folder/oak.png", slot: 0 }).damaged
+        std.sys.Fs.remove("$folder/oak.alpha.png")?
+        let wrong = try { let _ = load_picture("$folder/oak.png")?; "" } catch { rules.BadData { file, why, .. } => "$file: $why" }
+        assert wrong.contains("oak.jpg: ") && wrong.contains("oak.alpha.png is missing")
+    }
+}
+
+test "a tower reaches from its left to its right wall, and its own shadow doesn't count" {
+    // Ten pixels are a tile, and the ground point is in the middle of the lower row.
+    let pixels: Vec<u8> = []
+    for n in 0..20 { for v in [0u8, 0, 0, if n % 10 >= 3 && n % 10 < 7 { 255 } else if n % 10 == 7 { 90 } else { 0 }] { pixels.push(v) } }
+    let (left, right) = standing(pixels, 10, Cell { x: 0, y: 0, w: 10, h: 2, dx: -5, dy: 0 }, 10.0)
+    assert std.f32.abs(left + 0.2) < 0.001 && std.f32.abs(right - 0.2) < 0.001
+    assert standing(pixels, 10, Cell { x: 0, y: 0, w: 10, h: 2, dx: -5, dy: -9 }, 10.0) == (0.0, 0.0)
+}
+
+test "a cell loses its empty border" {
+    let pixels: Vec<u8> = Vec.filled(10 * 10 * 4, 0)
+    pixels[(8 * 10 + 5) * 4 + 3] = 255
+    pixels[(7 * 10 + 6) * 4 + 3] = 255
+    let c = trim(pixels, 10, 0, 0, 10, 10)
+    assert c.w == 2 && c.h == 2 && c.dx == 0 && c.dy == -1
+}
+
+test "a sheet of a release is cut like the one it was made from, and without its list it is no use" {
+    provide { std.sys.Host, raylib.Pixels } {
+        let folder = std.r#test.TempDir.with_prefix("tight")?.keep()
+        // 8 by 5 cells of 8 by 8 pixels, two of them empty, then what `pack/tighten` made of them.
+        let made = [
+            ("oak.png", "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAYAAABOzvzpAAACEUlEQVR42mNkgAKREwz/GZDAGwsGRgYqAuWjzCjm37X+S1XzyQVMDCMcsBCrUPI4I0oMPrf8T9UY1DjCgmL+DZs/jKMpYDClAEJA7hgTSgw+svpH1RjUPcyKYv5l29+MoylgFIwCigHR+chxPydKHtzv+J2qeTxgDw+K+RtcvlDV/Pid/CjmL3T/yDhaBlCzFnDbx4USwrucvlE1BkN386KYv9r182gtQNUUYHOAAyWEjzj8oGoMeu/lRjF/q/NXqpoftYsPxfxlbp8YR1PAKBgF1GsHEAJ524RQ8uAkr3dUzeO1m0VRzG/2fT1aC1C1FkjZIYASwnM8PlA1Bou3CqOY3+v9lqrmN20SQzG/zu/VaC1A1ZZg5nZBlBCe7vmeqjFYsUUExfwOnzdUNb99oziK+ZX+L0f7AqNgFCC1A3o2SKDkkZKAF1TNg7PXSqOYnxr8lKrmr1olh2J+WNij0VqAqrXAxPWSKCGcH/icqjG4YI0MivkJIU+oav76lfIo5geGPxytBUhKAYTAtHVSKCGcFfSMqjG4dLUsivnRoY9H+wKjYBTQcTxg53JFlDzoHnmfqnn8xBIVFPMtYu5Q1fzrC9VRzNeMvzlaC1C1Fti3TAklhJ2i7lE1Bs8uVkUx3zj29mgtQNUUsGWFAkoI+0Q8oGoMHl6qjGK+bfRdqpp/aZEaivl6cbdG+wKjYBQQBgC6DZdMs9kH0QAAAABJRU5ErkJggg==")
+            ("oak.mask.png", "iVBORw0KGgoAAAANSUhEUgAAAEAAAAAoCAAAAABrpaM1AAAAL0lEQVR42u3SIQ4AAAjDwIb//xn0JBY6U78cOKB711x54FMHWR3oQAc60IEOjjkYnLlLv7wXLYwAAAAASUVORK5CYII=")
+            ("ash.tight.png", "iVBORw0KGgoAAAANSUhEUgAACAAAAAAICAYAAABtGx86AAACeklEQVR42u3cO1TOcRzH8UrOcb/mkksuuQ4sLUWdo4culPTQhSepgYFBAwODBgYGDQwMGoRCDwoVPSjnFFosDCJFiYcUEXGOyKjP9xz/YzDQeb+233lvv/3zDQxpCOgPGKAzMiBw4Dv8zhDpzcu/S4+tHS69NvaL9NSbo6SXr/okPad6rPSihA/Sd1ZNkH50zTvp+65Okn5g7Vvph8unSt+d+lr6iYvTpW/b8FJ6aWmY9IyMNunVZ+dIT9j0THrDmXnSIzc/lf6oaKH0xTmPpYfeC5Tuj+qXvqg+WHpjdJ/0+JoR0n2uXunpN0ZL98b1SN96fZz0wsRu6bsqJ0ovSOqSvv/KZOn5KR3Sj5SFSs9z+6WfvDBDem5au/Sy87OkuzNbpdeUzJXu8rRIv396vvSI7CbpYXeDpLct+yF9Sd1Q6Q9jvkmPvj1Mev2Kr9KTbo2UXrnys3SPb4z0kviP0rdfGy/9+Or30vdUhEg/lNwp/eDlKdL3rnsj/diladJ3rH8lvdg7U3pW+gvpFedmS0/e+Fx6XXG49JisZukPTi2QvnTLE+kAAAAAAAAAAAAAfgniCwAAAAAAAAAAAAAA+P8F8wXA79nFv2UX/5Zd/Ft28W/Zxb9lF/+WXfxbdvFv2cW/ZRf/ll38W3bxb7H4BwAAAAAAAAAAAP4cFwAAAAAAAAAAAAAAABgEuADwj/NH9TsuoBuj+xy7z9Xr2L1xPY69MLHbsRckdTn2/JQOx57n9jv23LR2x+7ObHXsLk+LY4/IbmJhDgAAAAAAAAAAAGBQ4AIAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAB/xU9sjsLpUibJewAAAABJRU5ErkJggg==")
+            ("ash.tight.mask.png", "iVBORw0KGgoAAAANSUhEUgAACAAAAAAICAAAAABIcEDmAAAAPElEQVR42u3YsQ0AAARFQbH/zmxByF2j170f8UTVzAWAD9ILAICzhQ4AWAAAgM0yV+gAYAEAAAAAAABGNFNHS7sYAR1hAAAAAElFTkSuQmCC")
+        ]
+        for f in made { std.sys.Fs.write("$folder/${f.0}", std.enc.base64_decode_vec(f.1, .Standard)?)? }
+        let list = "8 8 0 0 2 0 4 6 104 0 2 2 4 4 200 0 2 4 4 2 8 0 2 0 4 6 112 0 2 2 4 4 208 0 2 4 4 2 304 0 0 0 0 0 304 0 0 0 0 0 216 0 2 4 4 2 16 0 2 0 4 6 120 0 2 2 4 4 224 0 2 4 4 2 24 0 2 0 4 6 128 0 2 2 4 4 232 0 2 4 4 2 32 0 2 0 4 6 136 0 2 2 4 4 240 0 2 4 4 2 40 0 2 0 4 6 144 0 2 2 4 4 248 0 2 4 4 2 48 0 2 0 4 6 152 0 2 2 4 4 256 0 2 4 4 2 56 0 2 0 4 6 160 0 2 2 4 4 264 0 2 4 4 2 64 0 2 0 4 6 168 0 2 2 4 4 272 0 2 4 4 2 72 0 2 0 4 6 176 0 2 2 4 4 280 0 2 4 4 2 80 0 2 0 4 6 184 0 2 2 4 4 288 0 2 4 4 2 88 0 2 0 4 6 192 0 2 2 4 4 296 0 2 4 4 2 96 0 2 0 4 6"
+        std.sys.write_text("$folder/ash.tight.txt", list)?
+        for half in [false, true] {
+            let job = Job { path: "$folder/oak.png", mask: "$folder/oak.mask.png", color: 0x2040ff, slot: 0, columns: COLUMNS, rows: ROW_COUNT, half }
+            let (one, two) = (cut(job.clone()), cut(Job { path: "$folder/ash.png", mask: "$folder/ash.mask.png", ..job }))
+            assert one.cells.len() == 40 && one.pixels == two.pixels
+            for i in 0..40u64 { assert one.cells[i].w == two.cells[i].w && (one.cells[i].w == 0 || one.cells[i] == two.cells[i]) }
+        }
+        // A dragon's has a sixth row, and neither passes for the other.
+        let long = Job { path: "$folder/ash.png", slot: 0, columns: COLUMNS, rows: ROW_COUNT + 1, match_no: 0 }
+        assert cut(long.clone()).cells.is_empty()
+        std.sys.write_text("$folder/ash.tight.txt", "$list${" 0 0 2 0 4 6".repeat(8)}")?
+        assert cut(long.clone()).cells.len() == 48 && cut(Job { rows: ROW_COUNT, ..long }).cells.is_empty()
+        assert files(folder)?.contains("ash.png") && files(folder)?.contains("ash.mask.png")
+        for wrong in ["", "no list", list.replace("8 8 ", "8 "), list.replace("8 8 0 0", "8 8 2046 0")] {
+            std.sys.write_text("$folder/ash.tight.txt", wrong)?
+            assert cut(Job { path: "$folder/ash.png", slot: 0, columns: COLUMNS, rows: ROW_COUNT }).damaged
+        }
+        assert written("8 8 2147483647 2147483647 0 0 2147483647 2147483647", 1, false, 64, 64).is_empty()
+        std.sys.Fs.remove("$folder/ash.tight.txt")?
+        assert cut(Job { path: "$folder/ash.png", slot: 0, columns: COLUMNS, rows: ROW_COUNT }).damaged
+    }
+}
+
+test "the curtain waits for what has to be there, whatever else comes before, and a damaged file is told once" {
+    provide { std.sys.Host } {
+        let bench = Bench.new()
+        defer bench.release()
+        let art = Art.new()?
+        provide { Workshop.Open(bench) } {
+            art.ask(Job { path: "mine.png", slot: 0 })
+            art.early = false
+            art.ask(Job { path: "wall.png", slot: 0 })
+        }
+        let (mine, wall) = (bench.jobs.recv()?, bench.jobs.recv()?)
+        assert art.note(Cut { job: wall.clone() }) && art.came == 1 && !art.ready()
+        assert !art.note(Cut { job: Job { match_no: 7, ..mine.clone() } }) && !art.ready()
+        assert art.trouble().is_empty()
+        assert art.note(Cut { job: mine, damaged: true }) && art.ready()
+        assert art.trouble().contains("damaged") && art.trouble().is_empty()
+    }
+}
+
+test "a tile gets the same picture whatever order they arrive in, and never another one before that" {
+    provide { std.sys.Host } {
+        let house = large(L_HOUSE, 0)
+        let shown: Vec<Vec<str>> = []
+        for order in [[0u64, 1, 2, 3, 4, 5], [5, 4, 3, 2, 1, 0], [3, 0, 5, 1, 4, 2]] {
+            let bench = Bench.new()
+            defer bench.release()
+            let art = Art.new()?
+            art.terrain.clear()
+            for name in ["rocks", "rocks-2", "rocks-3", large_name(house, 0), large_name(house, 1), large_name(house, 2)] { art.terrain.insert("$name.png") }
+            provide { Workshop.Open(bench) } {
+                art.want_one(0, ROCKS, false)
+                art.want_one(0, house, false)
+            }
+            let jobs = [bench.jobs.recv()? for _ in 0..6]
+            let now: Vec<str> = Vec.filled(40, "")
+            for n in order {
+                art.take(jobs[n], Look { cells: [], texture: raylib.Texture { id: 0, width: 0, height: 0, mipmaps: 0, format: 0 }, grain: n.to_f32() })
+                for i in 0..40u64 {
+                    let at = if i < 20 { art.stand(0, ROCKS, i.to_u32()) } else { art.design(Part { x: 0, y: 0, w: 1, h: 1, what: L_HOUSE, size: 0, land: 0, house: 0, turn: i }, L_HOUSE) }
+                    let name = if at is .Some(l) { jobs[art.looks[l].grain.to_u64()].path.clone() } else { "" }
+                    assert now[i].is_empty() || now[i] == name
+                    now[i] = name
+                }
+            }
+            // Every picture is somewhere.
+            for j in jobs { assert now.contains(j.path) }
+            shown.push(now)
+        }
+        assert !shown[0].contains("") && shown[0] == shown[1] && shown[0] == shown[2]
+    }
+}
+
+test "of the units that are gone, the one that went first makes room, and nobody who is needed" {
+    provide { std.sys.Host } {
+        let art = Art.new()?
+        art.slots = Vec.filled(8, -2)
+        let look = Look { cells: [], texture: raylib.Texture { id: 0, width: 1024, height: 768, mipmaps: 1, format: 0 }, grain: 1.0 }
+        for (slot, now) in [(0u64, 50.0f64), (2, 20.0), (4, 30.0)] {
+            art.now = now
+            art.take(Job { path: "", slot }, look.clone())
+        }
+        // On its way.
+        art.slots[6] = -1
+        assert art.now == 30.0 && art.oldest() == .None
+        art.now = 45.0
+        assert art.oldest() == .Some(2)
+        art.looks[1].used = 45.0
+        assert art.oldest() == .Some(4)
+        art.held = ROOMY - bytes(1024, 768)
+        assert art.room(ROOMY, bytes(1024, 768)) && !art.room(ROOMY, bytes(1024, 769))
+        art.fine = 2.0
+        assert art.room(ROOMY, bytes(1024, 769))
+    }
+}
+
+test "a ground that comes after the quality changed isn't taken, and the curtain waits for the first ones" {
+    provide { std.sys.Host, raylib.RL, raylib.Pixels } {
+        let bench = Bench.new()
+        defer bench.release()
+        let art = Art.new()?
+        // So that nothing goes to a graphics chip, which there is none of here.
+        art.effects = .Some(raylib.Texture { id: 0, width: 1, height: 1, mipmaps: 1, format: 0 })
+        art.ground_files.insert("plain.fine.png")
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        provide { Workshop.Open(bench) } {
+            art.want_grounds(board, false)
+            assert art.wanted.contains(0) && !art.ready() && art.first.to_u64() == art.wanted.len()
+            let coarse = bench.jobs.recv()?
+            assert coarse.first && coarse.path == "data/art/ground/plain.png"
+            assert cut(coarse.clone()).w > 0 && cut(Job { path: "none.png", slot: 0, ground: true }).damaged
+            // Nothing is asked for twice, and a finer one only for what is there.
+            let sent = art.sent
+            art.want_grounds(board, true)
+            assert art.sent == sent
+            art.grounds[0] = art.effects
+            art.want_grounds(board, true)
+            art.want_grounds(board, true)
+            assert art.sent == sent + 1
+            assert !art.suits(Cut { job: coarse.clone(), w: 1 })
+            assert art.suits(Cut { job: Job { path: "data/art/ground/plain.fine.png", ..coarse.clone() }, w: 1 })
+            // Units that need the room get it.
+            art.held = ROOMY
+            art.want_grounds(board, true)
+            assert art.finer > 0 && art.sent == sent + 2 && art.suits(Cut { job: coarse, w: 1 })
+        }
+    }
+}

@@ -1,0 +1,360 @@
+namespace game
+
+// What the robot of `robot.blood` knows of the turns of a match: one squad to a go, what the red button promises, what
+// the bar counts, the view that comes home, and words that belong to an earlier go. It also keeps the times.
+
+/// A press of the red button: what it promised, and the match when the button came up again.
+struct Press { label: str, meant: Close, to: Option<rules.Spot>, at: Option<rules.Spot>, orders: u64, goes: u64, round: i32, soon: bool, frame: u64 = 0 }
+
+struct Vigil {
+    /// Which match it watches, and how many it has seen begin and end.
+    number: u64 = 0
+    begun: u64 = 0
+    ended: u64 = 0
+    closed: bool = false
+    /// The go of the last look, the round, the squad that was open in it, and for how many frames they have stood.
+    goes: u64 = 0
+    round: i32 = 0
+    open: Option<u64> = .None
+    held: u64 = 0
+    /// Where the view was when the others' deeds began to show, on the clock of `age`, and in which go it was last checked.
+    left: Option<(f32, f32, f32)> = .None
+    left_at: f32 = 0.0
+    showing: bool = false
+    judged: u64 = 0
+    /// It keeps its hands still while the others play, so that nothing but the game moves the view.
+    still: bool = false
+    waited: u64 = 0
+    /// A press that is still to come up, and the one whose effect is awaited.
+    armed: str = ""
+    due: u64 = 0
+    press: Option<Press> = .None
+    /// Words on the screen, and the go and the time they came up in.
+    words: Map<str, (u64, f32)> = Map.new()
+    /// When this go began and when the computer began to think, on the real clock, and what it has thought in this go.
+    since: u64 = 0
+    pondering: u64 = 0
+    thought: u64 = 0
+    age: f32 = 0.0
+    turn: u64 = 0
+    away: bool = false
+    /// One line for each go, each long frame and each match.
+    times: str = ""
+    jams: str = ""
+    jammed: u64 = 0
+    matches: str = ""
+    /// The players whose oath is written down already, one bit for each, and how many orders it has read.
+    vowed: u32 = 0
+    orders: u64 = 0
+}
+
+/// What a red button's words promise about the orders that follow. Nothing if they were kept.
+fn broken_promise(p: Press, orders: Vec<rules.Order>) -> str {
+    if orders.len() <= p.orders { return "" }
+    let o = orders[p.orders].clone()
+    // The clock and whoever leaves don't ask a button.
+    if o is .TimeUp | .Leave { .. } { return "" }
+    match p.meant {
+        .Stay(i) => if o is .Act { squad, to, target, .. } && squad == i && p.at == .Some(to) && target is .None { "" } else { "it didn't let that squad stay" }
+        .Walk(i) => if o is .Act { squad, to, target, .. } && squad == i && p.to == .Some(to) && target is .None { "" } else { "it didn't send that squad to the marked tile" }
+        .End(_) => if o is .EndTurn { "" } else { "it didn't end the go" }
+        _ => "it gave an order though no squad was meant"
+    }
+}
+
+/// The words the red button must have now, by the rules alone.
+fn owed(b: Battle) -> str {
+    if b.m.turn != b.me { return "Waiting for " }
+    if b.m.chosen is .Some(j) { return if b.picked == .Some(j) && b.to is .Some(_) { "Move there" } else { "End turn" } }
+    let i = b.picked ?? return "Choose a squad"
+    let q = b.m.squads[i]
+    if q.owner != b.me || q.hp <= 0 || q.done { "Choose a squad" } else if b.to is .Some(_) { "Move there" } else { "Stay here" }
+}
+
+/// The number in "3 left" or "3 to play", or nothing for other words.
+fn count_in(words: str) -> Option<i64> {
+    let end = if words.ends_with(" left") { 5u64 } else if words.ends_with(" to play") { 8 } else { return .None }
+    let n = std.num.parse_i64(words[..words.len() - end]) ?? -1
+    if n < 0 { .None } else { .Some(n) }
+}
+
+/// How many squads each player has left in this round, in the order of the bar, without those who have none.
+fn left_in(m: rules.Match) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for p in m.order {
+        let n = [q for q in m.squads if q.owner == p && q.hp > 0 && !q.done].len().to_i64()
+        if n > 0 && m.players[p].playing { out.push(n) }
+    }
+    out
+}
+
+/// A squad that has begun its go without being the one that is open, among those of `whose`, or of everybody.
+fn second_open(m: rules.Match, whose: Option<u64>) -> Option<u64> {
+    for i in 0..m.squads.len() {
+        let q = m.squads[i]
+        if q.hp > 0 && q.acted() && !q.done && m.chosen != .Some(i) && (whose is .None || whose == .Some(q.owner)) { return .Some(i) }
+    }
+    .None
+}
+
+/// One look at the match, in every frame before the robot does anything.
+fn Robot.watch(mut r: Robot, a: App, b: Battle) needs { raylib.RL, std.sys.Fs } {
+    // The picture of the last frame must be of this match, and of nothing that lay over it.
+    if !b.reel.is_empty() || !b.recalled.is_empty() || r.place != "match" { r.vigil.held = 0 }
+    if !b.reel.is_empty() || !b.recalled.is_empty() { return }
+    let real = std.perf.now_ns()
+    let map = b.m.board.name.clone()
+    let alone = a.line.guest.is_empty()
+    if r.vigil.number != b.number {
+        r.vigil = Vigil { number: b.number, begun: r.vigil.begun, ended: r.vigil.ended, times: std.mem.take(mut r.vigil.times), jams: std.mem.take(mut r.vigil.jams), jammed: r.vigil.jammed, matches: std.mem.take(mut r.vigil.matches), since: real }
+    }
+    if b.placing { return }
+    if r.vigil.round == 0 {
+        r.vigil.begun += 1
+        r.vigil.round = b.m.round
+        r.vigil.goes = b.m.goes
+        r.vigil.turn = b.m.turn
+        r.vigil.since = real
+        r.vigil.matches.push("begins\t$map\t${goal_name(b.m.goal)}\t${b.m.players.len()} players\t${b.m.score.len()} sides\t${b.m.players[b.me].brought} points\tlevels ${std.text.join(["$l" for l in a.computers()], " ")}\t${b.m.squads.len()} squads\tstep ${r.step}\n")
+    }
+    for p in 0..b.m.players.len() {
+        let bit = 1u32 << p.to_u32()
+        if !b.m.players[p].sworn || r.vigil.vowed & bit != 0 || b.m.players[p].people >= rules.NO_OATH { continue }
+        r.vigil.vowed = r.vigil.vowed | bit
+        r.vigil.matches.push("oath\t$map\t${rules.OATHS[b.m.players[p].people].people}\t${if p == b.me { "me" } else { "other" }}\tround ${b.m.round}\tstep ${r.step}\n")
+    }
+    if b.m.orders.len() < r.vigil.orders { r.vigil.orders = b.m.orders.len() }
+    while r.vigil.orders < b.m.orders.len() {
+        if b.m.orders[r.vigil.orders] is .Act { squad, target: .Some(.Skill(_)), .. } && squad < b.m.squads.len() {
+            r.vigil.matches.push("skill\t$map\t${rules.SKILLS[b.m.stats[b.m.squads[squad].kind].skill].name}\t${a.book.units[b.m.squads[squad].kind].id}\tround ${b.m.round}\tstep ${r.step}\n")
+        }
+        r.vigil.orders += 1
+    }
+    if b.m.over && !r.vigil.closed {
+        r.vigil.closed = true
+        r.vigil.ended += 1
+        r.vigil.matches.push("ends\t$map\t${goal_name(b.m.goal)}\tround ${b.m.round}\t${if b.m.winner == .Some(b.team()) { "won" } else if b.m.winner is .None { "drawn" } else { "lost" }}\tstep ${r.step}\n")
+    }
+    // The others think on another thread. What counts is how long the player waits for them.
+    if b.thinking && r.vigil.pondering == 0 { r.vigil.pondering = real }
+    if !b.thinking && r.vigil.pondering != 0 {
+        r.vigil.thought += real - r.vigil.pondering
+        r.vigil.pondering = 0
+    }
+    if a.line.away().any({ g => g.player == b.m.turn }) { r.vigil.away = true }
+    let place = "match on $map"
+    let same = r.vigil.goes == b.m.goes && r.vigil.round == b.m.round
+    if !same {
+        let who = if r.vigil.turn == b.me { "me" } else if a.line.is_person(r.vigil.turn) { "person" } else { "computer" }
+        let (thought, whole) = (r.vigil.thought / 1_000_000, (real - r.vigil.since) / 1_000_000)
+        r.vigil.times.push("$who\t$map\t${goal_name(b.m.goal)}\t${b.m.squads.len()}\t${r.vigil.round}\t${r.vigil.goes}\t$thought\t$whole\t${((b.age - r.vigil.age) * 1000.0).to_i32()}\t${if r.vigil.away { "away" } else { "" }}\n")
+        if who == "computer" && thought > 2000 { r.find(45, "a computer thought for more than 2 seconds in one go", "$place, ${b.m.squads.len()} squads: about ${thought / 1000} s") }
+        r.vigil.since = real
+        r.vigil.age = b.age
+        r.vigil.thought = 0
+        r.vigil.away = false
+        r.vigil.turn = b.m.turn
+        // Now and then it only watches what the others do.
+        r.vigil.still = b.m.turn != b.me && !b.m.over && r.rng.below(2) == 0
+        r.vigil.waited = 0
+    } else if r.vigil.open is .Some(i) && b.m.chosen is .Some(j) && i != j {
+        r.find(95, "a second squad acts in one go", "$place: ${a.book.units[b.m.squads[j].kind].id} after ${a.book.units[b.m.squads[i].kind].id}")
+    }
+    if second_open(b.m, if alone { .None } else { .Some(b.me) }) is .Some(i) { r.find(95, "a squad has begun its go but isn't the open one", "$place: ${a.book.units[b.m.squads[i].kind].id}") }
+    r.vigil.held = if same && r.vigil.open == b.m.chosen && r.place == "match" && r.settled { r.vigil.held + 1 } else { 0 }
+    r.vigil.goes = b.m.goes
+    r.vigil.round = b.m.round
+    r.vigil.open = b.m.chosen
+    r.watch_press(a, b, place)
+    if r.place != "match" || b.m.over || b.shroud > 0.0 || b.telling || a.line.lost() is .Some(_) { return }
+    if r.vigil.held > 3 && r.calm > 1 { r.watch_words(a, b, place, alone) }
+    r.watch_view(a, b, place)
+}
+
+/// The button goes down in this frame: what it says is held against what the match says now. Called before the game
+/// hears of it. What comes of it is there in the next frame.
+fn Robot.note_press(mut r: Robot, a: App, b: Battle) {
+    if !r.vigil.armed.is_empty() && r.downs >= r.vigil.due {
+        let label = std.mem.take(mut r.vigil.armed)
+        // What happened before is being shown, with other buttons in that place.
+        if !b.reel.is_empty() || !b.recalled.is_empty() { return }
+        let meant = b.close()
+        let at: Option<rules.Spot> = if meant is .Stay(i) | .Walk(i) | .End(i) { .Some(b.m.squads[i].at) } else { .None }
+        let soon = b.age - b.pressed < TWICE + 0.1 || b.age - b.meant_at < MEANT + 0.1 || b.stage.now - b.banner < 1.3 || b.swearing || b.ending || b.telling || b.wish is .Some(_) || !b.stage.still() || b.onward is .Some(_) || a.line.busy() || r.place != "match"
+        // Only what stood there when the button went down is a promise.
+        if label.starts_with(b.close_words(a.book).0) { r.vigil.press = .Some(Press { label, meant, to: b.to, at, orders: b.m.orders.len(), goes: b.m.goes, round: b.m.round, soon, frame: r.frame }) }
+    }
+}
+
+fn Robot.watch_press(mut r: Robot, a: App, b: Battle, place: str) needs { std.sys.Fs } {
+    let p = r.vigil.press.clone() ?? return
+    // A guest hears only what came of it.
+    if b.wish is .Some(_) { return }
+    // An order that comes later is another click's.
+    if a.line.guest.is_empty() && b.m.orders.len() > p.orders && !p.soon {
+        let why = broken_promise(p, b.m.orders)
+        if !why.is_empty() { r.find(90, "the red button does something else", "$place: \"${p.label}\", but $why") }
+        r.vigil.press = .None
+    } else if b.m.goes != p.goes || b.m.over { r.vigil.press = .None } else if r.frame - p.frame > 2 {
+        if !p.soon && a.line.guest.is_empty() && !(p.meant is .Wait | .Nobody) { r.find(80, "the red button does nothing", "$place: \"${p.label}\"") }
+        r.vigil.press = .None
+    }
+}
+
+/// What the bar and the red button say, and words that were there some goes ago.
+fn Robot.watch_words(mut r: Robot, a: App, b: Battle, place: str, alone: bool) needs { raylib.RL, std.sys.Fs } {
+    let (w, h) = (raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+    let texts = [i for i in 0..r.seen.len() if r.seen[i].kind == SEE_TEXT && !r.seen[i].world && !r.seen[i].tip]
+    let told: Vec<(f32, i64)> = []
+    for i in texts {
+        let s = r.seen[i]
+        if s.at.y + s.at.height < TOP.to_f32() * h / 720.0 && s.at.x < w && count_in(s.words) is .Some(n) { told.push((s.at.x, n)) }
+    }
+    told.sort_by_key { t => (t.0 * 10.0).to_i64() }
+    let said = [t.1 for t in told]
+    // A guest can count only their own.
+    if alone {
+        let must = left_in(b.m)
+        if said != must { r.find(85, "the bar counts wrong", "$place, in \"${std.text.join([r.seen[i].words.clone() for i in texts if r.seen[i].at.y < TOP.to_f32() * h / 720.0], " / ")}\": it says ${std.text.join(["$n" for n in said], ", ")}, and it is ${std.text.join(["$n" for n in must], ", ")}") }
+    } else {
+        let mine = [q for q in b.m.squads if q.owner == b.me && q.hp > 0 && !q.done].len().to_i64()
+        if mine > 0 && !said.contains(mine) { r.find(85, "the bar counts wrong", "$place: it says ${std.text.join(["$n" for n in said], ", ")}, and the guest has $mine") }
+    }
+    let promise = owed(b)
+    let reds: Vec<str> = ["Waiting for ", "Choose a squad", "Stay here", "Move there", "End turn"]
+    for i in texts {
+        let s = r.seen[i]
+        if s.at.x < w * 0.6 || s.at.y < h * 0.75 { continue }
+        if reds.find({ k => s.words.starts_with(k) }) is .Some(k) && k != promise { r.find(85, "the red button says something else than the match", "$place: \"${s.words}\", and it should be \"$promise\"") }
+    }
+    if b.my_turn() && texts.any({ i => r.seen[i].words == "Wait for your turn" }) { r.find(70, "words of an earlier go", "$place: \"Wait for your turn\" in the player's own go") }
+    if !b.my_turn() && texts.any({ i => r.seen[i].words == "Skip the round?" }) { r.find(70, "words of an earlier go", "$place: \"Skip the round?\" in the go of another player") }
+    // Anything in the middle of the screen that has come up and then stays through the goes of others. The card of the
+    // squad that is picked or under the mouse may, and stands on either side.
+    let now: Map<str, (u64, f32)> = Map.new()
+    for i in texts {
+        let s = r.seen[i]
+        if s.words.len() < 9 || s.at.x < w * 0.25 || s.at.x > w * 0.7 || s.at.x + s.at.width > w * 0.85 || s.at.y < h * 0.08 || s.at.y > h * 0.85 { continue }
+        let first = r.vigil.words.lookup(s.words) ?? (b.m.goes, b.age)
+        let _ = now.insert(s.words.clone(), first)
+        if b.m.goes >= first.0 + 3 && b.age - first.1 > 12.0 { r.find(40, "words that outlast three goes", "$place: \"${s.words}\"") }
+    }
+    r.vigil.words = now
+}
+
+/// The view goes to what the others do, and must be back when the player's go comes.
+fn Robot.watch_view(mut r: Robot, a: App, b: Battle, place: str) needs { std.sys.Fs } {
+    let shows = b.shows_others() && !b.stage.still()
+    if !shows && b.was_at is .None && !b.homing && (b.m.turn == b.me || !r.vigil.showing) {
+        let (x, y) = b.glide ?? (b.x, b.y)
+        // While its own go is open and before the others show anything, this is where the player looks.
+        if r.vigil.judged == b.m.goes || !r.vigil.showing {
+            r.vigil.left = .Some((x, y, b.zoom))
+            r.vigil.left_at = b.age
+        }
+    }
+    if shows { r.vigil.showing = true }
+    if !b.my_turn() || b.announced != .Some(b.m.goes) || r.vigil.judged == b.m.goes { return }
+    // Everything has come to rest, and the next squad may have been picked.
+    if !b.stage.still() || b.glide is .Some(_) || b.homing || r.vigil.held < 45 { return }
+    r.vigil.judged = b.m.goes
+    let showed = std.mem.take(mut r.vigil.showing)
+    if b.wish is .Some(w) && w.0 != b.m.goes { r.find(70, "something of an earlier go is left", "$place: the wish to end it") }
+    if b.picked is .None && (!b.targets.is_empty() || b.to is .Some(_) || b.reach is .Some(_)) { r.find(70, "something of an earlier go is left", "$place: the targets or the way of a squad that isn't picked") }
+    if b.picked is .Some(i) && b.reach is .Some(_) && b.m.squads[i].owner == b.me && b.m.squads[i].done { r.find(70, "something of an earlier go is left", "$place: the way of a squad that has gone") }
+    if !b.marks.is_empty() && alone_in(a) { r.find(40, "something of an earlier go is left", "$place: a sign of the team in a match alone") }
+    let .Some(v) = r.vigil.left else { return }
+    if !showed || !r.vigil.still || b.steered >= r.vigil.left_at || (v.2 - b.zoom).abs() > 0.01 || b.slid is .Some(_) { return }
+    let far = (v.0 - b.x).abs() + (v.1 - b.y).abs()
+    if far > 2.5 { r.find(65, "the view didn't come home", "$place: ${(far + 0.5).to_i32()} tiles away${if b.opening { ", as a round began" } else { "" }}") }
+}
+
+fn alone_in(a: App) -> bool { a.line.guest.is_empty() && !a.line.table.any({ t => t.has_guests() }) }
+
+/// Whether the robot keeps its hands still now, to see what the game does by itself. Never for long.
+fn Robot.only_watches(mut r: Robot, b: Battle) -> bool {
+    if !r.vigil.still || b.placing || b.m.over || r.place != "match" || b.telling { return false }
+    if b.my_turn() && r.vigil.judged == b.m.goes { return false }
+    r.vigil.waited += 1
+    r.vigil.waited < 1500
+}
+
+/// A frame that took more than 50 ms on the real clock, with what was on the screen and what the robot had done.
+fn Robot.jam(mut r: Robot, took: u64) {
+    let ms = took / 1_000_000
+    if ms <= 50 || r.frame < 30 { return }
+    r.vigil.jammed += 1
+    if r.vigil.jammed > 4000 { return }
+    r.vigil.jams.push("$ms\t${r.place}\t${r.vigil.goes}\t${r.stays}\t${if r.did.is_empty() { "" } else { r.did[r.did.len() - 1].clone() }}\n")
+}
+
+fn Robot.keep_times(r: Robot) needs { std.sys.Fs } {
+    let _ = try std.sys.write_text("${r.folder}/times.txt", r.vigil.times)
+    let _ = try std.sys.write_text("${r.folder}/jams.txt", r.vigil.jams)
+    let _ = try std.sys.write_text("${r.folder}/matches.txt", r.vigil.matches)
+}
+
+/// A match the robot is to play: `map|objective|points|level|sides`, where all but the map may be missing.
+struct Bout { map: str, goal: str = "", points: i32 = 0, level: Option<u64> = .None, teams: bool = false }
+
+fn bouts_in(text: str) -> Vec<Bout> {
+    let out: Vec<Bout> = []
+    for l in text.split(";") {
+        let w = [p.trim() for p in l.split("|")]
+        if w[0].is_empty() { continue }
+        while w.len() < 5 { w.push("") }
+        out.push(Bout { map: w[0].clone(), goal: w[1].clone(), points: (std.num.parse_i64(w[2]) ?? 0).to_i32(), level: ["easy", "normal", "hard"].find_index({ l => l == w[3] }), teams: w[4] == "teams" })
+    }
+    out
+}
+
+/// Lays the choices of the next match on the page, as a player would find those of their last one.
+fn Robot.lay_out(r: Robot, mut a: App) {
+    if r.bouts.is_empty() || !(a.screen is .Play) || !a.line.table.is_empty() { return }
+    let t = r.bouts[r.vigil.begun % r.bouts.len()].clone()
+    let i = a.boards.find_index({ b => std.text.lower(b.name) == std.text.lower(t.map) }) ?? return
+    a.listed = 0
+    if a.map != i { a.choose_map(i) }
+    a.teams = t.teams && a.boards[i].starts.len() == 4
+    for m in a.boards[i].modes.clone() { if std.text.lower(goal_name(m.goal)) == t.goal { a.goal = m.goal } }
+    if a.boards[i].sizes.contains(t.points) { a.points = t.points }
+    if t.level is .Some(l) {
+        a.rivals = [l, l, l]
+        a.allies = [l, l, l]
+        a.horde = l
+    }
+}
+
+test "a robot's list of matches is read, with whatever is missing" {
+    let all = bouts_in("The Iron Door|siege|2000|hard; Crossroads ;|;Four Rivers|rout|750|easy|teams")
+    assert all.len() == 3 && all[0].map == "The Iron Door" && all[0].goal == "siege" && all[0].points == 2000 && all[0].level == .Some(2) && !all[0].teams
+    assert all[1].map == "Crossroads" && all[1].goal.is_empty() && all[1].points == 0 && all[1].level is .None && all[2].teams
+}
+
+test "the counts in the bar are read, and other words are not" {
+    assert count_in("3 left") == .Some(3) && count_in("12 to play") == .Some(12) && count_in("240 points") is .None && count_in("nobody left") is .None
+}
+
+test "the robot holds the red button to its words" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = open_field(book)?
+        let line = Line {}
+        let i = b.m.squads.find_index({ q => q.owner == 0 }) ?? 0
+        let all = [q for q in b.m.squads if q.owner == 1].len().to_i64()
+        assert left_in(b.m).contains(all) && second_open(b.m, .None) is .None && owed(b) == "Choose a squad"
+        b.take_up(i)
+        assert owed(b) == "Stay here"
+        let near = b.m.board.spot(b.reach_cells(1)[0])
+        b.to = .Some(near)
+        assert owed(b) == "Move there"
+        let p = Press { label: "Move there", meant: b.close(), to: b.to, at: .Some(b.m.squads[i].at), orders: b.m.orders.len(), goes: b.m.goes, round: 1, soon: false }
+        b.end_turn(book, mut line)
+        assert broken_promise(p, b.m.orders).is_empty() && !broken_promise(Press { meant: .Stay(i), ..p.clone() }, b.m.orders).is_empty() && !broken_promise(Press { meant: .End(i), ..p.clone() }, b.m.orders).is_empty()
+        assert owed(b) == "End turn" && second_open(b.m, .None) is .None
+        // One that has begun beside the open one.
+        let j = b.m.squads.find_index({ q => q.owner == 0 && q.at != near }) ?? 0
+        b.m.squads[j].spent = 1
+        assert second_open(b.m, .None) == .Some(j) && second_open(b.m, .Some(1)) is .None
+    }
+}

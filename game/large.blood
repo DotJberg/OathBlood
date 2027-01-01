@@ -1,0 +1,577 @@
+namespace game
+
+// Big things: houses, great trees, and rocks, hills and wagons that cover several tiles with one picture.
+
+/// The sizes there are pictures for, the largest last.
+const SPANS: [(i32, i32); 7] = [(1, 1), (2, 1), (1, 2), (2, 2), (3, 2), (2, 3), (3, 3)]
+/// What comes in these sizes. In the names of their pictures the size takes the place of the @.
+const LARGE: [str; 15] = [
+    "house-@-1", "house-@-2", "house-@-3", "open-@-1", "open-@-2", "open-@-3", "ruin-@"
+    "great-tree-@", "great-tree-@-open", "great-tree-@-stump", "rocks-@", "hill-@", "forest-@", "crates-@", "crops-@"
+]
+const L_HOUSE: u64 = 0
+const L_OPEN: u64 = 3
+const L_RUIN: u64 = 6
+const L_TREE: u64 = 7
+const L_ROOTS: u64 = 8
+const L_STUMP: u64 = 9
+const L_ROCKS: u64 = 10
+const L_HILL: u64 = 11
+const L_FOREST: u64 = 12
+const L_CRATES: u64 = 13
+const L_CROPS: u64 = 14
+
+fn large(what: u64, size: u64) -> u64 { LARGE_FROM + what * SPANS.len() + size }
+
+/// The name of a picture. Further designs have a letter after the size, or at the end for houses.
+fn large_name(kind: u64, design: u64) -> str {
+    let (w, h) = SPANS[(kind - LARGE_FROM) % SPANS.len()]
+    let what = (kind - LARGE_FROM) / SPANS.len()
+    let letter = if design == 0 { "" } else { "abcdefgh"[design..design + 1] }
+    if what < L_RUIN { "${LARGE[what].replace("@", "${w}x$h")}$letter" } else { LARGE[what].replace("@", "${w}x$h$letter") }
+}
+
+/// One big thing on the map. `what` is a position in `LARGE`; for a house that is the one with its roof on.
+/// `turn` says which design it gets: those of one size take turns, so that no two alike stand side by side.
+@derive(Copy)
+struct Part { x: i32, y: i32, w: i32, h: i32, what: u64, size: u64, land: u64, house: i32, turn: u64 = 0 }
+
+fn Part.has(p: Part, x: i32, y: i32) -> bool { x >= p.x && y >= p.y && x < p.x + p.w && y < p.y + p.h }
+fn Part.seed(p: Part) -> u32 { (p.y * 97 + p.x).to_u32() }
+
+/// Finds the big things on the map, again whenever something changed. Patches of the same ground are covered with
+/// the pictures there are, large ones first, but not always, so that they don't look laid out. Hills always join.
+fn Art.lay(mut a: Art, b: Battle) {
+    let tiles = b.stage.tiles
+    if a.laid == tiles { return }
+    // Each battle has its own clock, so what fell in another one goes, too.
+    let now = b.stage.now
+    a.sinking = [s for s in a.sinking if s.1 <= now && now - s.1 < SINK_TIME]
+    if a.laid_on == b.m.board.name {
+        for p in a.parts {
+            let t = tiles[b.m.board.tile_index(p.x, p.y)]
+            // It loses its upper floors, or all of it comes down.
+            if p.what < L_OPEN && (!(t.ground is .Building) || t.floors <= p.what.to_i32()) { a.sinking.push((p, now)) }
+        }
+    }
+    if a.laid_on != b.m.board.name || a.begun.is_empty() {
+        a.divide(b.m.board, b.land)
+        a.begun = a.parts.clone()
+        a.fields = fields_of(b.m.board, b.land)
+    }
+    a.laid = tiles.clone()
+    a.light.corners.clear()
+    a.laid_on = b.m.board.name.clone()
+    a.divide(b.m.board, tiles)
+    // Everyone sees the same designs, even after coming back: the first ones stay, and what came since goes by its place.
+    for p in mut a.parts {
+        let same = a.begun.find({ q => (q.x, q.y, q.size) == (p.x, p.y, p.size) })
+        p.turn = if same is .Some(q) { q.turn } else { (chance(p.seed()) * 1000.0).to_u64() }
+    }
+}
+
+/// For each tile the first one of the field it is in, so that one thing grows on all of it.
+fn fields_of(board: rules.Board, tiles: Vec<rules.Tile>) -> Vec<u64> {
+    let first = [t for t in 0..tiles.len()]
+    let more = true
+    while more {
+        more = false
+        for y in 0..board.h {
+            for x in 0..board.w {
+                let t = board.tile_index(x, y)
+                if !(tiles[t].ground is .Crops) { continue }
+                for (dx, dy) in AROUND {
+                    if !board.has(x + dx, y + dy) { continue }
+                    let n = board.tile_index(x + dx, y + dy)
+                    if tiles[n].ground is .Crops && first[n] < first[t] {
+                        first[t] = first[n]
+                        more = true
+                    }
+                }
+            }
+        }
+    }
+    first
+}
+
+/// The land whose crop grows on a tile: one field has one crop, also where two lands meet.
+fn Art.crop_land(a: Art, board: rules.Board, x: i32, y: i32) -> u64 {
+    let first = a.field(board.tile_index(x, y)).to_i32()
+    board.land_at(first % board.w, first / board.w)
+}
+
+/// What picks the crop on a tile.
+fn Art.field(a: Art, t: u64) -> u32 { if t < a.fields.len() { a.fields[t].to_u32() } else { 0 } }
+
+/// Divides these tiles of a map into big things, which take turns with their designs.
+fn Art.divide(mut a: Art, board: rules.Board, tiles: Vec<rules.Tile>) {
+    a.parts = []
+    a.part_at = Vec.filled(tiles.len(), -1)
+    a.low = lowered(board, tiles)
+    for q in a.low { a.part_at[q.0] = -2 }
+    // What a player defends has its own picture.
+    for s in board.starts { a.part_at[board.tile_index(s.base.x, s.base.y)] = -2 }
+    for y in 0..board.h {
+        for x in 0..board.w {
+            let t = board.tile_index(x, y)
+            if a.part_at[t] != -1 { continue }
+            let .Some(p) = a.part_from(board, tiles, x, y) else { continue }
+            for j in p.y..p.y + p.h {
+                for i in p.x..p.x + p.w {
+                    let at = board.tile_index(i, j)
+                    if a.part_at[at] == -1 { a.part_at[at] = a.parts.len().to_i32() }
+                }
+            }
+            // The rules know which picture a house has, because its door is there.
+            a.parts.push(Part { turn: if p.what < L_OPEN { board.houses[p.house.to_u64()].variant } else { [q for q in a.parts if (kin(q.what), q.size, q.land) == (kin(p.what), p.size, p.land)].len() }, ..p })
+        }
+    }
+}
+
+/// How large trees and rocks beside a camp or a shrine are drawn, and how large those right in front of it. The first
+/// stand aside and the others forward, by so many tiles.
+const LOWERED: f32 = 0.6
+const LOWEST: f32 = 0.48
+const ASIDE: f32 = 0.16
+const FORWARD: f32 = 0.26
+
+/// The woods beside every camp and shrine and two rows in front of it, and the rocks right in front. They stay single and low, so
+/// that both can be seen at a glance: which tile, and which way it stands aside.
+fn lowered(board: rules.Board, tiles: Vec<rules.Tile>) -> Vec<(u64, f32)> {
+    let out: Vec<(u64, f32)> = []
+    let sites = [(q.base.x, q.base.y) for q in board.starts]
+    for t in 0..tiles.len() { if tiles[t].ground is .Shrine { sites.push((t.to_i32() % board.w, t.to_i32() / board.w)) } }
+    for (x, y) in sites {
+        for (dx, dy) in [(0i32, 1i32), (-1, 0), (1, 0), (-1, 1), (1, 1), (0, 2), (-1, 2), (1, 2)] {
+            if !board.has(x + dx, y + dy) { continue }
+            let t = board.tile_index(x + dx, y + dy)
+            if tiles[t].house >= 0 || out.any({ q => q.0 == t }) { continue }
+            if tiles[t].ground is .Forest || (dx, dy) == (0, 1) && tiles[t].ground is .Rocks { out.push((t, dx.to_f32())) }
+        }
+    }
+    out
+}
+
+/// How large what stands on a tile is drawn, and where its foot is, in tiles.
+fn Art.footing(a: Art, t: u64, x: i32, y: i32) -> (f32, f32, f32) {
+    let (u, v) = (x.to_f32() + 0.5, y.to_f32() + 0.56)
+    if a.low.find({ q => q.0 == t }) is .Some(q) { if q.1 == 0.0 { (LOWEST, u, v + FORWARD) } else { (LOWERED, u + ASIDE * q.1, v) } } else { (1.0, u, v) }
+}
+
+/// The big thing whose upper left tile is `x`, `y`.
+fn Art.part_from(a: Art, board: rules.Board, tiles: Vec<rules.Tile>, x: i32, y: i32) -> Option<Part> {
+    let tile = tiles[board.tile_index(x, y)]
+    let land = board.land_at(x, y)
+    if tile.house >= 0 {
+        let h = board.houses[tile.house.to_u64()]
+        let size = SPANS.find_index({ s => s.0 == h.w && s.1 == h.h })?
+        let what = match tile.ground { .Building => L_HOUSE + (tile.floors - 1).to_u64(), .Forest => L_TREE, .Stumps => L_STUMP, .Rubble => L_RUIN, _ => return .None }
+        return .Some(Part { x: h.x, y: h.y, w: h.w, h: h.h, what, size, land, house: tile.house })
+    }
+    let what = match tile.ground { .Rocks => L_ROCKS, .Hill => L_HILL, .Forest => L_FOREST, .Crates => L_CRATES, .Rubble => L_RUIN, .Crops => L_CROPS, _ => return .None }
+    for n in 1..SPANS.len() {
+        let size = SPANS.len() - n
+        let (w, h) = SPANS[size]
+        if what != L_HILL && chance((y * 97 + x).to_u32() * 7 + size.to_u32()) > 0.75 || !board.has(x + w - 1, y + h - 1) || !a.has(land, large(what, size)) { continue }
+        let fits = true
+        for j in y..y + h {
+            for i in x..x + w {
+                let at = board.tile_index(i, j)
+                if a.part_at[at] != -1 || tiles[at].ground != tile.ground || tiles[at].house >= 0 || board.land_at(i, j) != land { fits = false }
+            }
+        }
+        if fits { return .Some(Part { x, y, w, h, what, size, land, house: -1 }) }
+    }
+    .None
+}
+
+/// How long a house takes to come down.
+const SINK_TIME: f32 = 0.8
+
+/// The last of a house that comes down: it caves in onto its own ground floor.
+fn Battle.draw_sinking(b: Battle, art: Art, c: Camera, p: Part, since: f32) needs { raylib.RL } {
+    let t = (b.stage.now - since) / SINK_TIME
+    let .Some(n) = art.design(p, p.what) else { return }
+    if t < 0.0 || t >= 1.0 { return }
+    let at = c.at(p.x.to_f32() + p.w.to_f32() / 2.0 + 0.02 * std.f32.sin(b.stage.now * 70.0), (p.y + p.h - 1).to_f32() + 0.56)
+    art.looks[n].draw_broken(at.x, at.y, c.tile / TILE_PIXELS * LANDSCAPE, 0.85 * (p.what + 1).to_f32() * c.tile, c.at(0.0, p.y.to_f32()).y, t, p.seed(), (3 * p.w, 3 * p.h))
+}
+
+/// Houses of every height take turns together.
+fn kin(what: u64) -> u64 { if what < L_OPEN { L_HOUSE } else { what } }
+
+/// The picture of a big thing, or of its inside or its stump, which come in the same designs.
+fn Art.design(a: Art, p: Part, what: u64) -> Option<u64> {
+    if a.stands.is_empty() { return .None }
+    let all = a.stands[a.homes[p.land * KINDS + large(what, p.size)]]
+    if all.is_empty() { .None } else { all[p.turn % all.len()] }
+}
+
+/// The big thing on a tile, if it is a part of one.
+fn Art.part(a: Art, t: u64) -> Option<Part> { if t < a.part_at.len() && a.part_at[t] >= 0 { .Some(a.parts[a.part_at[t].to_u64()]) } else { .None } }
+
+/// How the inside of a house is shown.
+@derive(Copy)
+struct Inside {
+    /// How far the roof is off, from 0 to 1.
+    open: f32 = 0.0
+    floor: i32 = 0
+    /// The floor the player asked for, and when.
+    asked: Option<(i32, f32)> = .None
+}
+
+/// Takes the roof off every house and the crown off every great tree with a squad in it that the player sees, or with
+/// the mouse on it. A house shows the floor the player asked for, or else the one where something happened last.
+fn Battle.look_inside(mut b: Battle, c: Camera, dt: f32) needs { raylib.RL, Lettering } {
+    let houses = b.m.board.houses
+    if b.inside.len() != houses.len() { b.inside = [Inside {} for _ in houses] }
+    let under = b.tile_under(c)
+    b.under = under
+    let on_tab = b.tab_under(c)
+    for h in 0..houses.len() {
+        let q = houses[h]
+        let floors = b.stage.tiles[b.m.board.tile_index(q.x, q.y)].floors
+        let one = b.inside[h]
+        let live = false
+        let last: (f32, i32) = (-9.0, 0)
+        let full = false
+        for i in 0..b.stage.actors.len() {
+            let a = b.stage.actors[i]
+            if a.clear <= 0.0 || a.fighters.is_empty() || !q.has(a.at.x, a.at.y) { continue }
+            live = true
+            if one.asked is .Some(q) && q.0 == a.at.floor { full = true }
+            let when = if b.picked == .Some(i) { 1_000_000.0 } else { a.since }
+            if when > last.0 || when == last.0 && a.at.floor > last.1 { last = (when, a.at.floor) }
+        }
+        let pointed = !b.swearing && under is .Some(t) && q.has(t.0, t.1) || on_tab is .Some(t) && t.0 == h
+        if b.to is .Some(s) && q.has(s.x, s.y) {
+            live = true
+            last = (1_000_000.0, s.floor)
+        }
+        // Without the mouse there, an empty floor doesn't hide a squad on another.
+        if !pointed && !full && (live || one.open <= 0.0) { one.asked = .None }
+        if one.asked is .Some(a) && a.1 >= last.0 || one.asked is .Some(_) && pointed { one.floor = (one.asked ?? (0, 0.0)).0 } else if live { one.floor = last.1 }
+        one.floor = std.num.clamp(one.floor, 0, std.num.max(floors - 1, 0))
+        if !live && one.asked is .None { one.floor = 0 }
+        one.open = std.f32.clamp(one.open + if live || pointed { dt * 6.0 } else { -dt * 6.0 }, 0.0, 1.0)
+        b.inside[h] = one
+    }
+}
+
+/// The floor of the house at a tile that is shown now. 0 on open ground.
+fn Battle.storey(b: Battle, x: i32, y: i32) -> i32 {
+    let n = b.m.board.tile(x, y).house
+    if n < 0 || n.to_u64() >= b.inside.len() { 0 } else { b.inside[n.to_u64()].floor }
+}
+
+fn Battle.ask_floor(mut b: Battle, house: u64, floor: i32) { b.inside[house].asked = .Some((floor, b.stage.now)) }
+
+/// Whether the floor of this place is the one that is shown.
+fn Battle.shows(b: Battle, s: rules.Spot) -> bool { s.floor == b.storey(s.x, s.y) }
+
+/// One tab for each floor of an open house, above its right corner: a ladder leans in the left one.
+fn Battle.tabs(b: Battle, c: Camera, h: u64) -> Vec<raylib.Rectangle> needs { Lettering } {
+    let q = b.m.board.houses[h]
+    let floors = b.stage.tiles[b.m.board.tile_index(q.x, q.y)].floors
+    if h >= b.inside.len() || b.inside[h].open < 0.3 || floors < 2 { return [] }
+    let size = std.f32.max(0.36 * c.tile, 21.0 * Lettering.sheet().scale)
+    let at = c.at(q.x.to_f32(), q.y.to_f32())
+    [rect(at.x + q.w.to_f32() * c.tile - (floors - n).to_f32() * (size + 2.0), at.y - size, size, size) for n in 0..floors]
+}
+
+/// The house and the floor of the tab under the mouse.
+fn Battle.tab_under(b: Battle, c: Camera) -> Option<(u64, i32)> needs { raylib.RL, Lettering } {
+    let p = raylib.RL.GetMousePosition()
+    for h in 0..b.m.board.houses.len() {
+        let all = b.tabs(c, h)
+        for n in 0..all.len() { if holds(all[n], p.x, p.y) { return .Some((h, n.to_i32())) } }
+    }
+    .None
+}
+
+/// The tabs, each with a dot for every squad the player sees on that floor.
+fn Battle.draw_tabs(b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let over = b.tab_under(c)
+    for h in 0..b.m.board.houses.len() {
+        let q = b.m.board.houses[h]
+        let all = b.tabs(c, h)
+        for n in 0..all.len() {
+            let r = all[n]
+            let floor = n.to_i32()
+            let shown = b.inside[h].floor == floor
+            let aimed = b.targets.find_index({ s => s.floor == floor && q.has(s.x, s.y) }) is .Some(_) && b.aim != Aiming.Walls
+            let near = b.picked is .Some(i) && b.reach is .Some(m) && m.cells.find_index({ cell => b.reaches(i, cell, floor, q) }) is .Some(_)
+            paint(r, rgb(if shown { 0x6b5230 } else if over == .Some((h, floor)) { 0x4a3a26 } else { 0x2a2119 }))
+            if near { paint(r, tint(0x8cc4ff, 70)) }
+            frame(r, 2.0, rgb(if aimed { BAD } else if shown { GOLD } else { EDGE }))
+            label("${n + 1}", r.x + r.width * 0.5, r.y + r.height * 0.42, r.height * 0.62, rgb(PAPER))
+            let k: f32 = 0.0
+            for a in b.stage.actors {
+                if a.clear < 0.3 || a.fighters.is_empty() || a.at.floor != floor || !q.has(a.at.x, a.at.y) { continue }
+                let dot = r.width * 0.11
+                blob(point(r.x + dot * (1.6 + 2.2 * k), r.y + r.height - 1.5 * dot), dot, dot, rgb(shade(b.hue(a.owner), 1.3)))
+                k += 1.0
+            }
+        }
+    }
+}
+
+fn Battle.reaches(b: Battle, i: u64, cell: u64, floor: i32, q: rules.House) -> bool {
+    let s = b.m.board.spot(cell)
+    s.floor == floor && q.has(s.x, s.y) && b.m.can_stop(i, b.known, s)
+}
+
+/// The tiles that something high hides: every floor and every tile of depth covers about one row behind it.
+fn Part.behind(p: Part) -> Option<Part> {
+    let rows: i32 = match p.what { L_TREE => p.h, L_ROCKS | L_FOREST => if p.h > 2 { 2 } else { 1 }, n => if n < L_OPEN { std.num.min(n.to_i32() + 1, 2) } else { return .None } }
+    .Some(Part { y: p.y - rows, h: rows + if p.what == L_FOREST { p.h } else { 0 }, ..p })
+}
+
+/// Whether something high to the south hides most of a camp or a shrine. Woods and rocks there are low, see `lowered`.
+fn Battle.buried(b: Battle, x: i32, y: i32) -> bool {
+    b.m.board.has(x, y + 1) && b.stage.tiles[b.m.board.tile_index(x, y + 1)].ground is .Building | .Wall
+}
+
+/// Whether what hides it is only a wall.
+fn Battle.walled(b: Battle, x: i32, y: i32) -> bool { b.m.board.has(x, y + 1) && b.stage.tiles[b.m.board.tile_index(x, y + 1)].ground is .Wall }
+
+/// How solid something high is. It fades while the mouse points at a tile behind it that is worth a look.
+fn Battle.veil(b: Battle, p: Part) -> f32 {
+    for f in b.faded { if f.0 == p.x && f.1 == p.y { return f.2 } }
+    1.0
+}
+
+/// How solid something high is when it has faded, and the seconds that takes.
+const FADED_TO: f32 = 0.6
+const FADE_TIME: f32 = 0.15
+
+/// Whether a tile behind something high is worth a look: a squad the player can see stands there, or the picked squad
+/// can move or aim there. Bare ground is no reason, or rocks would go thin wherever the mouse passes.
+fn Battle.worth_a_look(b: Battle, x: i32, y: i32) -> bool {
+    if b.stage.actors.any({ a => a.clear > 0.0 && !a.fighters.is_empty() && (a.at.x, a.at.y) == (x, y) && b.shows(a.at) }) { return true }
+    let .Some(i) = b.picked else { return false }
+    b.can_go(i, rules.Spot { x, y, floor: b.storey(x, y) }) || b.targets.any({ t => (t.x, t.y) == (x, y) })
+}
+
+/// Lets what stands in front of such a tile fade softly, and everything else come back. In front of the picked squad it
+/// fades without the mouse, and in front of all the player's own while they are placed: nobody should have to look for them.
+fn Battle.fade(mut b: Battle, art: Art, dt: f32) {
+    let want: Vec<(i32, i32)> = []
+    let own = [i for i in 0..b.stage.actors.len() if b.picked == .Some(i) || b.placing && b.stage.actors[i].owner == b.me]
+    let tiles = [(b.stage.actors[i].at.x, b.stage.actors[i].at.y) for i in own if !b.stage.actors[i].fighters.is_empty() && b.shows(b.stage.actors[i].at)]
+    if b.under is .Some(t) && b.worth_a_look(t.0, t.1) { tiles.push(t) }
+    for t in tiles {
+        // Whatever hides a tile begins a few rows below it at most.
+        for y in t.1..t.1 + 7 {
+            for x in t.0 - 6..t.0 + 7 {
+                if !b.m.board.has(x, y) { continue }
+                let .Some(p) = art.part(b.m.board.tile_index(x, y)) else { continue }
+                if p.behind() is .Some(q) && q.has(t.0, t.1) && !want.contains((p.x, p.y)) { want.push((p.x, p.y)) }
+            }
+        }
+    }
+    let step = dt / FADE_TIME * (1.0 - FADED_TO)
+    let next: Vec<(i32, i32, f32)> = []
+    for w in want { if !b.faded.any({ f => (f.0, f.1) == w }) { b.faded.push((w.0, w.1, 1.0)) } }
+    for f in b.faded {
+        let solid = f.2 + std.f32.clamp((if want.contains((f.0, f.1)) { FADED_TO } else { 1.0 }) - f.2, -step, step)
+        if solid < 1.0 { next.push((f.0, f.1, solid)) }
+    }
+    b.faded = next
+}
+
+/// The squads behind something high. They are drawn once more, faintly, over a house, a great tree or a pile of rocks.
+fn Battle.hidden_by(b: Battle, p: Part) -> Vec<u64> {
+    let .Some(q) = p.behind() else { return [] }
+    [i for i in 0..b.stage.actors.len() if b.stage.actors[i].clear > 0.0 && !b.stage.actors[i].fighters.is_empty() && q.has(b.stage.actors[i].x.to_i32(), b.stage.actors[i].y.to_i32()) && b.shows(b.stage.actors[i].at)]
+}
+
+/// What there is to draw of a big thing: which picture, how far down, and how solid.
+fn Battle.layers(b: Battle, p: Part) -> Vec<(u64, f32, f32)> {
+    let (top, low) = (p.y.to_f32(), (p.y + p.h - 1).to_f32())
+    let open = if p.house >= 0 && p.house.to_u64() < b.inside.len() { b.inside[p.house.to_u64()].open } else { 0.0 }
+    if p.what < L_OPEN {
+        return [q for q in [(L_OPEN + b.storey(p.x, p.y).to_u64(), top, open), (p.what, low, (1.0 - open) * b.veil(p))] if q.2 > 0.0]
+    }
+    match p.what {
+        L_TREE => [(L_ROOTS, top, if open > 0.0 { 1.0 } else { 0.0 }), (L_TREE, low + 0.9, (1.0 - 0.85 * open) * b.veil(p))]
+        L_ROCKS => [(p.what, low, b.veil(p))]
+        L_FOREST | L_CRATES => [(p.what, low + 0.5, b.veil(p))]
+        _ => [(p.what, top, 1.0)]
+    }
+}
+
+/// A big thing from simple shapes, for those without a picture.
+fn Battle.draw_part(b: Battle, c: Camera, p: Part) needs { raylib.RL } {
+    let (x, y, w, h) = (p.x.to_f32(), p.y.to_f32(), p.w.to_f32(), p.h.to_f32())
+    let k = c.tile
+    if p.what < L_OPEN {
+        let open = b.inside.get_cloned(p.house.to_u64()) ?? Inside {}
+        paint(c.box(x + 0.04, y + 0.04, w - 0.08, h - 0.08), rgb(0x3d2f22))
+        paint(c.box(x + 0.12, y + 0.12, w - 0.24, h - 0.24), rgb(shade(0x8a7050, 0.8 + 0.14 * open.floor.to_f32())))
+        let planks = (h * 4.0).to_i32()
+        for i in 1..planks { paint(c.box(x + 0.12, y + i.to_f32() * 0.25, w - 0.24, 0.02), tint(0x3d2f22, 120)) }
+        if open.open >= 1.0 { return }
+        let up = 0.3 * (p.what + 1).to_f32()
+        let solid = (1.0 - open.open) * b.veil(p)
+        paint(c.box(x, y - up, w, h), glass(0x7a3f2e, solid))
+        paint(c.box(x, y - up + h * 0.5 - 0.04, w, 0.08), glass(0x9a5a42, solid))
+        for i in 1..(h * 3.0).to_i32() { paint(c.box(x, y - up + i.to_f32() * 0.333, w, 0.02), glass(0x57291d, solid)) }
+        return paint(c.box(x + 0.04, y + h - up, w - 0.08, up), glass(0xb09a72, solid))
+    }
+    match p.what {
+        L_TREE | L_STUMP => {
+            blob(c.at(x + w * 0.5, y + h * 0.4), 0.17 * w * k, 0.15 * h * k, rgb(if p.what == L_TREE { 0x5a4228 } else { 0x231d18 }))
+            if p.what == L_STUMP { return }
+            let open = (b.inside.get_cloned(p.house.to_u64()) ?? Inside {}).open
+            for i in 0..9u32 {
+                let (px, py) = (x + w * (0.22 + 0.28 * (i % 3).to_f32()), y + h * (0.05 + 0.25 * (i / 3).to_f32()))
+                blob(c.at(px, py), 0.24 * w * k, 0.2 * h * k, glass(shade(0x34532b, 0.8 + 0.35 * chance(p.seed() + i)), 1.0 - 0.8 * open))
+            }
+        }
+        L_RUIN => {
+            paint(c.box(x + 0.06, y + 0.06, w - 0.12, h - 0.12), rgb(0x5d5648))
+            for i in 0..(w * h * 5.0).to_u32() { raylib.RL.DrawPoly(c.at(x + 0.15 + (w - 0.3) * chance(p.seed() * 5 + i), y + 0.15 + (h - 0.3) * chance(p.seed() * 7 + i)), 5, (0.07 + 0.08 * chance(p.seed() + i)) * k, chance(p.seed() + i * 3) * 90.0, rgb(shade(0x8b867b, 0.7 + 0.4 * chance(p.seed() + i * 11)))) }
+        }
+        _ => {}
+    }
+}
+
+test "houses of one size take turns with their designs, and one that falls changes no other" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("kings", std.sys.Fs.read_text("data/maps/kings-war.txt")?)?
+        let m = rules.Match.new(board, test_book()?, rules.Setup { armies: [[0], [0]], teams: [0, 1], seed: 1 })
+        let b = Battle.new(m, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        let a = Art.new()?
+        a.lay(b)
+        let before = [(p.x, p.y, p.turn) for p in a.parts]
+        // Two by three tiles come in one design, three by two in two.
+        let first = [p for p in a.parts if p.what < L_OPEN && p.h == 2][0]
+        let turns = [p.turn for p in a.parts if p.what < L_OPEN && (p.size, p.land) == (first.size, first.land)]
+        assert turns.len() > 1 && turns == [n % 2 for n in 0..turns.len()]
+        for y in first.y..first.y + first.h {
+            for x in first.x..first.x + first.w { b.stage.tiles[b.m.board.tile_index(x, y)].ground = .Rubble }
+        }
+        a.lay(b)
+        assert a.sinking.len() == 1 && [(p.x, p.y, p.turn) for p in a.parts] == before
+        // Rocks and woods lose a tile, one after the other. Then someone comes back, whose game only knows the map as it is by now.
+        for patch in [p for p in a.parts if p.house < 0] {
+            b.stage.tiles[b.m.board.tile_index(patch.x, patch.y)].ground = .Plain
+            let old = a.parts.clone()
+            a.lay(b)
+            for p in a.parts { assert old.find_index({ q => (q.x, q.y, q.size) == (p.x, p.y, p.size) && q.turn != p.turn }) is .None }
+        }
+        let left = b.m.clone()
+        left.board.tiles = b.stage.tiles.clone()
+        let late = Battle.new(left, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        late.land = board.tiles.clone()
+        let again = Art.new()?
+        again.lay(late)
+        let now = [(p.x, p.y, p.turn) for p in a.parts]
+        assert now != before && [(p.x, p.y, p.turn) for p in again.parts] == now
+    }
+}
+
+test "something high fades only for a squad behind it or a tile the picked squad can use, and softly" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("kings", std.sys.Fs.read_text("data/maps/kings-war.txt")?)?
+        let book = test_book()?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0], [0]], teams: [0, 1], seed: 1 })
+        let b = Battle.new(m, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        b.placing = false
+        let a = Art.new()?
+        a.lay(b)
+        let rocks = [p for p in a.parts if p.what == L_ROCKS && p.y > 0][0]
+        let (x, y) = (rocks.x, rocks.y - 1)
+        // The mouse on bare ground behind the rocks: they stay solid.
+        b.under = .Some((x, y))
+        for q in mut b.stage.actors { q.clear = 0.0 }
+        assert !b.worth_a_look(x, y)
+        b.fade(a, 1.0)
+        assert b.veil(rocks) == 1.0
+        // A squad in sight there: they fade, a part at a time, and come back when the mouse leaves.
+        b.stage.actors[0] = Actor { at: rules.Spot { x, y }, x: x.to_f32() + 0.5, y: y.to_f32() + 0.5, clear: 1.0, fighters: formation(1, 1) }
+        assert b.worth_a_look(x, y)
+        b.fade(a, FADE_TIME / 2.0)
+        assert b.veil(rocks) < 1.0 && b.veil(rocks) > FADED_TO
+        b.fade(a, 1.0)
+        assert b.veil(rocks) == FADED_TO
+        b.under = .None
+        b.fade(a, 1.0)
+        assert b.veil(rocks) == 1.0 && b.faded.is_empty()
+        // Without the mouse: for the picked squad, and for all of one's own while they are placed, but not for others'.
+        for (picked, placing, owner, solid) in [(Option<u64>.Some(0), false, b.me, FADED_TO), (.None, true, b.me, FADED_TO), (.None, true, 1 - b.me, 1.0)] {
+            b.picked = picked
+            b.placing = placing
+            b.stage.actors[0].owner = owner
+            b.fade(a, 1.0)
+            assert b.veil(rocks) == solid
+        }
+    }
+}
+
+test "one thing grows on all of a field, whatever its shape" {
+    let board = rules.parse_board("x", "name: X\npoints: 100\nmode: rout\nstart: 0 0 1 1 0 0\nstart: 5 0 1 1 5 0\nmap:\n......\n...g.g\n.ggg.g\n.g....\n")?
+    let f = fields_of(board, board.tiles)
+    let at = [f[t] for t in 0..f.len() if board.tiles[t].ground is .Crops]
+    assert "$at" == "[9, 11, 9, 9, 9, 11, 9]"
+}
+
+test "everything on every map has a picture, and so has what is left of it and what the map puts there later" {
+    provide { std.sys.Host } {
+        let art = Art.new()?
+        let missing: Vec<str> = []
+        for f in std.sys.Fs.list("data/maps")? {
+            let board = rules.parse_board(f.name, std.sys.Fs.read_text("data/maps/${f.name}")?)?
+            let sides = board.starts.len()
+            let m = rules.Match.new(board, test_book()?, rules.Setup { armies: [[0] for _ in 0..sides], teams: [n for n in 0..sides], seed: 1 })
+            let b = Battle.new(m, 0, ["" for _ in 0..sides], mut std.rand.seeded(1))
+            for e in 0..board.happenings.len() + 1 {
+                if e > 0 {
+                    let h = board.happenings[e - 1]
+                    for y in h.y..h.y + h.h { for x in h.x..h.x + h.w { b.stage.tiles[board.tile_index(x, y)] = h.tile } }
+                }
+                art.lay(b)
+                for t in b.things(art, [y for y in 0..board.h]) {
+                    for kind in company(t.1) {
+                        let name = "${f.name}: ${rules.LANDS[t.0]} ${if kind >= LARGE_FROM { large_name(kind, 0) } else if kind >= WALL { JOINED[(kind - WALL) / 16].clone() } else { THINGS[kind].clone() }}"
+                        if !art.has(t.0, kind) && !missing.contains(name) { missing.push(name) }
+                    }
+                }
+            }
+        }
+        assert "$missing" == "[]"
+    }
+}
+
+test "nothing high hides a camp or a shrine on any map: woods and rocks there stay low, and no house stands right in front" {
+    provide { std.sys.Host } {
+        for f in std.sys.Fs.list("data/maps")? {
+            let board = rules.parse_board(f.name, std.sys.Fs.read_text("data/maps/${f.name}")?)?
+            let art = Art.new()?
+            art.divide(board, board.tiles)
+            let sites = [(q.base.x, q.base.y) for q in board.starts]
+            for y in 0..board.h { for x in 0..board.w { if board.tile(x, y).ground is .Shrine { sites.push((x, y)) } } }
+            for (x, y) in sites {
+                if !board.has(x, y + 1) { continue }
+                let t = board.tile_index(x, y + 1)
+                assert !(board.tiles[t].ground is .Building)
+                if board.tiles[t].ground is .Forest | .Rocks && board.tiles[t].house < 0 { assert art.part(t) is .None && art.footing(t, x, y + 1).0 == LOWEST }
+            }
+        }
+    }
+}
+
+test "a map has one water, blue if it can, and a field one crop" {
+    provide { std.sys.Host } {
+        let (elves, gnawers) = (rules.LANDS.find_index({ n => n == "water-elves" }) ?? 99, rules.LANDS.find_index({ n => n == "gnawers" }) ?? 99)
+        let head = "name: x\npoints: 1000\nmode: rout\nland: water-elves\nland: gnawers 6 0 6 3\nstart: 0 0 1 1 0 0\nstart: 11 2 1 1 11 2\nmap:\n"
+        let board = rules.parse_board("x", "$head............\n....~~~~~~~~\n.ggggggggg..")?
+        assert sea_of(board) == elves
+        let art = Art.new()?
+        art.fields = fields_of(board, board.tiles)
+        assert board.land_at(1, 2) == elves && board.land_at(9, 2) == gnawers && art.crop_land(board, 1, 2) == elves && art.crop_land(board, 9, 2) == elves
+        // Where all of it is brown it stays so.
+        assert sea_of(rules.parse_board("x", "$head............\n........~~~~\n............")?) == gnawers
+    }
+}

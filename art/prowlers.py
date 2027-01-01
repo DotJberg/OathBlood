@@ -1,0 +1,18 @@
+"""Big furred beasts on four legs: bears, snow leopards and whoever comes next. A beast is its joints, a head spec from beasts.py and three coats."""
+from mounts import *
+from beasts import animal, head
+
+BEAR_J = dict(trunk=(0, 0.02, 0.86), saddle=(0, 0.00, 1.24), neck=(0, -0.50, 0.98), neck2=(0, -0.68, 1.04), poll=(0, -0.82, 1.10), nose=(0, -1.18, 0.96), jaw=(0, -0.90, 1.00), tail=(0, 0.58, 0.98), elbow=(0.200, -0.36, 0.62), carpus=(0.210, -0.40, 0.33), fetlock=(0.200, -0.39, 0.105), hoof=(0.200, -0.49, 0.040), hip=(0.200, 0.36, 0.76), stifle=(0.230, 0.20, 0.52), hock=(0.210, 0.46, 0.32), fetlock2=(0.205, 0.41, 0.105), hoof2=(0.205, 0.31, 0.040))
+CAT_J = dict(trunk=(0, 0.02, 0.70), saddle=(0, -0.04, 0.90), neck=(0, -0.46, 0.80), neck2=(0, -0.60, 0.88), poll=(0, -0.72, 0.96), nose=(0, -1.02, 0.86), jaw=(0, -0.80, 0.89), tail=(0, 0.60, 0.80), elbow=(0.120, -0.36, 0.54), carpus=(0.120, -0.39, 0.29), fetlock=(0.115, -0.37, 0.09), hoof=(0.115, -0.45, 0.035), hip=(0.130, 0.40, 0.68), stifle=(0.150, 0.22, 0.48), hock=(0.135, 0.52, 0.29), fetlock2=(0.130, 0.47, 0.09), hoof2=(0.130, 0.38, 0.035))
+BEAR = animal(skull=(8.6, 9.0, 7.4), cheek=(5.6, -1.4, -2.0, 4.8, 5.4, 5.2), snout=((-5, -0.4, 5.2), (-10, -2.2, 4.1), (-15, -3.0, 3.3), (-17.5, -3.2, 2.8)), brow=1.2, ear=((6.0, 2.0, 6.0), (7.6, 2.0, 9.2), (8.4, 1.6, 11.6), 3.0, 2.9, 0.45), neck=(9.0, 10.5, 12.0), beady=(4.7, -7.3, 2.0, 0.95, 0x1a0c06), inner=0x4a3228)
+
+
+def prowler(f, spec, coats, seed=0, girth=1.0, leg=1.0, neck=1.0, hump=0.0, size=0.0150, length=0.07, spots=None, count=1.0, dock=(0.20, 0.8, 0.0), scruff=0.10, horn=0x2a2320):
+    """Fur, a head and a tail on the steed of `f`. `coats`: coat, back, belly; `spots(points)`: where a fourth colour shows."""
+    J = steed(f).J; coat, dark, pale, *more = coats; skin = quadruped(f, paint(0xffffff, kind="skin", tint=True), coat_of((dark, coat), 0x2a2420, 0.0, seed), girth, leg, neck, hump, 0.9, True, horn); few = 1 if kit.fine else 3; thick = 0.0018 if kit.fine else 0.0052; bones = ["trunk", "crest0", "crest1"] + LEGS; top = J["trunk"][2]
+    grow = dict(flow=lambda p: np.stack([0 * p[:, 0], 0 * p[:, 0] + 0.8, -0.45 - 0.8 * (p[:, 2] < top * 0.75)], 1), size=lambda p: np.where(p[:, 2] < 0.10, 0.25, np.where(p[:, 2] < top * 0.65, 0.65, 1.0)), thick=thick, clump=0.5, group=14, stiff=0.4, steps=4); mark = spots or (lambda p: 0 * p[:, 0])
+    back = lambda p, n: np.clip(n[:, 2] * 1.8 - 0.4, 0, 1) * (p[:, 2] > top * 0.95); low = lambda p, n: np.clip(-n[:, 2] * 1.5 - 0.1, 0, 1) * (p[:, 2] > top * 0.55); rows = [(coat, 56000, 1.0, lambda p, n: (1 - 0.85 * np.clip(back(p, n) + low(p, n), 0, 1)) * (1 - mark(p))), (dark, 28000, 1.25, lambda p, n: back(p, n) * (1 - mark(p))), (pale, 15000, 1.1, low)] + ([(more[0], 40000, 1.0, lambda p, n: mark(p) * (1 - low(p, n)))] if more else [])
+    f.skin(bones, [fur(skin, hair_paint(c), int(n * count) // few, length * l, lift=0.28, where=w, seed=seed + i, **grow) for i, (c, n, l, w) in enumerate(rows)], whole=True); h = head(f, spec, (coat, dark, pale), size, fuzz=0.85, seat=V(J["poll"]) + V((0, -0.05, -0.005))); f.on("muzzle", h.parts)
+    if scruff: c = V(J["neck2"]) + V((0, 0.08, -0.03)); r = 0.115 * girth * neck; f.skin(["trunk", "crest0", "crest1"], ruff([c + V((r * math.sin(q), 0.02, -r * 1.15 * math.cos(q))) for q in np.linspace(0, 6.28, 18)], [0.045 * girth] * 18, (dark, coat), 20000, scruff, lambda p: np.stack([(p[:, 0]) * 3, 0 * p[:, 0] + 0.8, (p[:, 2] - c.z) * 2 - 0.3], 1), seed, lift=0.4), whole=True)
+    if dock: tail(f, hair_paint(dark if len(coats) == 3 else coat), *dock[:2], up=dock[2])
+    return h

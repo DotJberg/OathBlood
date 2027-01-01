@@ -1,0 +1,206 @@
+namespace game
+
+// Pointing at places for one's team: a wheel of four signs under the mouse, and the marks on the board.
+
+/// The signs clockwise from the top of the wheel: icon and words.
+const SIGNS: [(online.Sign, i32, str); 4] = [(.Attack, I_SWORDS, "attack here"), (.Careful, I_WARN, "careful"), (.Defend, I_SHIELD, "defend here"), (.Look, I_EYE, "look")]
+/// How far the signs are from the middle of the wheel, how far from it none is chosen, and how far a click still counts, in units.
+const WHEEL: f32 = 62.0
+const WHEEL_HUB: f32 = 24.0
+const WHEEL_REACH: f32 = 125.0
+
+/// The open wheel.
+@derive(Copy)
+struct Wheel {
+    /// The tile it is about.
+    x: i32
+    y: i32
+    /// Its middle and where the mouse was when it opened, in points.
+    at: raylib.Vector2
+    from: raylib.Vector2
+    /// The key that opened it is still down. Letting go over a sign chooses it.
+    held: bool
+}
+
+fn sign_of(s: online.Sign) -> (i32, str) {
+    let n = SIGNS.find_index({ q => q.0 == s }) ?? 0
+    (SIGNS[n].1, SIGNS[n].2.clone())
+}
+
+/// The sign in the direction of `p`, going by the middle of the wheel. `scale` is points in a unit.
+fn Wheel.sign_at(w: Wheel, p: raylib.Vector2, scale: f32) -> Option<online.Sign> {
+    let (dx, dy) = (p.x - w.at.x, p.y - w.at.y)
+    if dx * dx + dy * dy < WHEEL_HUB * WHEEL_HUB * scale * scale { return .None }
+    .Some(if dy.abs() >= dx.abs() { if dy < 0.0 { .Attack } else { .Defend } } else if dx > 0.0 { .Careful } else { .Look })
+}
+
+fn apart(a: raylib.Vector2, b: raylib.Vector2) -> f32 { std.f32.sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y)) }
+
+/// Whether anybody would see a mark: a person in the same team, while both still fight.
+fn Battle.can_point(b: Battle, line: Line) -> bool {
+    let me = b.m.players[b.me]
+    if b.m.over || line.lost() is .Some(_) || !me.playing { return false }
+    for q in 0..b.m.players.len() {
+        let mate = q != b.me && b.m.players[q].playing && b.m.players[q].team == me.team
+        if mate && (!line.guest.is_empty() && line.guest[0].is_human(q) || !line.table.is_empty() && line.table[0].is_human(q)) { return true }
+    }
+    false
+}
+
+/// Opens the wheel, and sends the sign that is chosen. True while the mouse belongs to it, so no order is given by mistake.
+fn Battle.point(mut b: Battle, c: Camera, mut line: Line) -> bool needs { raylib.RL, Lettering } {
+    if b.telling || !b.can_point(line) {
+        b.wheel = .None
+        b.pointing = false
+        return false
+    }
+    let sheet = Lettering.sheet()
+    let letter: u8 = 'E'
+    if !sheet.awake { return b.wheel is .Some(_) || b.pointing }
+    let p = raylib.RL.GetMousePosition()
+    let down = raylib.RL.IsKeyDown(letter.to_i32())
+    let open = b.wheel is .None && (key(letter) || b.pointing && clicked())
+    if open {
+        if b.tile_under(c) is .Some((x, y)) {
+            b.pointing = false
+            // The whole wheel stays on the board.
+            let (side, top) = (130.0 * sheet.scale, 105.0 * sheet.scale)
+            let at = point(std.f32.clamp(p.x, side, c.w - side), std.f32.clamp(p.y, (b.band + TOP).to_f32() * sheet.scale + top, c.h - top))
+            b.wheel = .Some(Wheel { x, y, at, from: p, held: down })
+        }
+        return true
+    }
+    if b.wheel is .None && !b.pointing { return false }
+    if (raylib.RL.IsMouseButtonReleased(raylib.MOUSE_BUTTON_RIGHT) || sheet.tapped_right) && b.dragged < 6.0 { let _ = b.step_back() }
+    if !raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_RIGHT) { b.dragged = 0.0 }
+    let .Some(w) = b.wheel else {
+        if b.pointing { b.tip = "Click the place to show your team" }
+        return true
+    }
+    let chosen = w.sign_at(p, sheet.scale)
+    // A short press leaves the wheel open for a click.
+    let let_go = w.held && !down && apart(p, w.from) > WHEEL_HUB * sheet.scale
+    if clicked() || let_go {
+        b.wheel = .None
+        if chosen is .Some(s) && (let_go || apart(p, w.at) < WHEEL_REACH * sheet.scale) { b.send_mark(mut line, s, w.x, w.y) }
+    } else {
+        b.wheel = .Some(Wheel { held: w.held && down, ..w })
+    }
+    true
+}
+
+fn Battle.send_mark(mut b: Battle, mut line: Line, s: online.Sign, x: i32, y: i32) {
+    if [k.1 for k in b.marks if k.0.player == b.me].len() >= online.MOST_MARKS { return b.say("You can show ${online.MOST_MARKS} places at once. Wait a moment.") }
+    for t in mut line.table { t.point(s, x, y) }
+    for g in mut line.guest { g.point(s, x, y) }
+}
+
+/// Shows a mark that arrived, for as long as the host counts it.
+fn Battle.take_mark(mut b: Battle, k: online.Mark) {
+    let same = [i for i in 0..b.marks.len() if b.marks[i].0.player == k.player]
+    if same.len() >= online.MOST_MARKS { b.marks = [b.marks[i] for i in 0..b.marks.len() if i != same[0]] }
+    b.marks.push((k, (online.MARK_TIME / 1_000_000_000).to_f32()))
+    b.say("${if k.player == b.me { "You" } else { b.names[k.player] }}: ${sign_of(k.sign).1}")
+    b.stage.noises.push(Noise { name: "mark", x: k.x.to_f32() })
+}
+
+fn Battle.fade_marks(mut b: Battle, dt: f32) {
+    b.marks = [(k.0, k.1 - dt) for k in b.marks if k.1 > dt]
+}
+
+/// A sign in the colour of whoever points.
+fn badge(p: raylib.Vector2, r: f32, s: online.Sign, hex: u32, clear: f32) needs { raylib.RL, Lettering } {
+    blob(p, r * 1.16, r * 1.16, glass(INK, clear))
+    blob(p, r, r, glass(shade(hex, 0.85), clear))
+    raylib.RL.DrawTexturePro(Lettering.paints().sheet, icon_from(sign_of(s).0), rect(p.x - r * 0.68, p.y - r * 0.68, r * 1.36, r * 1.36), point(0.0, 0.0), 0.0, glass(PAPER, clear))
+}
+
+/// The marks on the board. One outside the view shows at the edge, with a tip towards its place.
+fn Battle.draw_team_marks(mut b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    if b.telling { return }
+    let k = Lettering.sheet().scale
+    let top = (b.band + TOP).to_f32() * k
+    let r = 19.0 * k
+    let (mx, my) = mouse()
+    for (m, left) in b.marks {
+        let clear = std.f32.min(left, 1.0)
+        let hue = b.hue(m.player)
+        let spot = c.spot(rules.Spot { x: m.x, y: m.y })
+        let mid = point(spot.x + spot.width / 2.0, spot.y + spot.height / 2.0)
+        let seen = mid.x > 0.0 && mid.x < c.w && mid.y > top && mid.y < c.h
+        // Above the fighters, whose heads stand higher than their tile.
+        let want = if seen { point(mid.x, spot.y - r - (8.0 + 4.0 * std.f32.sin(left * 5.0)) * k) } else { mid }
+        let rim = r * 1.7
+        let p = point(std.f32.clamp(want.x, rim, c.w - rim), std.f32.clamp(want.y, top + rim, c.h - rim))
+        if seen {
+            frame(spot, 6.0 * k, glass(INK, clear * 0.8))
+            frame(spot, 4.0 * k, glass(shade(hue, 1.3), clear))
+        }
+        let turn = std.f32.atan2(mid.y - p.y, mid.x - p.x)
+        let tip = point(p.x + r * 1.2 * std.f32.cos(turn), p.y + r * 1.2 * std.f32.sin(turn))
+        raylib.RL.DrawPoly(tip, 3, r * 0.62, turn * 180.0 / std.f32.PI, glass(INK, clear))
+        badge(p, r, m.sign, hue, clear)
+    }
+    // A dark rim keeps the warning clear against both pale ground and a squad's colours.
+    for i in 0..b.m.squads.len() {
+        let danger = b.danger(i)
+        if danger.is_empty() { continue }
+        let s = b.m.squads[i]
+        let spot = c.spot(s.at)
+        let r = 13.0 * k
+        let p = point(spot.x + spot.width - r * 0.55, spot.y + r * 0.65)
+        blob(p, r * 1.25, r * 1.25, rgb(INK))
+        blob(p, r, r, rgb(BAD))
+        icon(I_WARN, (p.x / k - 9.0).to_i32(), (p.y / k - 9.0).to_i32(), 18, PAPER)
+        if holds(place(Area { x: (p.x / k - 13.0).to_i32(), y: (p.y / k - 13.0).to_i32(), w: 26, h: 26 }), mx.to_f32(), my.to_f32()) { b.tip = danger }
+    }
+    if b.wheel is .Some(w) { b.draw_wheel(c, w, k) }
+}
+
+fn Battle.draw_wheel(b: Battle, c: Camera, w: Wheel, k: f32) needs { raylib.RL, Lettering } {
+    frame(c.spot(rules.Spot { x: w.x, y: w.y }), 3.0 * k, rgb(shade(b.hue(b.me), 1.3)))
+    let chosen = w.sign_at(raylib.RL.GetMousePosition(), k)
+    blob(w.at, 128.0 * k, 128.0 * k, tint(INK, 175))
+    raylib.RL.DrawRing(w.at, 124.0 * k, 128.0 * k, 0.0, 360.0, 90, rgb(0x9a7640))
+    blob(w.at, 5.0 * k, 5.0 * k, rgb(DIM))
+    for n in 0..4u64 {
+        let (s, _, words) = SIGNS[n]
+        let (dx, dy) = [(0.0f32, -1.0f32), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)][n]
+        let lit = chosen == .Some(s)
+        let p = point(w.at.x + dx * WHEEL * k, w.at.y + dy * WHEEL * k)
+        badge(p, (if lit { 27.0f32 } else { 22.0 }) * k, s, if lit { shade(b.hue(b.me), 1.35) } else { shade(b.hue(b.me), 0.6) }, 1.0)
+        // Away from the tile in the middle.
+        label(words, p.x, p.y + (if n == 0 { -38.0f32 } else { 38.0 }) * k, 16.0 * k, rgb(if lit { GOLD } else { PAPER }))
+    }
+}
+
+/// The marks on the small map.
+fn Battle.draw_small_marks(b: Battle, small: Camera) needs { raylib.RL, Lettering } {
+    for (m, left) in b.marks { badge(small.at(m.x.to_f32() + 0.5, m.y.to_f32() + 0.5), 7.0 * Lettering.sheet().scale, m.sign, b.hue(m.player), std.f32.min(left, 1.0)) }
+}
+
+test "the wheel chooses by direction, and nothing in its middle" {
+    let w = Wheel { x: 0, y: 0, at: point(100.0, 100.0), from: point(100.0, 100.0), held: true }
+    assert w.sign_at(point(105.0, 95.0), 1.0) is .None
+    assert w.sign_at(point(110.0, 40.0), 1.0) == .Some(.Attack) && w.sign_at(point(95.0, 400.0), 1.0) == .Some(.Defend)
+    assert w.sign_at(point(160.0, 110.0), 1.0) == .Some(.Careful) && w.sign_at(point(30.0, 90.0), 1.0) == .Some(.Look)
+    // Twice as big on a screen with twice the points.
+    assert w.sign_at(point(100.0, 70.0), 2.0) is .None
+}
+
+test "marks fade, and one player has only a few" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let m = rules.Match.new(board, test_book()?, rules.Setup { goal: .Rout, armies: [[0], [0]], teams: [0, 1], seed: 1 })
+        let b = Battle.new(m, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        for x in 0..5i32 { b.take_mark(online.Mark { player: 1, sign: .Look, x, y: 0 }) }
+        assert [k.0.x for k in b.marks] == [2, 3, 4] && b.stage.log[0].0 == "Ben: look"
+        b.fade_marks(7.0)
+        b.take_mark(online.Mark { player: 0, sign: .Attack, x: 1, y: 1 })
+        assert b.stage.log[1].0 == "You: attack here"
+        b.fade_marks(1.5)
+        assert b.marks.len() == 1 && b.marks[0].0.player == 0
+        // Two sides of one each have nobody to show anything.
+        assert !b.can_point(Line {})
+    }
+}

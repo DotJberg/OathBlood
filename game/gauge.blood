@@ -1,0 +1,41 @@
+namespace game
+
+/// Times the first match, to choose the quality that suits the computer. It is done once: the choice is stored, and
+/// nothing but the player changes it again.
+struct Gauge { costs: Vec<f32> = [], began: f64 = 0.0 }
+
+/// Frames that are timed, about four seconds. The first half doesn't count, because pictures still arrive.
+const TIMED: u64 = 240
+const WARMING: u64 = 120
+
+/// The quality for the milliseconds that frames took at `LOW`. One in four may be slower, something else was busy then.
+/// `MEDIUM` takes about a third more and `HIGH` up to twice as much, so either stays above 70 frames in a second.
+fn quality_for(costs: Vec<f32>) -> i32 {
+    let slow = [c for c in costs if c > 4.0].len()
+    let slower = [c for c in costs if c > 10.0].len()
+    if slow * 4 <= costs.len() { HIGH } else if slower * 4 <= costs.len() { MEDIUM } else { LOW }
+}
+
+/// The first thing in a frame, once the last one is really on the screen.
+fn Gauge.begin(mut g: Gauge) needs { raylib.RL } {
+    raylib.RL.FinishDrawing()
+    g.began = raylib.RL.GetTime()
+}
+
+/// The last thing before a frame is shown. Returns the quality once it is known.
+fn Gauge.end(mut g: Gauge) -> Option<i32> needs { raylib.RL } {
+    raylib.RL.rlDrawRenderBatchActive()
+    raylib.RL.FinishDrawing()
+    g.costs.push(((raylib.RL.GetTime() - g.began) * 1000.0).to_f32())
+    if g.costs.len() < TIMED { .None } else { .Some(quality_for(g.costs.slice(WARMING, g.costs.len()))) }
+}
+
+test "the first match chooses the quality, and a few slow frames don't count" {
+    let much: Vec<f32> = Vec.filled(100, 2.0)
+    for i in 0..25u64 { much[i] = 50.0 }
+    assert quality_for(much) == HIGH
+    much[25] = 6.0
+    assert quality_for(much) == MEDIUM
+    much[25] = 12.0
+    assert quality_for(much) == LOW
+}

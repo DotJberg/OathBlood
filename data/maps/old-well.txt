@@ -1,0 +1,30 @@
+# Two friends against waves.
+# mood: sky .38 .46 .64 sun .04 .05 .08 long .3 lamps 1.3 shrine 3.2
+name: The Old Well
+points: 1000 500
+mode: waves 5
+land: humans
+land: wood-elves 0 0 6 5
+land: dwarves 11 0 6 5
+land: saurians 0 12 6 5
+start: 2 5 5 7 8 8
+start: 10 5 5 7 8 8
+story: Yesterday. Two sworn enemies met at the well where the pact was made. Neither had the heart to put the light out, so they sat down on either side of it and waited for whoever would.
+map:
+ff...o..=..f.^^^^
+f....v..=.....^^^
+.TT.....=..w...^.
+.TT..h..=..h.oo..
+.....h..=..h.....
+..c...w.=.w..22..
+.......p=....22..
+...w...#.#...w...
+========S========
+...w...#.#...w...
+..22....=p.......
+..22..w.=.w...c..
+.....h..=..h.....
+..mm.h..=..h.ggg.
+.mmm....=....ggg.
+~~~.....=.v..ggg.
+~~~~..f.=....o.f.

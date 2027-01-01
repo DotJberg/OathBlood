@@ -1,0 +1,175 @@
+namespace game
+
+// Cover, shown as shields: on a squad, on the tile it would move to, and in the forecast. The numbers and the sides
+// come from the rules' own `Match.cover`, asked once for each side.
+
+/// East, south, west, north.
+const COVER_SIDES: [(i32, i32); 4] = [(1, 0), (0, 1), (-1, 0), (0, -1)]
+const COVER_NAMES: [str; 4] = ["east", "south", "west", "north"]
+const COVER_HUE: u32 = 0xb4dcf2
+/// A shield on the board is brighter than its words, to be seen on grass and stone.
+const SHIELD_HUE: u32 = 0xe6f4ff
+
+/// The cover at one place, in percent: what holds from every side, and what one side gives beyond that.
+@derive(Copy, Eq)
+struct Shields { all: i32 = 0, side: [i32; 4] = [0, 0, 0, 0] }
+
+/// A plain archer on foot: the shot that cover is shown for.
+fn plain_shot() -> rules.Stats { rules.Stats { cost: 1, size: 1, health: 1, hp: 1, armour: 0, guard: 0, shield: 0, class: 0, moves: 1, gait: 0, attack: rules.ARROW, damage: 1, blows: 1, near: 2, far: 5, sight: 5, traits: 0, skill: 0 } }
+
+/// The cover a squad of `class` has at `at` against a plain shot from each side.
+fn shields(m: rules.Match, at: rules.Spot, class: u64) -> Shields {
+    let out = Shields { all: 100 }
+    for k in 0..4 {
+        let (dx, dy) = COVER_SIDES[k]
+        // From two tiles away, and from further if that is still inside the same house.
+        let from = rules.Spot { x: at.x + 2 * dx, y: at.y + 2 * dy }
+        while m.board.has(from.x, from.y) && m.board.indoors(from, at) { from = rules.Spot { x: from.x + dx, y: from.y + dy } }
+        // Nobody shoots from beyond the edge of the map.
+        if !m.board.has(from.x, from.y) { continue }
+        out.side[k] = m.cover(plain_shot(), from, at, class)
+        out.all = std.num.min(out.all, out.side[k])
+    }
+    if out.all == 100 { out.all = 0 }
+    for k in 0..4 { if out.side[k] <= out.all { out.side[k] = 0 } }
+    out
+}
+
+/// How much cover takes off a blow, from the reasons the rules give for its damage.
+fn cover_in(why: Vec<rules.Reason>) -> i32 {
+    let all: i32 = 0
+    for r in why { if r.part is .Guard && r.name == "cover" { all -= r.percent } }
+    all
+}
+
+fn cover_name(percent: i32) -> str { if percent >= rules.FULL_COVER { "Full cover" } else { "Half cover" } }
+
+/// "east", "east and west", "east, south and west".
+fn sides_text(names: Vec<str>) -> str {
+    let n = names.len()
+    if n < 2 { return std.text.join(names, "") }
+    "${std.text.join([names[k].clone() for k in 0..n - 1], ", ")} and ${names[n - 1]}"
+}
+
+/// One chip for all the cover of a place, the strongest first, and what the mouse is told about it. Empty without cover.
+fn cover_chip(s: Shields) -> (str, str) {
+    let parts: Vec<str> = []
+    let help: Vec<str> = []
+    for percent in [rules.FULL_COVER, rules.HALF_COVER] {
+        let word = if percent == rules.FULL_COVER { "full" } else { "half" }
+        let sides = [COVER_NAMES[k].clone() for k in 0..4 if s.side[k] == percent]
+        if !sides.is_empty() { parts.push("$word ${sides_text(sides)}") }
+        if s.all == percent { parts.push(if s == (Shields { all: percent }) { "$word, every side" } else { "$word every side" }) }
+        if !sides.is_empty() || s.all == percent { help.push("${cover_name(percent)}: ranged attacks from there do $percent% less.") }
+    }
+    if parts.is_empty() { ("", "") } else { ("Cover: ${std.text.join(parts, ", ")}", std.text.join(help, " ")) }
+}
+
+/// The tiles that give a target its cover against a shot from `from`, to light them up: what stands on the shooter's
+/// side of it, else the tile it is on.
+fn cover_givers(m: rules.Match, from: rules.Spot, to: rules.Spot) -> Vec<rules.Spot> {
+    let (dx, dy) = (from.x - to.x, from.y - to.y)
+    let near: Vec<rules.Spot> = []
+    if dx != 0 && dx.abs() >= dy.abs() { near.push(rules.Spot { x: to.x + if dx > 0 { 1 } else { -1 }, y: to.y }) }
+    if dy != 0 && dy.abs() >= dx.abs() { near.push(rules.Spot { x: to.x, y: to.y + if dy > 0 { 1 } else { -1 } }) }
+    let out = [s for s in near if m.board.has(s.x, s.y) && m.board.tile(s.x, s.y).ground is .LowWall | .Rubble | .Crates | .Powder | .Wall | .Building | .Rocks]
+    if out.is_empty() { [to] } else { out }
+}
+
+/// One shield around a place in points. Half cover fills its left half only.
+fn shield_mark(p: raylib.Vector2, r: f32, percent: i32, clear: f32) needs { raylib.RL, Lettering } {
+    let from = icon_from(I_SHIELD)
+    snip(from, around(p, r + 2.2 * Lettering.sheet().scale), glass(0x000000, 0.9 * clear))
+    if percent >= rules.FULL_COVER { return snip(from, around(p, r), glass(SHIELD_HUE, clear)) }
+    snip(from, around(p, r), glass(0x3c4650, clear))
+    snip(rect(from.x, from.y, from.width / 2.0, from.height), rect(p.x - r, p.y - r, r, 2.0 * r), glass(SHIELD_HUE, clear))
+}
+
+/// How big a shield on the board is.
+fn Camera.shield(c: Camera) -> f32 needs { Lettering } { std.f32.max(0.15 * c.tile, 7.5 * Lettering.sheet().scale) }
+
+/// How far below a tile's middle its south shield is, in tiles: at the edge, and lower if the bar of the squad, which
+/// may be open, would reach under its black rim.
+fn south_at(tile: f32, seal: f32, r: f32, scale: f32) -> f32 {
+    std.f32.max(0.44, 0.25 + (0.5 * std.f32.max(0.62 * seal, 19.0 * scale) + r + 2.2 * scale + 1.0) / tile)
+}
+
+fn Camera.south(c: Camera) -> f32 needs { Lettering } { south_at(c.tile, c.seal(), c.shield(), Lettering.sheet().scale) }
+
+/// Where the shields of a tile are, and how much each stops: one above the seal at `seal` for cover from every side, and
+/// one at each side that gives more.
+fn Camera.shield_places(c: Camera, s: Shields, at: rules.Spot, seal: raylib.Vector2) -> Vec<(raylib.Rectangle, i32)> needs { Lettering } {
+    let r = c.shield()
+    let out: Vec<(raylib.Rectangle, i32)> = []
+    if s.all > 0 { out.push((around(point(seal.x, seal.y - 0.6 * c.seal() - 0.8 * r), r), s.all)) }
+    for k in 0..4 {
+        let (dx, dy) = COVER_SIDES[k]
+        let off = if k == 1 { c.south() } else { 0.44 }
+        if s.side[k] > 0 { out.push((around(c.at(at.x.to_f32() + 0.5 + 0.44 * dx.to_f32(), at.y.to_f32() + 0.5 + off * dy.to_f32()), r), s.side[k])) }
+    }
+    out
+}
+
+fn draw_shields(all: Vec<(raylib.Rectangle, i32)>, clear: f32) needs { raylib.RL, Lettering } {
+    for (r, percent) in all { shield_mark(point(r.x + r.width / 2.0, r.y + r.height / 2.0), r.width / 2.0, percent, clear) }
+}
+
+/// The shields at a squad. From far away they would hide the flags of a crowd, so only whoever is picked or under the mouse has them.
+fn Battle.shields_at(b: Battle, c: Camera, i: u64) -> Vec<(raylib.Rectangle, i32)> needs { raylib.RL, Lettering } {
+    let a = b.stage.actors[i]
+    // Whoever is about to leave doesn't show the cover it has here. The panel tells it.
+    if a.doing == WALK || a.hp <= 0 || b.picked == .Some(i) && b.shown_way.len() > 1 { return [] }
+    if b.from_afar(c) && b.picked != .Some(i) && b.seen_at(b.spot_under(c)) != .Some(i) { return [] }
+    c.shield_places(shields(b.m, a.at, b.m.stats[a.kind].class), a.at, c.foot(a))
+}
+
+/// While a squad is picked: the shields it would have on the tile under the mouse, if it can walk there.
+fn Battle.draw_cover_ahead(b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let .Some(i) = b.picked else { return }
+    let .Some(r) = b.reach else { return }
+    let .Some(s) = b.spot_under(c) else { return }
+    // The end of the way has its signs already, see `draw_waymarks`.
+    if b.shown_way.len() > 1 && b.shown_way[b.shown_way.len() - 1] == s || b.seen_at(.Some(s)) is .Some(_) || !r.cells.any({ cell => b.m.board.spot(cell).x == s.x && b.m.board.spot(cell).y == s.y }) { return }
+    draw_shields(c.shield_places(shields(b.m, s, b.m.stats[b.m.squads[i].kind].class), s, c.at(s.x.to_f32() + 0.14, s.y.to_f32() + 0.75)), 1.0)
+}
+
+/// While aiming at a squad in cover: a light on what gives it.
+fn Battle.light_cover(b: Battle, c: Camera, lit: Vec<rules.Spot>) needs { raylib.RL, Lettering } {
+    let beat = 0.75 + 0.25 * std.f32.sin(b.age * 6.0)
+    for s in lit {
+        paint(c.spot(s), glass(0xffffff, 0.22 * beat))
+        frame(c.spot(s), 3.0 * Lettering.sheet().scale, glass(0xe8f6ff, 0.6 + 0.4 * beat))
+    }
+}
+
+test "the south shield is clear of the health bar" {
+    // A tile of 94 points at interface size 75%: the bar ends 8 points below the badge's middle, the rim is 15.75 wide.
+    let low = south_at(94.0, 25.38, 14.1, 0.75)
+    assert low * 94.0 - 14.1 - 2.2 * 0.75 >= 0.25 * 94.0 + 0.5 * 0.62 * 25.38
+    assert low > 0.44 && low < 0.56
+    // Zoomed far out the shield keeps its least size, and still stays off the bar.
+    assert south_at(40.0, 11.0, 7.5, 1.0) * 40.0 - 7.5 - 2.2 >= 0.25 * 40.0 + 9.5
+}
+
+test "the shield on a squad and the forecast agree" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let bow = [k for k in 0..book.units.len() if book.units[k].stats.attack == rules.ARROW && book.units[k].stats.gait != rules.FLY && !book.units[k].stats.has(rules.AIM | rules.SAPPER | rules.BURN)][0]
+        let light = [k for k in 0..book.units.len() if book.units[k].stats.class == 0][0]
+        // A low wall at (3, 1): whoever stands at (2, 1) is sheltered from the east only.
+        let board = rules.parse_board("test", "name: test\npoints: 100\nstart: 0 0 1 3 0 0\nstart: 7 0 1 3 7 0\nmap:\n........\n...w....\n........")?
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[bow], [light]], teams: [0, 1], seed: 1 })
+        m.squads[1].at = rules.Spot { x: 2, y: 1 }
+        let shown = shields(m, m.squads[1].at, 0)
+        assert shown == Shields { all: 0, side: [rules.HALF_COVER, 0, 0, 0] }
+        for (from, k) in [(rules.Spot { x: 5, y: 1 }, 0u64), (rules.Spot { x: 0, y: 1 }, 2), (rules.Spot { x: 2, y: 0 }, 3)] {
+            m.squads[0].at = from
+            assert cover_in(m.reasons(0, from, rules.Swing {}, rules.NO_SKILL, 1)) == shown.side[k]
+        }
+        assert cover_givers(m, rules.Spot { x: 5, y: 1 }, m.squads[1].at) == [rules.Spot { x: 3, y: 1 }]
+        assert cover_chip(shown) == ("Cover: half east", "Half cover: ranged attacks from there do 25% less.")
+        assert cover_chip(Shields { all: 0, side: [45, 25, 0, 25] }).0 == "Cover: full east, half south and north"
+        assert cover_chip(Shields { all: 25 }).0 == "Cover: half, every side" && cover_chip(Shields { all: 25, side: [0, 0, 45, 0] }).0 == "Cover: full west, half every side"
+        assert cover_chip(Shields {}) == ("", "")
+    }
+}

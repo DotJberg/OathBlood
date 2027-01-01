@@ -1,0 +1,51 @@
+namespace sim.abuse
+
+// An ogre costs less than the others and strikes six times as hard.
+const UNITS: str = """
+    foot   x infantry 100 5 20 0 - light 4 foot blade 10 1-1 5 -
+    pike   x infantry 100 5 20 0 - light 4 foot spear 10 1-1 5 -
+    bow    x ranged   100 5 20 0 - light 4 foot arrow 10 2-4 5 -
+    ogre   x infantry 90  5 20 0 - light 6 foot blade 30x2 1-1 5 -
+    hawk   x cavalry  100 5 20 0 - flyer 8 fly  blade 10 1-1 5 -
+    wyrm   x special  100 1 99 0 - monster 5 foot magic 10 1-1 5 breath
+    drake  x special  100 1 99 0 - monster 5 foot magic 10 1-1 5 breath
+    """
+const TABLE: str = """
+    blade 100 100 100 100 100 100 10
+    spear 100 100 100 100 100 100 10
+    arrow 100 100 100 100 100 100 0
+    siege 100 100 100 100 0 100 120
+    magic 100 100 100 100 100 100 10
+    """
+
+fn asked(rounds: u64) -> AbuseOptions { AbuseOptions { goal: "rout", maps: "", points: 400, to: "", trials: 6, size: 6, rounds, each: 0, wide: 1, fresh: 4, seed: 1 } }
+
+test "the search finds the unit that is far too strong, every army it makes is legal, and it goes on where it stopped" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let book = rules.Book { units: rules.parse_units(UNITS)?, matchups: rules.parse_matchups(TABLE)? }
+        let f = Field { names: ["open"], boards: [sim.outliers.field(0)?], book: book.clone(), goal: .Rout, points: 400, trials: 6, seed: 1 }
+        let (half, some) = search(f, asked(2), .None, "")?
+        let (ways, seen) = search(f, asked(4), .Some(state(book, 2, half, some)), "")?
+        let (whole, all) = search(f, asked(4), .None, "")?
+        assert state(book, 4, ways, seen) == state(book, 4, whole, all)
+        for w in ways { assert legal(book, w.army, 400) }
+        let ogre = book.find("ogre") ?? 0
+        assert [u for u in ways[0].army if u == ogre].len() >= 2
+        // Three alike at most, one dragon, 60% for the dearest squad and for flyers and engines together.
+        assert !legal(book, [0, 0, 0, 0], 400) && !legal(book, [5, 6], 400) && !legal(book, [4, 4, 4], 400) && !legal(book, [0], 150) && legal(book, [4, 4, 0, 5], 400)
+        let text = report(f, asked(4), ways, seen)?
+        // The ogre gives the most for what it loses.
+        assert text.contains("|---|\n| ogre | infantry | 90 |") && text.contains("again: build/duel open -p 400 -g rout")
+    }
+}
+
+test "every trick plays whole matches by the rules" {
+    provide { std.sys.Host } {
+        let book = rules.Book { units: rules.parse_units(UNITS)?, matchups: rules.parse_matchups(TABLE)? }
+        let f = Field { names: ["open"], boards: [sim.outliers.field(0)?], book, goal: .Rout, points: 600, trials: 4, seed: 1 }
+        for trick in TRICKS { for game in 0u64..4 {
+            let k = play(f, "roles", "", trick, 0, "normal", 1, game)?
+            assert k.rounds > 0
+        } }
+    }
+}

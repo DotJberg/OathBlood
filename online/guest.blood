@@ -1,0 +1,572 @@
+namespace online
+
+/// How a guest reaches the host, so it can call again.
+@derive(std.Json)
+pub enum Way {
+    /// An address on the same network.
+    Near { ip: u32, port: u16 }
+    /// A room at a relay, as an invite names it: the server's address without a password, the room's code and its secret.
+    Far { server: str, code: str, pass: str }
+}
+
+fn Way.wire(way: Way, now: u64) -> Wire needs { std.sys.Net } {
+    match way {
+        .Near { ip, port } => Wire.dial(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port), now) catch { std.sys.IoError { .. } => Wire.unused() }
+        .Far { server, code, pass } => Call.Join { code: code.clone(), pass: pass.clone() }.wire(server, now)
+    }
+}
+
+/// How what a player pasted or typed leads to the host, if it can: an invite, or a code or address in the home network.
+pub fn way_to(text: str) -> Option<Way> {
+    if pasted(text) is .Invite { server, code, pass } { return .Some(.Far { server, code, pass }) }
+    let there = address_of(text) ?? return .None
+    match there.ip() {
+        .V4(ip) => .Some(.Near { ip: ip.bits(), port: there.port() })
+        _ => .None
+    }
+}
+
+/// What is wrong with what a player pasted, when it leads nowhere.
+pub fn paste_problem(text: str) -> str {
+    if way_to(text) is .Some(_) { "" } else if pasted(text) is .Cut { CUT.clone() } else { NO_INVITE.clone() }
+}
+
+const CUT: str = "This invite isn't complete. Copy your friend's whole message and paste it again."
+const NO_INVITE: str = "That is no invite. Ask your friend to click Invite in their room and send you what it copies. If the host's room is open at home, a code of 8 letters works too."
+
+/// What a guest saves, to come back to their seat after closing the game.
+@derive(std.Json)
+struct Ticket { way: Way, key: str, witness: Witness, asked: Option<rules.Order>, points: i32, players: u64, teams: bool, round: i32, name: str = "", rules: str = "" }
+
+/// How long a guest waits before calling a host again.
+const RETRY: u64 = 5 * SECOND
+/// The same for someone who gave up: the match may take long, and every call is a line in the logs.
+const SELDOM: u64 = 15 * SECOND
+/// Only this soon after losing the host does it prove anything that the host isn't there. Later, the host may have
+/// waited in vain and gone.
+const PROMPT: u64 = 30 * SECOND
+/// A guest whose game stood still this long can't say when a turn began.
+const NAP: u64 = 2 * SECOND
+const UNREADABLE: str = "The host sent something this version can't read."
+/// More orders than any match has.
+const MOST_ORDERS: u64 = 1_000_000
+
+/// A guest's side of a match on someone else's computer.
+pub struct Guest {
+    pub wire: Wire
+    priv way: Way
+    pub seat: u64 = 0
+    pub game: Option<Game> = .None
+    pub chairs: Vec<Chair> = []
+    priv witness: Witness
+    priv key: str = ""
+    /// Who they are and what rules they play by, to ask for their place in the room again when the line broke.
+    priv name: str = ""
+    priv rules: str = ""
+    /// How often the host made a new promise about the luck since the last match. A few times is a game that was
+    /// opened again. More is a host who looks for luck that suits them.
+    priv deals: u64 = 0
+    /// The room as it is after the match, until the player has seen the result and goes back there.
+    priv room: Option<News> = .None
+    /// The host changed the match, and the army this guest had brought doesn't fit it any more.
+    pub unfit: bool = false
+    /// For drawing the units: where this guest's part comes from, the host's promise, and whether it was kept.
+    priv chance: str = ""
+    priv pledged: str = ""
+    priv opened: bool = false
+    pub redrawn: bool = false
+    /// The terms this guest chose an army for, or nothing while they have none.
+    priv terms: str = ""
+    /// What the match pays depends on these.
+    priv points: i32 = 0
+    priv players: u64 = 0
+    priv sides: bool = false
+    priv round: i32 = 0
+    /// The player number, team list and names, once the match starts.
+    pub player: u64 = 0
+    pub teams: Vec<u64> = []
+    pub names: Vec<str> = []
+    pub started: bool = false
+    /// Everyone has placed their squads.
+    pub playing: bool = false
+    priv readied: bool = false
+    priv sighted: bool = false
+    priv views: std.VecDeque<rules.View>
+    /// The order the host hasn't answered yet.
+    priv asked: Option<rules.Order> = .None
+    priv asked_at: u64 = 0
+    /// Why an order was refused, until someone reads it.
+    pub refusal: Option<str> = .None
+    /// Marks of the team that the screen has yet to show.
+    pub marks: Vec<Mark> = []
+    pub record: Option<Record> = .None
+    /// Why the connection ended, if it did.
+    pub ended: Option<str> = .None
+    /// It ended because the host is gone for good or ended it, so whoever is left has won.
+    pub won: bool = false
+    /// The host ended the match for everyone, and the line to the room is still there.
+    pub called_off: bool = false
+    /// They left the match before its end and wait in the room for the others, see `sit_out`.
+    pub aside: bool = false
+    /// After that they left the room as well.
+    priv away_for_good: bool = false
+    /// When the line broke, while there is still hope.
+    priv lost: Option<u64> = .None
+    /// The host was gone right after the line broke. Otherwise the trouble may be on this side.
+    priv proof: bool = false
+    priv call_at: u64 = 0
+    /// Back, and waiting for the view that shows where things stand.
+    priv returning: bool = false
+    /// When this go's clock and everyone's absence run out.
+    pub deadline: Option<u64> = .None
+    /// The go it is for.
+    priv clock_of: Option<(bool, u64, i32, u64)> = .None
+    /// Until when the clock waits, while the last go of the others is shown.
+    pub still: Option<u64> = .None
+    priv absent: Vec<(u64, u64)> = []
+    /// Whose go it is and which, and when this guest's began, or `.None` if they can't tell.
+    priv turn: u64 = 0
+    priv go: u64 = 0
+    priv mine: bool = false
+    priv turn_since: Option<u64> = .None
+    priv napped: bool = false
+    /// The ticket on disk is out of date.
+    priv stale: bool = false
+    priv now: u64 = 0
+}
+
+fn Guest.fresh(way: Way, move wire: Wire, move witness: Witness, now: u64) -> Guest {
+    Guest { wire, way: way.clone(), witness, views: std.VecDeque.new(), now }
+}
+
+/// The server this guest's line goes through, as an `Uplink` wants it, or nothing in the home network.
+pub fn Guest.server(g: Guest) -> str { if g.way is .Far { server, .. } { server.clone() } else { "" } }
+
+/// Calls the host and introduces the player.
+pub fn Guest.join(way: Way, book: rules.Book, name: str, now: u64) -> Guest needs { std.sys.Net, std.sys.Random } fails { std.os.Errno } {
+    let salt = random_text()?
+    let g = Guest.fresh(way, way.wire(now), Witness { pledge: "", seat: 0, salt, army: [] }, now)
+    g.chance = random_text()?
+    g.name = name.clone()
+    g.rules = fingerprint(book)
+    g.knock()
+    g
+}
+
+/// Goes back to a match from a saved ticket, after losing the host at `lost`. `.None` if the ticket is damaged.
+pub fn Guest.rejoin(ticket: str, lost: u64, now: u64) -> Option<Guest> {
+    let t = std.json.decode<Ticket>(ticket) catch { std.json.Bad { .. } => return .None }
+    let g = Guest.fresh(t.way, Wire.unused(), t.witness.clone(), now)
+    g.key = t.key.clone()
+    g.name = t.name.clone()
+    g.rules = t.rules.clone()
+    g.asked = t.asked
+    g.points = t.points
+    g.players = t.players
+    g.sides = t.teams
+    g.round = t.round
+    g.lost = .Some(lost)
+    .Some(g)
+}
+
+/// The ticket, if it changed since the last call. Save it before the next `pump`.
+pub fn Guest.take_ticket(mut g: Guest) -> Option<str> {
+    if !g.stale || !g.started { return .None }
+    g.stale = false
+    .Some(std.json.encode(Ticket { way: g.way.clone(), key: g.key.clone(), witness: g.witness.clone(), asked: g.asked, points: g.points, players: g.players, teams: g.sides, round: g.round, name: g.name.clone(), rules: g.rules.clone() }))
+}
+
+/// Whether a person plays this player. After coming back to a match nobody tells, so then everyone may be one.
+pub fn Guest.is_human(g: Guest, player: u64) -> bool { g.chairs.is_empty() || g.chairs.find_index({ c => c.human && c.name == g.names[player] }) is .Some(_) }
+
+/// Whether there is a match to come back to.
+pub fn Guest.underway(g: Guest) -> bool { g.started && g.ended is .None && !g.over() && !g.aside }
+
+/// Whether the match this guest was in is finished: played to its end, or ended by the host.
+pub fn Guest.over(g: Guest) -> bool { g.record is .Some(_) || g.called_off }
+
+/// Why the match can't go on, if it can't: the line has ended, or the host ended the match.
+pub fn Guest.cut(g: Guest) -> Option<str> { if g.ended is .None && g.called_off { .Some(HOST_ENDED.clone()) } else { g.ended.clone() } }
+
+const HOST_ENDED: str = "The host has ended the match."
+
+fn Guest.ask(mut g: Guest, a: Ask) { if g.wire.open { g.wire.put(std.json.encode(a)) } }
+
+/// Whether this guest has a place in a match, running or not yet known again after the game was opened, and not just in the room.
+fn Guest.in_match(g: Guest) -> bool { !g.witness.game.is_empty() }
+
+/// Asks for a place in the room: a new one, or the one this guest held before the line broke.
+fn Guest.knock(mut g: Guest) { g.ask(.Join { name: g.name.clone(), rules: g.rules.clone(), key: g.key.clone(), version: version_number() }) }
+
+/// They go to build an army or to recruit, or are back in the room. The others see it.
+pub fn Guest.build(mut g: Guest, on: bool) { g.ask(.Building { on }) }
+
+pub fn Guest.bring(mut g: Guest, army: Vec<u64>) { g.bring_with(army, 0) }
+
+/// The same with what its last points bought, see `rules.EXTRAS`.
+pub fn Guest.bring_with(mut g: Guest, army: Vec<u64>, extras: u32) {
+    g.witness.extras = extras
+    g.witness.army = army.clone()
+    if !army.is_empty() { g.unfit = false }
+    g.terms = if g.game is .Some(game) && !army.is_empty() { game.terms() } else { "" }
+    g.ask(.Army { units: army.clone(), extras, salt: g.witness.salt.clone() })
+}
+
+pub fn Guest.ready(mut g: Guest) {
+    g.readied = true
+    g.ask(.Ready)
+}
+
+/// The map is on this guest's screen.
+pub fn Guest.sees(mut g: Guest) {
+    if g.sighted { return }
+    g.sighted = true
+    g.ask(.Sees)
+}
+
+/// Sends an order. The answer is a new view, or a refusal.
+pub fn Guest.order(mut g: Guest, order: rules.Order) {
+    g.asked = .Some(order)
+    g.asked_at = g.now
+    g.stale = true
+    // Before anything was shown that is nothing, and the host wants to hear it.
+    g.ask(.Order { order, seen: .Some(g.seen() ?? 0) })
+}
+
+/// How many orders the last view that arrived has in it.
+fn Guest.seen(g: Guest) -> Option<u64> {
+    let n = g.witness.sights.len()
+    if n == 0 { .None } else { .Some(g.witness.sights[n - 1].after) }
+}
+
+/// Whether the host still has to answer.
+pub fn Guest.waiting(g: Guest) -> bool { g.asked is .Some(_) || g.lost is .Some(_) }
+
+/// Whether an order takes so long that the player should hear about it.
+pub fn Guest.slow(g: Guest) -> bool { g.asked is .Some(_) && g.lost is .None && g.now > g.asked_at + 3 * SECOND }
+
+/// Milliseconds left to reach the host again, if the line is broken. Whoever gave up only waits.
+pub fn Guest.hope(g: Guest) -> Option<u64> { if g.ended is .None && !g.aside && g.lost is .Some(since) { .Some(until(since + GRACE, g.now)) } else { .None } }
+
+/// Who else is away, with the milliseconds they have left.
+pub fn Guest.away(g: Guest) -> Vec<Absence> { [Absence { player: a.0, left: until(a.1, g.now) } for a in g.absent] }
+
+pub fn Guest.next_view(mut g: Guest) -> Option<rules.View> { g.views.pop_front() }
+/// Whether it is `player`'s turn once every view has been shown.
+pub fn Guest.next_is(g: Guest, player: u64) -> bool { if g.views.back() is .Some(v) { v.turn == player } else { false } }
+pub fn Guest.behind(g: Guest) -> bool { !g.views.is_empty() }
+
+pub fn Guest.pump(mut g: Guest, now: u64) needs { std.sys.Net } {
+    g.napped = now > g.now + NAP
+    g.now = now
+    if g.ended is .Some(_) { return }
+    g.wire.pump(now)
+    while g.ended is .None {
+        let text = g.wire.next_news() catch { std.Malformed { .. } => return g.stop(UNREADABLE) } ?? break
+        let news = std.json.decode<News>(text) catch { std.json.Bad { .. } => return g.stop(UNREADABLE) }
+        g.hear(move news)
+    }
+    if g.ended is .Some(_) { return }
+    if g.lost is .None && g.wire.open { return }
+    if g.over() { return g.stop("The host has left.") }
+    // Their part in the match is given up, so they ask for a place in the room like anybody else, until the match is over.
+    if g.aside {
+        // Unless they left the room, too.
+        if g.away_for_good { return }
+        g.witness.game = ""
+        return g.call_again()
+    }
+    // Whoever has a place in the room keeps it for a while, as in a match.
+    if !g.in_match() && g.key.is_empty() { return g.stop(g.excuse()) }
+    // Whoever left the room on purpose doesn't call again.
+    if !g.in_match() && g.witness.left { return }
+    g.call_again()
+}
+
+/// Why the line broke before the match began, in words for the player.
+fn Guest.excuse(g: Guest) -> str {
+    if g.way is .Near { .. } { return "Nobody answered. Is the code right? Some networks, such as Wi-Fi for guests, keep computers apart. Then play through a server." }
+    g.wire.excuse()
+}
+
+/// Keeps trying to reach the host for as long as a seat is kept.
+fn Guest.call_again(mut g: Guest) needs { std.sys.Net } {
+    if g.lost is .None {
+        g.lost = .Some(g.now)
+        g.proof = false
+        g.turn_since = .None
+        // A moment for the old line to close.
+        g.call_at = g.now + SECOND
+        g.stale = true
+    }
+    if g.lost is .Some(since) && g.now > since + GRACE {
+        g.won = g.proof && g.in_match()
+        return g.stop(if !g.in_match() { if g.proof { HOST_GONE.clone() } else { CUT_OFF.clone() } } else if g.won { "The host didn't come back." } else { "You were cut off for too long." })
+    }
+    if g.now < g.call_at { return }
+    // On the same network nobody else knows whether the host is there, so the guest is believed.
+    if g.way is .Near { .. } { g.miss() }
+    g.call_at = g.now + if g.aside { SELDOM } else { RETRY }
+    // The secure line to the relay takes a few round trips, so give it longer.
+    if g.wire.open && g.now < g.wire.heard + 2 * RETRY { return }
+    if g.wire.open {
+        g.wire.close()
+        return
+    }
+    g.wire = g.way.wire(g.now)
+    if g.in_match() { g.ask(.Back { key: g.key.clone() }) } else { g.knock() }
+}
+
+/// What a guest reads who waited in the room for a host that didn't come back, or couldn't get back there themselves.
+const HOST_GONE: str = "The host didn't come back. The same invite works when they open the room again."
+const CUT_OFF: str = "You were cut off for too long. Join again with the same invite."
+
+/// The host isn't there, or not yet.
+fn Guest.miss(mut g: Guest) { if g.lost is .Some(since) && g.now < since + PROMPT { g.proof = true } }
+
+fn Guest.hear(mut g: Guest, move news: News) needs { std.sys.Net } {
+    match move news {
+        .Refused { why } => {
+            // The others still play, so the room is there.
+            if g.aside && why == STARTED {
+                g.lost = .Some(g.now)
+                g.wire.close()
+                return
+            }
+            // In the room only a host who is away is worth waiting for. Whatever the host says itself is final.
+            if g.lost is .None || pointless(why) || why == NO_SEAT || !g.in_match() && why != NO_ROOM && why != HOST_AWAY { return g.stop(why) }
+            g.miss()
+            g.wire.close()
+        }
+        .TooLate => g.stop("You were away for too long, so the match went on without you.")
+        .Bye => {
+            // After the match is over nobody wins it again.
+            g.won = g.started && g.record is .None
+            g.stop(if g.started && !g.over() { HOST_ENDED } else { HOST_CLOSED })
+        }
+        .CalledOff => if g.started && !g.over() {
+            g.won = true
+            g.called_off = true
+        }
+        .Lobby { seat, key, game, pledge, chairs, lot } => {
+            if !game.sound() || seat >= chairs.len() || chairs.len() > MOST_SEATS || chairs.any({ c => c.team > 1 }) { return g.stop("The host sent a lobby that can't exist.") }
+            if !g.started { return g.sit(seat, key, game, pledge, chairs, lot) }
+            // After a match everybody is back in the room. In the middle of one a host may not start over.
+            if !g.over() && !(g.aside && g.lost is .Some(_)) { return g.stop("The host went back to the room in the middle of the match.") }
+            g.lost = .None
+            g.room = .Some(.Lobby { seat, key, game, pledge, chairs, lot })
+        }
+        .Start { cast } => {
+            let .Some(game) = g.game else { return g.stop("The host started without a map.") }
+            if game.terms() != g.terms { return g.stop("The host changed the terms after you chose your army.") }
+            g.witness.game = hex(std.json.encode(game))
+            g.take_part(game.clone(), cast)
+        }
+        .Back { game, cast, gave, playing } => {
+            if g.lost is .None { return }
+            // Their line broke before they heard the match begin. It must be the one they chose their army for.
+            if !g.started && g.witness.game.is_empty() && !g.terms.is_empty() && game.sound() && game.terms() == g.terms { g.witness.game = hex(std.json.encode(game)) }
+            if !game.sound() || hex(std.json.encode(game)) != g.witness.game { return g.stop("The host came back with another match.") }
+            // The last order may have arrived just before the line broke.
+            if g.asked is .Some(o) && gave == g.witness.gave.len() + 1 { g.witness.gave.push(o) }
+            g.asked = .None
+            if gave != g.witness.gave.len() { return g.stop("The host lost track of your orders.") }
+            g.take_part(game, cast)
+            g.lost = .None
+            // A host whose game was closed starts the turn's clock again.
+            g.clock_of = .None
+            g.returning = true
+            g.playing = playing
+            g.views.clear()
+            if !playing && g.sighted { g.ask(.Sees) }
+            if !playing && g.readied { g.ask(.Ready) }
+        }
+        .View { after, view } => {
+            // One order further each time.
+            let next = if g.seen() is .Some(n) { n + 1 } else { 0 }
+            if after > MOST_ORDERS || !g.returning && after != next { return g.stop("The host skipped something.") }
+            // Before anything is done with it: the turn is used as a number of a bit.
+            if view.turn >= g.players { return g.stop("The host sent a view that can't exist.") }
+            g.witness.saw(Sight { after, calm: g.returning }, std.json.encode(view))
+            g.watch_clock(view)
+            g.round = view.round
+            g.returning = false
+            if !g.aside { g.views.push_back(view) }
+        }
+        .Play => {
+            g.playing = true
+            // The clock of the first turn starts now, not when its squads were first seen.
+            if g.mine && !g.napped { g.turn_since = .Some(g.now) }
+        }
+        .Yes => {
+            if g.asked is .Some(o) { g.witness.gave.push(o) }
+            g.asked = .None
+            g.stale = true
+        }
+        .No { why } => {
+            g.asked = .None
+            g.refusal = .Some(why)
+            g.stale = true
+        }
+        .State { clock, away, still } => {
+            g.still = if still > 0 { .Some(g.now + ms(still)) } else { .None }
+            let end: Option<u64> = if clock is .Some(left) { .Some(g.now + ms(left)) } else { .None }
+            // On the way the clock ran on, so within a go the earliest end is the truest.
+            let of = Option<(bool, u64, i32, u64)>.Some((g.playing, g.turn, g.round, g.go))
+            g.deadline = if of == g.clock_of && g.deadline is .Some(was) && end is .Some(new) { .Some(std.num.min(was, new)) } else { end }
+            g.clock_of = of
+            g.absent = [(a.player, g.now + ms(a.left)) for a in away]
+        }
+        .End { record } => g.record = .Some(record)
+        .Mark { mark } => g.see_mark(mark)
+    }
+}
+
+/// Takes the place the host gave, with everything the room has agreed on.
+fn Guest.sit(mut g: Guest, seat: u64, key: str, move game: Game, pledge: str, move chairs: Vec<Chair>, move lot: Lot) needs { std.sys.Net } {
+    if g.witness.pledge.is_empty() {
+        g.witness.pledge = pledge.clone()
+    } else if pledge != g.witness.pledge {
+        // A new promise about the luck is a new deal: the host's game was opened again, or this is the next match.
+        // What this guest brought under the old one is gone with it, and their own part in the luck is new, so the
+        // host can't keep what it has seen and try again. The draw of the units starts over too.
+        g.deals += 1
+        if g.deals > MOST_DEALS { return g.stop("The host started over too often.") }
+        g.witness = Witness { pledge: pledge.clone(), seat, salt: g.luck(pledge), army: [] }
+        g.terms = ""
+        g.pledged = ""
+        g.opened = false
+    }
+    if !g.see_lots(game, seat, lot) { return g.stop("The host tampered with the draw of the units.") }
+    g.lost = .None
+    g.seat = seat
+    g.key = key.clone()
+    g.witness.seat = seat
+    g.game = .Some(game)
+    g.chairs = chairs
+    // An army for other terms is no longer what they agreed to.
+    if !g.terms.is_empty() && g.game is .Some(now) && now.terms() != g.terms {
+        g.bring([])
+        g.unfit = true
+    }
+}
+
+/// New promises a host may make between two matches.
+const MOST_DEALS: u64 = 3
+
+/// Whether the host is back in the room after the match, and this guest can follow with `again`.
+pub fn Guest.invited_back(g: Guest) -> bool { g.room is .Some(_) }
+
+/// Goes back to the room after a match, to the same place. Call it when the player has seen the result.
+pub fn Guest.again(mut g: Guest) needs { std.sys.Net } {
+    let .Some(.Lobby { seat, key, game, pledge, chairs, lot }) = std.mem.take(mut g.room) else { return }
+    g.started = false
+    g.playing = false
+    g.readied = false
+    g.sighted = false
+    g.won = false
+    g.called_off = false
+    g.aside = false
+    g.record = .None
+    g.views.clear()
+    g.asked = .None
+    g.refusal = .None
+    g.marks = []
+    g.deadline = .None
+    g.clock_of = .None
+    g.still = .None
+    g.mine = false
+    g.absent = []
+    g.turn_since = .None
+    g.deals = 0
+    g.witness.game = ""
+    g.sit(seat, key, game, pledge, chairs, lot)
+    // So the others read that they are back.
+    g.build(false)
+}
+
+/// Far more than any army has. With millions the sums overflow.
+const MOST_POINTS: i32 = 10_000
+
+/// Milliseconds from another computer as nanoseconds, within reason.
+fn ms(n: u64) -> u64 { std.num.min(n, 3_600_000) * 1_000_000 }
+
+/// Notices when the host ends this guest's go far too early.
+fn Guest.watch_clock(mut g: Guest, v: rules.View) {
+    let timer = if g.game is .Some(game) { game.timer * SECOND } else { 0 }
+    for e in v.events {
+        if e is .OutOfTime { player } && player == g.player && g.turn_since is .Some(since) && g.now < since + timer / 2 { g.witness.rushed = true }
+    }
+    // A view in the middle of the go says nothing about when it began.
+    let begins = v.turn != g.turn || v.goes != g.go
+    g.turn = v.turn
+    g.go = v.goes
+    g.mine = v.turn == g.player
+    if !g.mine || g.returning { g.turn_since = .None } else if begins { g.turn_since = if g.playing && !g.napped { .Some(g.now) } else { .None } }
+}
+
+/// Whether a match like this can be played. The host may have made it up, or a file is damaged.
+pub fn Game.sound(g: Game) -> bool { g.points > 0 && g.points <= MOST_POINTS && g.board.sound() && TIMERS.find_index({ t => t == g.timer }) is .Some(_) && g.board.mode(g.goal) is .Some(_) && (g.teams || !(g.goal is .Waves | .Siege)) }
+
+/// Everything an army is chosen for. The turn time may still change, and so may a draw that nobody uses.
+fn Game.terms(g: Game) -> str { hex(std.json.encode(Game { timer: 0, draw: if g.same { g.draw } else { .None }, ..g.clone() })) }
+
+/// Takes the seat the host gave for the match.
+fn Guest.take_part(mut g: Guest, move game: Game, move c: Cast) needs { std.sys.Net } {
+    let fits = c.players >= 2 && c.players <= game.board.sides(game.goal) && c.player < c.players && c.teams.len() == c.players && c.names.len() == c.players
+    if !fits || c.teams.find_index({ t => t >= c.players }) is .Some(_) { return g.stop("The host started a match that can't exist.") }
+    g.points = game.points
+    g.sides = game.partners()
+    g.players = c.players
+    g.game = .Some(game)
+    g.player = c.player
+    g.teams = c.teams
+    g.names = c.names
+    g.started = true
+    g.stale = true
+}
+
+/// An empty match for the views to fill in. Call it once `started` is true.
+pub fn Guest.begin(g: Guest, book: rules.Book) -> rules.Match fails { rules.Illegal } {
+    let .Some(game) = g.game else { fail rules.Illegal { why: "there is no match yet" } }
+    rules.Match.new(game.board, book, rules.Setup { goal: game.goal, armies: [[] for _ in g.teams], teams: g.teams.clone(), seed: 0 })
+}
+
+fn Guest.stop(mut g: Guest, why: str) needs { std.sys.Net } {
+    g.ended = .Some(why.clone())
+    g.wire.close()
+}
+
+/// After the match: `.None` if the host's record adds up, else what doesn't.
+pub fn Guest.verdict(g: Guest, book: rules.Book) -> Option<str> {
+    let .Some(game) = g.game else { return .Some("there was no match") }
+    let .Some(r) = g.record else { return .Some("the host didn't share its record") }
+    g.witness.check(game, book, r)
+}
+
+/// The same, and tells the host, whose log then says so too.
+pub fn Guest.judge(mut g: Guest, book: rules.Book) -> Option<str> {
+    let why = g.verdict(book)
+    g.ask(.Checked { why: if why is .Some(w) { w.clone() } else { "" } })
+    why
+}
+
+/// The coins for a match the host walked out on: those of a winner.
+pub fn Guest.abandoned_pay(g: Guest) -> i32 { if g.won && !g.aside { rules.pay(g.points, g.sides, g.round, true) } else { 0 } }
+
+/// Gives up the seat for good.
+pub fn Guest.leave(mut g: Guest) needs { std.sys.Net } {
+    g.witness.left = true
+    g.away_for_good = g.aside
+    g.ask(.Leave)
+    g.wire.pump(g.now)
+}
+
+/// Leaves the match but not the room: gives up what is left of it and keeps the line, to be there for the next one.
+pub fn Guest.sit_out(mut g: Guest) needs { std.sys.Net } {
+    if !g.witness.left { g.leave() }
+    g.aside = true
+    g.views.clear()
+}
+
+pub fn Guest.close(mut g: Guest) needs { std.sys.Net } { g.wire.close() }

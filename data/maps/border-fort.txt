@@ -1,0 +1,29 @@
+# A siege: the first start defends, the keep is its base.
+# mood: sky .39 .46 .58 sun .52 .52 .50 long .62 clouds .05
+name: Border Fort
+points: 1000
+mode: siege 14
+land: orcs
+land: humans 13 0 13 18
+start: 17 4 6 11 18 8
+start: 5 4 4 10 4 9
+story: Humans and orcs fought over this ford for ninety years. The fort changed hands forty times. When the pact was signed, both garrisons got drunk in it together and nobody remembers who left first.
+map:
+....ff....f.~...TTT^^.oooo
+...fff......~~..TTT^^^^^oo
+.==....w.....~..TTT^^^^^oo
+..==..c...f..~w.###..##...
+...=..ww.....-..#22....#..
+...==.....c..-.pr22c222#..
+.gg.====.....~w.#...222#..
+.gg....===.v.~~.#..w222#..
+.gg...h..S===BB==....=.r..
+......h..====BB==....=.r..
+....h..===.v.~~.#..w22.#..
+....====.....~wp#...22.#..
+...==.....w..~..r22c...#..
+...=..ww..f..-..#22....#..
+..==..c......-w.#22...##oo
+.==....h....~...#.#r##^^oo
+...fff.h...~~..ff..c..^^oo
+....ff....f.~...f.....^^oo

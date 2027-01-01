@@ -1,0 +1,146 @@
+namespace game
+
+/// What the player chose on the settings screen, saved beside the collection.
+@derive(Copy, Eq, std.Json)
+pub struct Settings {
+    /// A position in `modes()`. The first start fills the screen: 1 is Borderless, and Fullscreen on a Mac.
+    pub mode: i32 = 1
+    /// The size of the window, or of the picture in fullscreen.
+    pub width: i32 = 1280
+    pub height: i32 = 800
+    /// The most frames in a second of a match, from `SLOWEST` to `FASTEST`, or 0 for as many as there can be. It was
+    /// called `fps` when 60 was the usual, so files from then get the new usual.
+    pub limit: i32 = 0
+    pub vsync: bool = true
+    /// Draws less while nothing happens.
+    pub saving: bool = false
+    /// Smooths the edges of drawn lines and rings, for a third of the work of the graphics chip. The window is made with it.
+    pub smooth: bool = true
+    /// How much light and shadow there is: `LOW`, `MEDIUM` or `HIGH`, or `UNSET` before the first match.
+    pub quality: i32 = UNSET
+    /// Shows how many frames there are, in the corner.
+    pub counter: bool = false
+    /// Percent of the size that suits the window.
+    pub scale: i32 = 100
+    pub master: i32 = 50
+    pub music: i32 = 70
+    pub effects: i32 = 90
+    pub hush: bool = true
+    /// A position in `SPEEDS`.
+    pub speed: i32 = 0
+    /// After a squad has acted, the next one is picked by itself.
+    pub onward: bool = true
+    /// A few short tips when a match starts.
+    pub tips: bool = true
+    /// Asks the public releases at launch whether there is a newer version, and then the player.
+    pub updates: bool = true
+}
+
+/// The Mac has only one way to fill the screen.
+fn modes() -> Vec<str> { if std.os.target() is .MacOs { ["Windowed", "Fullscreen"] } else { ["Windowed", "Borderless", "Fullscreen"] } }
+const WINDOWED: i32 = 0
+const BORDERLESS: i32 = 1
+const FULLSCREEN: i32 = 2
+const SLOWEST: i32 = 30
+const FASTEST: i32 = 360
+const SCALES: [i32; 5] = [75, 85, 100, 115, 130]
+const FORMATS: [(i32, i32); 14] = [
+    (1280, 720), (1280, 800), (1440, 900), (1600, 900), (1920, 1080), (1920, 1200), (2560, 1080)
+    (2560, 1440), (2560, 1600), (3440, 1440), (3840, 1080), (3840, 1600), (5120, 1440), (3840, 2160)
+]
+
+/// Where the bar for the FPS limit stops, from left to right. The last one is no limit.
+const STOPS: [i32; 6] = [30, 60, 120, 144, 240, 0]
+
+/// Where a limit lies on that bar, in stops from the left. A typed number can lie between two.
+fn limit_place(limit: i32) -> f32 {
+    if limit == 0 { return 5.0 }
+    for i in 0..4u64 {
+        if limit <= STOPS[i + 1] { return i.to_f32() + (limit - STOPS[i]).to_f32() / (STOPS[i + 1] - STOPS[i]).to_f32() }
+    }
+    4.0 + (limit - 240).to_f32() / (FASTEST + 1 - 240).to_f32()
+}
+
+/// The FPS limit someone typed, as digits. Nought means no limit.
+fn typed_limit(typed: str) -> i32 {
+    let n: i32 = 0
+    for i in 0..typed.len() { n = n * 10 + typed.byte(i).to_i32() - 48 }
+    if n == 0 { 0 } else { std.num.clamp(n, SLOWEST, FASTEST) }
+}
+
+/// The next stop to the right of a limit, or to the left.
+fn next_stop(limit: i32, right: bool) -> i32 {
+    if limit == 0 { return if right { 0 } else { 240 } }
+    if right { return STOPS[[i for i in 0..6u64 if STOPS[i] > limit || STOPS[i] == 0][0]] }
+    let below = [i for i in 0..5u64 if STOPS[i] < limit]
+    if below.is_empty() { 30 } else { STOPS[below[below.len() - 1]] }
+}
+
+/// Puts every value inside its limits, because the file may hold anything.
+fn Settings.sane(s: Settings) -> Settings {
+    let usual = Settings {}
+    Settings {
+        mode: if s.mode >= 0 && s.mode < modes().len().to_i32() { s.mode } else { usual.mode }
+        width: std.num.clamp(s.width, 1280, 7680)
+        height: std.num.clamp(s.height, 720, 4320)
+        limit: if s.limit >= SLOWEST && s.limit <= FASTEST { s.limit } else { usual.limit }
+        scale: std.num.clamp(s.scale, 50, 200)
+        master: std.num.clamp(s.master, 0, 100)
+        music: std.num.clamp(s.music, 0, 100)
+        effects: std.num.clamp(s.effects, 0, 100)
+        speed: if s.speed >= 0 && s.speed < 3 { s.speed } else { usual.speed }
+        quality: std.num.clamp(s.quality, UNSET, HIGH)
+        ..s
+    }
+}
+
+fn settings_path() -> Option<str> needs { std.sys.Env } {
+    let path = save_path()?
+    .Some("${folder_of(path)}/settings.json")
+}
+
+/// The saved settings, or the usual ones if the file is missing or broken.
+fn load_settings() -> Settings needs { std.sys.Env, std.sys.Fs } {
+    let .Some(path) = settings_path() else { return Settings {} }
+    try { std.json.decode<Settings>(std.sys.Fs.read_text(path)?)?.sane() } catch { std.sys.IoError { .. } | std.Malformed { .. } | std.json.Bad { .. } => Settings {} }
+}
+
+/// Saves them. Returns what went wrong, if anything did. A `Trial` plays with settings of its own, which nobody wants to keep.
+fn Settings.store(s: Settings) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var_non_empty("BLOOD_GAME_TRIAL") is .Some(_) { return "" }
+    let .Some(path) = settings_path() else { return "There is no place to save on this computer." }
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(s)).view_of())?
+        ""
+    } catch { std.sys.IoError { path: p, .. } => "Your settings weren't saved: can't write $p" }
+}
+
+test "a settings file with wild or missing values still works" {
+    assert (Settings { mode: 9, width: 3, limit: 17, scale: 0, master: 900, speed: -1 }).sane() == Settings { width: 1280, scale: 50, master: 100 }
+    let part = std.json.decode<Settings>("{\"music\":10}") catch { std.json.Bad { .. } => Settings { mode: 7 } }
+    assert part == Settings { music: 10 }
+    assert (Settings { limit: 361 }).sane().limit == 0
+    assert (Settings { limit: 165 }).sane().limit == 165
+}
+
+test "the first start fills the screen, and a saved window stays one" {
+    assert modes()[Settings {}.mode.to_u64()] == (if std.os.target() is .MacOs { "Fullscreen" } else { "Borderless" })
+    let saved = std.json.decode<Settings>("{\"mode\":0,\"width\":1600,\"height\":900}") catch { std.json.Bad { .. } => Settings { mode: 7 } }
+    assert (saved.sane().mode, saved.sane().width) == (WINDOWED, 1600)
+}
+
+test "a file from the time when 60 frames were the usual gets no limit" {
+    let old = std.json.decode<Settings>("{\"fps\":60,\"vsync\":true,\"music\":10}") catch { std.json.Bad { .. } => Settings { mode: 7 } }
+    assert old.sane() == Settings { music: 10 }
+    assert (old.limit, old.vsync, old.saving) == (0, true, false)
+}
+
+test "the FPS bar snaps to its stops, and a typed number lies between them" {
+    assert [limit_place(n) for n in STOPS] == [0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
+    assert limit_place(90) == 1.5 && limit_place(165) > 3.0 && limit_place(165) < 4.0 && limit_place(360) > 4.9 && limit_place(360) < 5.0
+    assert [next_stop(n, true) for n in [30i32, 45, 144, 165, 240, 300, 0]] == [60, 60, 240, 240, 0, 0, 0]
+    assert [next_stop(n, false) for n in [30i32, 45, 144, 165, 240, 300, 0]] == [30, 30, 120, 144, 144, 240, 240]
+    assert Settings {}.vsync && Settings {}.limit == 0
+    assert [typed_limit(t) for t in ["0", "1", "165", "999"]] == [0, 30, 165, 360]
+}

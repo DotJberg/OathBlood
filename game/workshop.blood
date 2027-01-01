@@ -1,0 +1,139 @@
+namespace game
+
+// Slow work on other threads, so the picture never stands still: reading sheets of fighters, and the computer's
+// thinking, and finding the server. The main loop asks, goes on drawing, and picks up what is ready.
+
+/// A match, the player to move in it, and how many orders came before. It comes back one move later.
+/// `left` is how long this player may still think in this turn, in nanoseconds.
+struct Thought { m: rules.Match, bot: rules.Bot, battle: u64, after: u64, left: u64, wrong: Option<str> = .None }
+
+pub service Workshop {
+    fn cut(move j: Job) -> ();
+    /// A sheet that is ready.
+    fn ready() -> Option<Cut>;
+    fn think(move t: Thought) -> ();
+    fn thought() -> Option<Thought>;
+    /// Something for the worker for updates. `news` says what came of it, and `leave_update` stops it.
+    fn update(move e: Errand) -> ();
+    fn leave_update() -> ();
+    fn news() -> Option<Update>;
+}
+
+struct Bench {
+    jobs: std.sync.Channel<Job>
+    /// Few at a time, because each is several megabytes.
+    cuts: std.sync.Channel<Cut>
+    /// The match of the last job. Nobody waits for the pictures of one before it.
+    match_no: std.sync.Atomic<u32>
+    questions: std.sync.Channel<Thought>
+    answers: std.sync.Channel<Thought>
+    names: std.sync.Channel<str>
+    places: std.sync.Channel<online.Place>
+    errands: std.sync.Channel<Errand>
+    /// Stops the worker for updates in the middle of its work.
+    halt: std.sync.Atomic<bool>
+    news: std.sync.Channel<Update>
+}
+
+fn Bench.new() -> Bench { Bench { jobs: std.sync.Channel.new(0), cuts: std.sync.Channel.new(3), match_no: std.sync.Atomic.new(0), questions: std.sync.Channel.new(0), answers: std.sync.Channel.new(0), names: std.sync.Channel.new(0), places: std.sync.Channel.new(0), errands: std.sync.Channel.new(0), halt: std.sync.Atomic.new(false), news: std.sync.Channel.new(0) } }
+
+/// Lets every worker finish.
+fn Bench.close(b: Bench) {
+    b.stop_update()
+    b.jobs.close()
+    b.cuts.close()
+    b.questions.close()
+    b.answers.close()
+    b.names.close()
+    b.places.close()
+    b.errands.close()
+    b.news.close()
+}
+
+fn Bench.release(move b: Bench) {
+    let Bench { jobs, cuts, questions, answers, names, places, errands, news, .. } = move b
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move cuts)
+    std.sync.Channel.release(move questions)
+    std.sync.Channel.release(move answers)
+    std.sync.Channel.release(move names)
+    std.sync.Channel.release(move places)
+    std.sync.Channel.release(move errands)
+    std.sync.Channel.release(move news)
+}
+
+pub layer Workshop.Open(bench: view Bench): Workshop {
+    fn cut(move j: Job) -> () {
+        bench.turn_to(j.match_no)
+        let _ = bench.jobs.try_send(j)
+    }
+    fn ready() -> Option<Cut> { if bench.cuts.try_recv() is .Ok(c) { .Some(c) } else { .None } }
+    fn think(move t: Thought) -> () { let _ = bench.questions.try_send(t) }
+    fn thought() -> Option<Thought> { if bench.answers.try_recv() is .Ok(t) { .Some(t) } else { .None } }
+    fn update(move e: Errand) -> () {
+        bench.start_update()
+        let _ = bench.errands.try_send(e)
+    }
+    fn leave_update() -> () { bench.stop_update() }
+    fn news() -> Option<Update> { if bench.news.try_recv() is .Ok(n) { .Some(n) } else { .None } }
+}
+
+layer online.Guide.Open(bench: view Bench): online.Guide {
+    fn ask(host: str) -> () { let _ = bench.names.try_send(host.clone()) }
+    fn answer() -> Option<online.Place> { if bench.places.try_recv() is .Ok(p) { .Some(p) } else { .None } }
+}
+
+fn Bench.scout(b: Bench) needs { std.sys.Dns, std.sys.Net } {
+    loop {
+        let name = b.names.recv() catch { std.sync.ChannelClosed => return }
+        let _ = b.places.send(online.look_up(name))
+    }
+}
+
+/// The worker has answered whatever was stopped before, so this can't revive it.
+fn Bench.start_update(b: Bench) { b.halt.store(false, .Relaxed) }
+fn Bench.stop_update(b: Bench) { b.halt.store(true, .Relaxed) }
+
+fn Bench.turn_to(b: Bench, match_no: u32) { b.match_no.store(match_no, .Relaxed) }
+
+fn Bench.cutter(b: Bench) needs { raylib.Pixels, std.sys.Fs } {
+    loop {
+        let j = b.jobs.recv() catch { std.sync.ChannelClosed => return }
+        if j.match_no != b.match_no.load(.Relaxed) { continue }
+        // What is still in the queue when the game ends stays there.
+        if b.cuts.send(cut(j)) is .Err(_) { return }
+    }
+}
+
+fn Bench.thinker(b: Bench) {
+    loop {
+        let t = b.questions.recv() catch { std.sync.ChannelClosed => return }
+        // It stops by itself on a quick computer. A slow one thinks less, not longer, and keeps time for later orders.
+        let began = std.perf.now_ns()
+        while t.bot.ponder(t.m) && std.perf.now_ns() - began < t.left / 2 {}
+        t.left -= std.num.min(std.perf.now_ns() - began, t.left)
+        try { t.bot.give(mut t.m)? } catch { rules.Illegal { why } => t.wrong = .Some(why) }
+        let _ = b.answers.send(t)
+    }
+}
+
+test "the pictures of a match that was left aren't cut, and a game that ends doesn't cut the rest" {
+    provide { std.sys.Host, raylib.Pixels, std.tasks.PoolTasks } {
+        let bench = Bench.new()
+        defer bench.release()
+        provide { Workshop.Open(bench) } {
+            for n in 0..5u32 { Workshop.cut(Job { path: "none.png", slot: 0, match_no: if n < 4 { 1 } else { 2 } }) }
+        }
+        scope {
+            let one = fork { bench.cutter() }
+            let first = try { bench.cuts.recv()?.job.match_no } catch { std.sync.ChannelClosed => 0 }
+            let only = bench.cuts.try_recv() is .Err(_)
+            // Ten more, of which three find room.
+            provide { Workshop.Open(bench) } { for _ in 0..10u32 { Workshop.cut(Job { path: "none.png", slot: 0, match_no: 2 }) } }
+            bench.close()
+            std.tasks.Task.join_ok(move one)
+            assert first == 2 && only
+        }
+        assert bench.jobs.try_recv() is .Ok(_)
+    }
+}

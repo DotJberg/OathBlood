@@ -1,0 +1,208 @@
+namespace online
+
+/// A match alone against computers with the real units, begun and with the squads placed.
+fn alone(book: rules.Book, map: str, goal: rules.Goal, levels: Vec<rules.Level>, luck: u64) -> (Table, rules.Match) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } fails { std.sys.IoError, std.os.Errno, std.Malformed, rules.BadData } {
+    let board = rules.parse_board(map, std.sys.Fs.read_text("data/maps/$map.txt")?)?
+    let teams = goal is .Waves || board.paired(goal)
+    let points = board.sizes[0]
+    let t = Table.open(Game { board, goal, points, teams }, book, "Ann", false, "")?
+    // The same luck every time.
+    t.secret = "secret $luck"
+    t.seats[0].salt = "salt"
+    let rng = std.rand.seeded(luck)
+    let drafts = [rules.draft(mut rng, book, .None, points) for _ in t.seats]
+    for i in 1..t.seats.len() { t.set_place(i, .Computer(levels[i - 1])) }
+    t.bring(drafts[0])
+    let (m, _) = t.start(book, drafts)
+    t.ready()
+    (t, m)
+}
+
+/// One of two copies of a match, and who plays in it: the computer players, and one that gives the player's orders.
+struct Copy { m: rules.Match, bots: Vec<rules.Bot>, me: rules.Bot, wrong: str = "" }
+
+fn Copy.new(move m: rules.Match, mut t: Table) -> Copy {
+    let c = Copy { me: rules.Bot.new(m, 9, .Normal), bots: std.mem.take(mut t.bots), m }
+    for b in mut c.bots { b.trials = std.num.min(b.trials, 12) }
+    c
+}
+
+/// Gives the next order: a computer player's as the game's screen does it, or one of the player's own.
+fn Copy.think(mut c: Copy, human: bool) {
+    let p = c.m.turn
+    try { if human { c.me.play(mut c.m)? } else { c.bots[p].play(mut c.m)? } } catch { rules.Illegal { why } => c.wrong = why }
+}
+
+/// Tells the table of the order `p` gave.
+fn Copy.tell(mut c: Copy, mut t: Table, p: u64) {
+    t.publish(c.m)
+    if !t.is_human(p) { t.save_bot(p, c.bots[p]) }
+    c.m.events.clear()
+}
+
+/// Plays the same match twice, once in one go and once closed and opened again after every 17th order. Nearly all of the
+/// time goes into thinking, so both copies think at once.
+fn goes_on(map: str, goal: rules.Goal, levels: Vec<rules.Level>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, rules.BadData, Unusable } {
+    let book = rules.Book { units: rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?, matchups: rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+    let (t, m) = alone(book, map, goal, levels, 5)?
+    // The one that is closed. Its file is all it takes along.
+    let (t2, m2) = alone(book, map, goal, levels, 5)?
+    let c = [Copy.new(move m, mut t), Copy.new(move m2, mut t2)]
+    let file = ""
+    let n: u64 = 0
+    while !c[0].m.over {
+        let p = c[0].m.turn
+        let human = t.is_human(p)
+        assert c[1].m.turn == p && t2.is_human(p) == human
+        std.tasks.par_for_chunks_mut(mut c, 1, { _, one => one[0].think(human) })
+        assert c[0].wrong == "" && c[1].wrong == ""
+        c[0].tell(mut t, p)
+        c[1].tell(mut t2, p)
+        n += 1
+        let (text, start) = t2.take_unsaved()
+        file = if start { text } else { "$file$text" }
+        assert c[0].m.orders[n - 1] == c[1].m.orders[n - 1]
+        if n % 17 != 0 || c[0].m.over { continue }
+        t2.close()
+        let w = peek(file, book)?
+        assert w.map == c[0].m.board.name && w.round == c[0].m.round
+        // The power went in the middle of a line.
+        let (t3, m3) = Table.resume("$file{\"Act", book, "", 0)?
+        t2 = move t3
+        assert !t2.online() && t2.phase is .Playing && t2.army() == t.army() && t2.me() == t.me()
+        let me = c[1].me.clone()
+        c[1] = Copy { me, ..Copy.new(move m3, mut t2) }
+        for team in 0..c[0].m.score.len() { assert std.json.encode(c[1].m.view_for(team, c[0].m.board)) == std.json.encode(c[0].m.view_for(team, c[0].m.board)) }
+    }
+    assert n > 60 && c[1].m.orders == c[0].m.orders && c[1].m.winner == c[0].m.winner && c[1].m.over == c[0].m.over
+    assert std.json.encode(t2.record(c[1].m)) == std.json.encode(t.record(c[0].m))
+    t.close()
+    t2.close()
+}
+
+test "a siege alone goes on as if it had never stopped" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.tasks.PoolTasks } { goes_on("border-fort", .Siege, [.Hard])? }
+}
+
+test "waves alone go on as if they had never stopped" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.tasks.PoolTasks } { goes_on("thirteenth-night", .Waves, [.Hard, .Easy, .Normal])? }
+}
+
+test "a match alone against three goes on as if it had never stopped" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.tasks.PoolTasks } { goes_on("four-rivers", .Shrines, [.Hard, .Normal, .Easy])? }
+}
+
+test "a match with extras goes on with them" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let book = book()?
+        let t = Table.open(small()?, book, "Ann", false, "")?
+        t.bring_with([0, 1], rules.EXTRA_BANNER | rules.EXTRA_SHIELDS)
+        // A hard computer player spends its last points too.
+        t.set_place(1, .Computer(.Hard))
+        let (m, _) = t.start(book, [[0, 1], [0, 1, 1]])
+        t.ready()
+        m.end_turn()
+        t.publish(m)
+        let (file, _) = t.take_unsaved()
+        t.close()
+        let (t2, m2) = Table.resume(file, book, "", 0)?
+        assert t2.seats[0].extras == rules.EXTRA_BANNER | rules.EXTRA_SHIELDS && t2.seats[1].extras == rules.EXTRA_BANNER | rules.EXTRA_OATH | rules.EXTRA_SCOUT
+        assert std.json.encode(m2.players) == std.json.encode(m.players) && m2.players[t2.me()].carrier is .Some(_)
+        for team in 0..2u64 { assert std.json.encode(m2.view_for(team, m.board)) == std.json.encode(m.view_for(team, m.board)) }
+        t2.close()
+    }
+}
+
+test "a file that is damaged or from other rules is refused in words" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let book = book()?
+        let t = Table.open(small()?, book, "Ann", false, "")?
+        t.bring([0])
+        let (m, _) = t.start(book, [[0], [0]])
+        t.ready()
+        for _ in 0..3u64 {
+            m.end_turn()
+            t.publish(m)
+        }
+        let (file, start) = t.take_unsaved()
+        assert start && peek(file, book)?.round == 2
+        t.close()
+        let old = file.replace(t.rules, "of another time")
+        for (bad, says) in [("", "empty"), ("nonsense", "damaged"), ("${file[..200]}", "damaged"), (old, "another version"), (file.replace(",\"turns\":1", ""), "can't be played on"), ("{\"rules\":\"of another time\",\"new\":1}\n", "another version")] {
+            assert (try { let _ = peek(bad, book)?; "" } catch { Unusable { why } => why }).contains(says)
+            assert (try { let (t, _) = Table.resume(bad, book, "", 0)?; t.close(); "" } catch { Unusable { why } => why, std.sys.IoError { .. } => "" }).contains(says)
+        }
+        // What a computer player had in mind may be missing or nonsense. The match goes on without it.
+        for extra in ["bot", "bot 1", "bot 9 {}", "bot 1 {\"luck\":1,\"plan\":[{\"squad\":99,\"to\":{\"x\":0,\"y\":0},\"target\":null}],\"resting\":[],\"resting_in\":1}"] {
+            let (again, m2) = Table.resume("$file$extra\n", book, "", 0)?
+            assert m2.orders == m.orders
+            again.close()
+        }
+        // Anywhere but at the end, a line that can't be read means that something is missing.
+        for bad in ["{\"Act", "used", "bot 1 {}", "room x"] {
+            assert says(book, file.replace("\"EndTurn\"\nround 2", "$bad\n\"EndTurn\"\nround 2")) == "The saved match is damaged."
+        }
+        // No number in it brings the game down, however absurd.
+        let first = file.lines()[0].clone()
+        let (at, bent) = (0u64, 0u64)
+        while at < first.len() {
+            let end = at
+            while end < first.len() && first.byte(end) >= '0' && first.byte(end) <= '9' { end += 1 }
+            if end > at && (first.byte(at - 1) == ':' || first.byte(at - 1) == '[' || first.byte(at - 1) == ',') {
+                for n in ["2147483647", "9223372036854775808"] { let _ = says(book, "${first[..at]}$n${file[end..]}") }
+                bent += 1
+            }
+            at = end + 1
+        }
+        assert bent > 50
+        for (now, absurd) in [("\"points\":400", "\"points\":2147483647"), ("\"timer\":0", "\"timer\":9223372036854775808")] {
+            assert file.contains(now) && says(book, file.replace(now, absurd)) == "The saved match is damaged."
+        }
+    }
+}
+
+/// Why a file is no use, or nothing.
+fn says(book: rules.Book, file: str) -> str needs { std.sys.Env, std.sys.Net } {
+    try {
+        let (t, _) = Table.resume(file, book, "", 0)?
+        t.close()
+        ""
+    } catch { Unusable { why } => why, std.sys.IoError { .. } => "the port is taken" }
+}
+
+test "a match alone has time to place squads, and closing the game doesn't turn the clock back" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let book = book()?
+        let t = Table.open(small()?, book, "Ann", false, "")?
+        t.set_timer(60)
+        t.bring([0])
+        let (m, _) = t.start(book, [[0], [0]])
+        let now = 5000 * SECOND
+        assert t.pump(book, now).is_empty() && t.phase is .Placing && t.deadline() == .Some(now + placing_time(400) * SECOND)
+        t.ready()
+        if m.turn != t.me() { m.end_turn(); t.publish(m) }
+        let _ = t.pump(book, now + 20 * SECOND + SECOND / 2)
+        let (file, _) = t.take_unsaved()
+        // Closed twice, and the second time at once.
+        for _ in 0..2u64 {
+            t.close()
+            now += 1000 * SECOND
+            let (t2, m2) = Table.resume(file, book, "", now)?
+            t = move t2
+            m = move m2
+            assert t.pump(book, now).is_empty() && t.deadline() == .Some(now + 40 * SECOND)
+            file = t.take_unsaved().0
+        }
+        // The next go has all its time.
+        m.end_turn()
+        t.publish(m)
+        while m.turn != t.me() {
+            m.end_turn()
+            t.publish(m)
+        }
+        t.close()
+        let (t3, _) = Table.resume("$file${t.take_unsaved().0}", book, "", now)?
+        assert t3.deadline() == .Some(now + 60 * SECOND)
+        t3.close()
+    }
+}

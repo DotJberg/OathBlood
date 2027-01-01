@@ -1,0 +1,47 @@
+namespace online
+
+/// A match read from its log.
+pub struct Replay { pub script: Script, pub orders: Vec<rules.Order> }
+
+/// Finds the lines that start with `@`: who plays what, then every order.
+pub fn read_log(text: str) -> Replay fails { Unusable } {
+    let script: Option<Script> = .None
+    let orders: Vec<rules.Order> = []
+    for line in text.lines() {
+        let at = line.find(" @") ?? continue
+        // Only right after the time, not somewhere in a name.
+        if at != 8 { continue }
+        let rest = "${line[at + 2..]}"
+        let gap = rest.find(" ") ?? continue
+        let name = "${rest[..gap]}"
+        let body = "${rest[gap + 1..]}"
+        if name == "setup" {
+            script = .Some(std.json.decode<Script>(body) catch { std.json.Bad { .. } => fail Unusable { why: "The line with the setup is damaged." } })
+            // The host's game was opened again and tells everything from the start.
+            orders.clear()
+            continue
+        }
+        let n = std.num.parse_u64(name) catch { std.Malformed { .. } | std.Overflow { .. } => continue }
+        if n != orders.len() + 1 { fail Unusable { why: "Order ${orders.len() + 1} is missing from the log." } }
+        orders.push(std.json.decode<rules.Order>(body) catch { std.json.Bad { .. } => fail Unusable { why: "Order $n is damaged." } })
+    }
+    let .Some(s) = script else { fail Unusable { why: "There is no match in this file." } }
+    Replay { script: s.clone(), orders }
+}
+
+/// Sets the match up as it was. The units and the map must still have the same names.
+pub fn Replay.begin(r: Replay, book: rules.Book, board: rules.Board) -> rules.Match fails { Unusable } {
+    let s = r.script
+    if s.armies.len() != s.teams.len() || s.armies.len() != s.names.len() || s.armies.len() < 2 || s.armies.len() > board.sides(s.goal) { fail Unusable { why: "The players don't fit the map." } }
+    if s.teams.find_index({ t => t >= s.teams.len() }) is .Some(_) { fail Unusable { why: "There is a team nobody knows." } }
+    let armies: Vec<Vec<u64>> = []
+    for a in s.armies {
+        let army: Vec<u64> = []
+        for id in a { army.push(book.units.find_index({ u => u.id == id }) ?? fail Unusable { why: "There is no unit called $id any more." }) }
+        armies.push(army)
+    }
+    rules.Match.new(board, book, rules.Setup { goal: s.goal, armies, extras: s.extras.clone(), teams: s.teams.clone(), seed: s.seed, waves: s.waves.clone(), people: s.people.clone() })
+}
+
+/// What `replay` compares with the log, to warn about a match from another version.
+pub fn board_print(b: rules.Board) -> str { hex(std.json.encode(b)) }

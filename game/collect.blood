@@ -1,0 +1,551 @@
+namespace game
+
+// Every unit there is, and recruiting, which brings new ones.
+
+const CARD_W: i32 = 370
+
+/// All units, owned or not, with the large card of the chosen one.
+fn App.collection(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    if a.header("Collection", mut kit) {
+        a.pinned = .None
+        return a.go(.Menu)
+    }
+    let all = content(1480)
+    let left = Area { w: all.w - CARD_W - 14, ..all }
+    panel(left)
+    let x = left.x + 18
+    let w = left.w - 36
+    let top = left.y + 24 + a.browse.seals_row(x, left.y + 14, w, Vec.filled(PEOPLES, true))
+    let side: i32 = 330
+    if a.browse.tools(a.book, Area { x, y: top, w: w - side - 14, h: 80 }, true) { a.popup = .Gifts }
+    let copies = a.mine.copies(a.book)
+    let have = [i for i in 0..copies.len() if copies[i] > 0].len()
+    a.browse.owned = choices(Area { x: x + w - side, y: top, w: side, h: 38 }, ["All", "Owned", "Missing"], a.browse.owned)
+    ending("You own $have of the ${copies.len()} units", x + w, top + 51, 20, DIM)
+    let list = a.browse.pick(a.book, copies)
+    let inner = Area { x: x - 4, y: top + 88, w: w + 8, h: left.y + left.h - top - 88 - 16 }
+    let columns = std.num.max((inner.w - 14) / 150, 3)
+    let cw = (inner.w - 14) / columns
+    let tall: i32 = 146
+    let up = a.units.clip(inner, (list.len().to_i32() + columns - 1) / columns * tall + 6)
+    for n in 0..list.len() {
+        let i = list[n]
+        let c = Area { x: inner.x + 4 + n.to_i32() % columns * cw, y: inner.y + 4 + n.to_i32() / columns * tall - up, w: cw - 8, h: tall - 8 }
+        if c.y + c.h < inner.y || c.y > inner.y + inner.h { continue }
+        let (_, hit) = tile_card(a.book, i, c, copies[i] > 0, a.shown == .Some(i), a.now, mut kit.art)
+        if copies[i] > 1 {
+            let tally = "x${copies[i]}"
+            let tw = width(tally, 16) + 14
+            fill(Area { x: c.x + 5, y: c.y + 5, w: tw, h: 26 }, tint(INK, 200))
+            text(tally, c.x + 12, c.y + 9, 16, PAPER)
+        }
+        if hit {
+            a.shown = .Some(i)
+            if a.pinned is .Some(p) && p != i { a.popup = .Compare }
+        }
+    }
+    unclip()
+    if list.is_empty() { centred("No unit fits these filters.", left.x + left.w / 2, inner.y + 60, 20, DIM) }
+    // The arrow keys walk through the list.
+    let step: i32 = if pressed(raylib.KEY_RIGHT) { 1 } else if pressed(raylib.KEY_LEFT) { -1 } else if pressed(raylib.KEY_DOWN) { columns } else if pressed(raylib.KEY_UP) { -columns } else { 0 }
+    if a.shown is .None && !list.is_empty() { a.shown = .Some(list[0]) }
+    let .Some(i) = a.shown else { return }
+    if step != 0 && list.find_index({ u => u == i }) is .Some(at) {
+        let to = std.num.clamp(at.to_i32() + step, 0, list.len().to_i32() - 1)
+        a.shown = .Some(list[to.to_u64()])
+        a.units.show(inner, to / columns * tall, to / columns * tall + tall)
+    }
+    // Two cards to compare are enough.
+    if a.popup is .Compare { return }
+    let right = Area { x: all.x + all.w - CARD_W, w: CARD_W, ..all }
+    let ch = card_height(a.book, a.lore, i, right.w, right.h - 56)
+    full_card(a.book, a.lore, i, Area { h: ch, ..right }, .Some(copies[i]), .None, a.now, mut kit.art, mut a.dwell)
+    let foot = Area { x: right.x, y: std.num.min(right.y + ch + 10, right.y + right.h - 46), w: right.w, h: 46 }
+    if a.pinned is .Some(p) {
+        slab(BONE, foot)
+        text(short("Compare ${title(a.book.units[p].id)} with...", foot.w - 70, 20), foot.x + 14, foot.y + 12, 20, SEPIA)
+        if icon_button(Area { x: foot.x + foot.w - 46, y: foot.y + 4, w: 40, h: 38 }, I_CROSS, "", false, true) { a.pinned = .None }
+    } else {
+        let half = (foot.w - 8) / 2
+        if icon_button(Area { w: half, ..foot }, I_SCALES, "Compare", false, true) { a.pinned = .Some(i) }
+        let sell = Area { x: foot.x + half + 8, w: half, ..foot }
+        if copies[i] < 2 { let _ = icon_button(sell, I_COIN, "Trade in", false, false) } else {
+            let hit = button(sell, "", false, true)
+            let (words, pay) = (width("Trade in", 20) + 10, width("${rules.TRADE_PAY}", 20))
+            let left = sell.x + (half - words - 28 - pay) / 2
+            text("Trade in", left, sell.y + 12, 20, PAPER)
+            icon(I_COIN, left + words, sell.y + 12, 22, GOLD)
+            text("${rules.TRADE_PAY}", left + words + 28, sell.y + 12, 20, GOLD)
+            if hit { a.popup = .Trade }
+        }
+    }
+}
+
+/// How many copies could go: one always stays, and so do those a saved army can use.
+fn spare(book: rules.Book, u: u64, owned: u64, armies: Vec<Army>) -> u64 {
+    let kept: u64 = 1
+    for r in armies { kept = std.num.max(kept, std.num.min(r.counts(book)[u], book.units[u].stats.most())) }
+    if owned > kept { owned - kept } else { 0 }
+}
+
+/// Offers coins for the extra copies of the shown unit. True when done.
+fn App.ask_trade(mut a: App, mut kit: Kit) -> bool needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs } {
+    let .Some(u) = a.shown else { return true }
+    curtain()
+    let room = Lettering.sheet()
+    let at = Area { x: room.w / 2 - 300, y: room.h / 2 - 150, w: 600, h: 300 }
+    parchment(at)
+    carve_centred("Trade in extra copies?", room.w / 2, at.y + 44, 38, SEPIA)
+    let owned = a.mine.copies(a.book)[u]
+    let extra = spare(a.book, u, owned, a.armies)
+    let name = title(a.book.units[u].id)
+    let each = rules.TRADE_PAY
+    let words = if extra == 0 {
+        "Your saved armies use all $owned of your $name. Take some out of an army first."
+    } else {
+        "You own $owned $name. Each copy brings $each coins.${if owned - extra > 1 { " Your saved armies need ${owned - extra} of them, and those stay." } else { " One always stays yours." }}${if owned > a.book.units[u].stats.most() { " ${most_text(a.book.units[u].stats)}" } else { "" }}"
+    }
+    let _ = wrapped_centred(words, room.w / 2, at.y + 98, 500, 20, SEPIA)
+    let y = at.y + 206
+    let trade: u64 = 0
+    // Three buttons, two, or one, always in the middle.
+    let first = at.x + if extra > 1 { 40 } else { 129 }
+    let last = at.x + if extra > 1 { 394 } else if extra == 1 { 305 } else { 217 }
+    if extra > 0 && button(Area { x: first, y, w: 166, h: 52 }, "One for $each", false, true) { trade = 1 }
+    if extra > 1 && button(Area { x: at.x + 217, y, w: 166, h: 52 }, "All $extra for ${extra.to_i32() * each}", false, true) { trade = extra }
+    if trade > 0 {
+        // Another open game may have traded some already, or put them in an army.
+        a.fresh()
+        let (armies, trouble) = load_armies()
+        a.notice = trouble.clone()
+        if !trouble.is_empty() { return true }
+        a.armies = armies
+        if a.mine.trade_in(a.book.units[u].id, std.num.min(trade, spare(a.book, u, a.mine.copies(a.book)[u], a.armies))) {
+            a.notice = store(a.mine)
+            kit.audio.play("coins", 0.0)
+            if a.open_roll() {
+                a.roll.retire(a.book.units[u].id, a.mine.copies(a.book)[u])
+                a.keep_roll()
+            }
+        }
+        return true
+    }
+    button(Area { x: last, y, w: 166, h: 52 }, "Keep them", false, true)
+}
+
+test "copies that a saved army needs are not for trade" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let armies: Vec<Army> = [Army { name: "a", squads: [Stack { id: book.units[3].id.clone(), n: 2 }] }, Army { name: "b", squads: [Stack { id: book.units[3].id.clone(), n: 1 }] }]
+        assert spare(book, 3, 5, armies) == 3 && spare(book, 3, 2, armies) == 0 && spare(book, 3, 1, armies) == 0
+        assert spare(book, 4, 3, armies) == 2 && spare(book, 4, 1, []) == 0 && spare(book, 4, 0, []) == 0
+    }
+}
+
+// ---- Recruiting: a shrine's doors, held shut by a seal, in front of a pub. The code still says box. ----
+
+const CRACKS: f32 = 0.45
+const PARTS: f32 = 1.0
+const TURNS: f32 = 1.35
+
+/// How far something is that runs from `start` to `end`, slow at both ends.
+fn ease(t: f32, start: f32, end: f32) -> f32 {
+    let k = std.f32.clamp((t - start) / (end - start), 0.0, 1.0)
+    k * k * (3.0 - 2.0 * k)
+}
+
+fn App.box_price(a: App) -> i32 { if a.box == PACT { rules.ANY_BOX } else { rules.FACTION_BOX } }
+
+/// Ends the scene: its pictures leave the card, and what of it is still in the air falls silent.
+fn App.no_scene(mut a: App, mut kit: Kit) needs { raylib.RL } {
+    if !a.entrance.is_empty() { for s in ["recruit-omen", "tavern-room", "yard-night", "door-opens", "recruit-rare", "recruit-legendary"] { kit.audio.hush(s) } }
+    for e in a.entrance { e.close() }
+    a.entrance = []
+}
+
+fn App.open_box(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, std.sys.Env, std.sys.Fs } {
+    let people: Option<str> = if a.box == PACT { .None } else { .Some(rules.factions(a.book)[a.box].clone()) }
+    a.fresh()
+    a.before = .Some(a.mine.clone())
+    let .Some(u) = a.mine.open_box(mut a.rng, a.book, people) else { return }
+    a.opened = .Some(u)
+    a.unsealed = a.now
+    a.haul.push(u)
+    a.notice = store(a.mine)
+    a.no_scene(mut kit)
+    if Entrance.open(a.book, u, rules.levels(a.book)[u]) is .Some(e) { a.entrance.push(e) } else { kit.audio.play("box-rare", 0.0) }
+}
+
+fn App.leave_boxes(mut a: App, mut kit: Kit) needs { raylib.RL } {
+    a.opened = .None
+    a.haul = []
+    a.no_scene(mut kit)
+    a.go(a.home())
+}
+
+/// The saved army that new squads are offered for, and those of this visit that fit it as it is: the army on the
+/// table, or else one for the size that is chosen.
+fn App.newcomers(a: App) -> Option<(u64, Vec<u64>)> {
+    // Changes that aren't saved are the player's own business.
+    if a.armies.is_empty() || a.drawn_units() || a.unsaved() { return .None }
+    let i = if a.picked is .Some(p) && p < a.armies.len() { p } else { a.armies.find_index({ r => r.points == a.points }) ?? 0 }
+    let r = a.armies[i]
+    let (counts, copies) = (r.counts(a.book), a.mine.copies(a.book))
+    let left = r.points - r.cost(a.book)
+    let out: Vec<u64> = []
+    for u in a.haul {
+        let cost = a.book.units[u].stats.cost
+        if counts[u] >= copies[u] || cost > left || !no_room(a.book, counts, u, r.points).is_empty() { continue }
+        counts[u] += 1
+        left -= cost
+        out.push(u)
+    }
+    if out.is_empty() { .None } else { .Some((i, out)) }
+}
+
+/// Puts them into that army and saves it.
+fn App.enlist(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    let .Some((i, new)) = a.newcomers() else { return }
+    for u in new {
+        let id = a.book.units[u].id.clone()
+        if a.armies[i].squads.find_index({ s => s.id == id }) is .Some(k) { a.armies[i].squads[k].n += 1 } else { a.armies[i].squads.push(Stack { id, n: 1 }) }
+    }
+    a.keep_armies()
+    if a.picked == .Some(i) { a.take_army(i) }
+    if a.home() is .Lobby && a.readied() { a.bring_army() }
+}
+
+/// Asks once, on the way out, whether the new squads shall join an army they fit. True when done.
+fn App.ask_enlist(mut a: App) -> bool needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs } {
+    let .Some((i, new)) = a.newcomers() else { return true }
+    curtain()
+    let room = Lettering.sheet()
+    let at = Area { x: room.w / 2 - 280, y: room.h / 2 - 140, w: 560, h: 280 }
+    parchment(at)
+    let one = new.len() == 1
+    carve_centred(if one { "Add the new squad?" } else { "Add the new squads?" }, room.w / 2, at.y + 44, 38, SEPIA)
+    let who = if new.len() > 3 { "${new.len()} of them" } else { std.text.join([title(a.book.units[u].id) for u in new], ", ") }
+    let _ = wrapped_centred("Your army \"${short(a.armies[i].name, 220, 20)}\" has room for $who.", room.w / 2, at.y + 100, 480, 20, SEPIA)
+    if big_button(Area { x: at.x + 60, y: at.y + 186, w: 212, h: 52 }, "Add", "", true, 0.0) {
+        a.enlist()
+        return true
+    }
+    button(Area { x: at.x + 288, y: at.y + 186, w: 212, h: 52 }, "Not now", false, true)
+}
+
+test "new squads are offered for an army once, and only those that fit" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("enlist")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            let foot = a.book.find("footmen") ?? 0
+            let cost = a.book.units[foot].stats.cost
+            let _ = a.mine.owned.insert("footmen", 3)
+            a.armies = [Army { name: "First army", points: 500, squads: [Stack { id: "footmen", n: 1 }] }]
+            a.points = 500
+            a.take_army(0)
+            assert a.newcomers() is .None
+            a.haul = [foot, foot]
+            assert a.newcomers() == .Some((0, [foot, foot]))
+            a.enlist()
+            assert a.armies[0].counts(a.book)[foot] == 3 && a.counts[foot] == 3 && !a.unsaved() && load_armies().0[0].counts(a.book)[foot] == 3
+            // All three are in, so nothing is left to ask.
+            assert a.newcomers() is .None
+            // Only one more has room, with the extras the army has.
+            a.armies = [Army { name: "Small", points: 2 * cost + 5, squads: [Stack { id: "footmen", n: 1 }], extras: rules.EXTRA_CHARM }]
+            a.take_army(0)
+            assert a.newcomers() == .Some((0, [foot]))
+            a.armies[0].points = 2 * cost + 4
+            a.take_army(0)
+            assert a.newcomers() is .None || a.armies[0].useful(a.book) == 0
+        }
+    }
+}
+
+fn App.boxes(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs } {
+    if a.header("Recruiting", mut kit) {
+        if a.newcomers() is .Some(_) { return a.popup = .Enlist }
+        return a.leave_boxes(mut kit)
+    }
+    pub_behind()
+    let all = content(1400)
+    let side: i32 = 484
+    let price = a.box_price()
+    let rich = a.mine.coins >= price
+    let t = a.now - a.unsealed
+    // With pictures the recruit comes in at the door or waits in the yard; without, the stone doors part.
+    let scene = !a.entrance.is_empty() && a.opened is .Some(_)
+    let long = if scene { a.entrance[0].long } else { TURNS }
+    let still = a.opened is .None || t >= long
+    // The list counts the recruit once everybody has seen who it is.
+    let seen = if !still && a.before is .Some(c) { c.clone() } else { a.mine.clone() }
+    // Which seal to break.
+    let list = Area { x: all.x + all.w - side, w: side, ..all }
+    panel(list)
+    carve("Recruit from", list.x + 22, list.y + 20, 28, PAPER)
+    let _ = paragraph("One squad joins you for good. Of 100, ${rules.CHANCES[0]} are common, ${rules.CHANCES[1]} uncommon, ${rules.CHANCES[2]} rare, ${rules.CHANCES[3]} legendary. A rare or better within ${rules.WITHIN - seen.dry} recruits.", list.x + 22, list.y + 56, side - 44, 16, DIM)
+    let copies = seen.copies(a.book)
+    let chosen: Option<u64> = .None
+    if a.seal_row(Area { x: list.x + 18, y: list.y + 104, w: side - 36, h: 76 }, PACT, "Any faction", "${rules.ANY_BOX} coins, any of the ${a.book.units.len()} units", false) { chosen = .Some(PACT) }
+    text("${rules.FACTION_BOX} coins, any unit of one faction", list.x + 22, list.y + 194, 16, DIM)
+    let names = rules.factions(a.book)
+    let kinds = kinds_of(a.book, copies)
+    let tall = std.num.min((list.h - 236) / ((names.len().to_i32() + 1) / 2), 72)
+    for p in 0..names.len() {
+        let (have, of) = kinds[p]
+        let at = Area { x: list.x + 18 + (p % 2).to_i32() * (side / 2 - 16), y: list.y + 220 + (p / 2).to_i32() * tall, w: side / 2 - 22, h: tall - 6 }
+        if a.seal_row(at, p, title(names[p]), if have == of { "All $of" } else { "$have of $of" }, have == of) { chosen = .Some(p) }
+    }
+    if chosen is .Some(p) && still {
+        a.box = p
+        a.opened = .None
+    }
+    // The doors, with the card between them.
+    let room = Area { w: all.w - side - 14, ..all }
+    let foot: i32 = 74
+    let row: i32 = 96
+    // Air above and below, where the window has it to spare.
+    let said: i32 = if a.notice.is_empty() { 0 } else { 40 }
+    let h = std.num.clamp(room.h - foot - row - 52 - said, std.num.min(room.h - foot - row - said, 446), 760)
+    let w = std.num.clamp(h * 94 / 152 + 30, 350, 470)
+    let middle = room.x + room.w / 2
+    let door = Area { x: middle - w / 2, y: room.y + said + (room.h - said - foot - row - h) / 2, w, h }
+    if scene {
+        let stage = Area { h: room.h - foot - row + 8, ..room }
+        a.entrance[0].play(stage, w + 18, t, a.book, mut kit)
+        fade_to_pub(stage)
+        let left = !a.entrance[0].inside
+        if a.opened is .Some(u) { a.recruit_card(u, Area { x: if left { room.x + 18 } else { room.x + room.w - w - 18 }, ..door }, t - a.entrance[0].card, left, room, mut kit) }
+    } else {
+        a.doors(door, t, mut kit)
+    }
+    if a.opened is .Some(_) && !still {
+        // Any click or key skips to the card.
+        if Lettering.sheet().awake && clicked() || pressed(raylib.KEY_ENTER) || pressed(raylib.KEY_SPACE) {
+            a.unsealed = a.now - long
+            a.skipped = a.now
+            if scene { for s in ["recruit-omen", "tavern-room", "yard-night", "door-opens"] { kit.audio.hush(s) } }
+            if scene { a.entrance[0].skip() }
+        }
+    } else {
+        let y = room.y + room.h - row - foot + 14
+        let again = a.opened is .Some(_)
+        let name = if again { "Recruit another" } else { "Recruit" }
+        let go = big_button(Area { x: middle - 190, y, w: 380, h: 58 }, name, if rich { "$price coins" } else { "You need $price coins. Matches earn them." }, rich, if again { 0.0 } else { 0.7 })
+        // Who skips with two quick presses didn't mean the second one as a purchase.
+        if (go || rich && (pressed(raylib.KEY_ENTER) || pressed(raylib.KEY_SPACE))) && a.now - a.skipped > 0.4 { a.open_box(mut kit) }
+    }
+    // What came out so far.
+    if a.haul.len() > if still { 0 } else { 1 } {
+        let words = "Joined this visit"
+        let tag = width(words, 20) + 24
+        let most = std.num.min(((room.w - tag) / 104).to_u64(), a.haul.len())
+        let from = a.haul.len() - most
+        let x = middle - most.to_i32() * 52 + tag / 2
+        backed(words, x - 8 - tag / 2, room.y + room.h - 53, 20, PAPER)
+        for n in 0..most {
+            let u = a.haul[from + n]
+            if n + 1 == most && !still { continue }
+            let (_, hit) = tile_card(a.book, u, Area { x: x + n.to_i32() * 104, y: room.y + room.h - 86, w: 98, h: 86 }, true, false, a.now, mut kit.art)
+            if hit && still {
+                a.no_scene(mut kit)
+                a.opened = .Some(u)
+                a.unsealed = a.now - TURNS
+            }
+        }
+    }
+    if !a.notice.is_empty() { backed(a.notice, middle, room.y + 8, 20, GOLD) }
+}
+
+/// The recruit's card beside the scene, `t` seconds after it began to come: it slides in from its side, in a glow of
+/// its level's colour that swells and then breathes, with the level's name under it.
+fn App.recruit_card(mut a: App, u: u64, at: Area, t: f32, left: bool, room: Area, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    if t <= 0.0 { return }
+    let level = rules.levels(a.book)[u]
+    let (colour, strong) = E_LIGHT[level]
+    let ch = card_height(a.book, a.lore, u, at.w, at.h)
+    // A rare or better one comes in faster and lands with a blow.
+    let lands = if level >= rules.RARE { HARD_LANDING } else { 0.45 }
+    let since = if level >= rules.RARE { t - lands } else { -1.0 }
+    let jolt = if since >= 0.0 { 9.0 * strong * std.f32.exp(-since * 9.0) * std.f32.cos(since * 45.0) } else { 0.0 }
+    let card = Area { x: at.x + ((1.0 - ease(t, 0.0, lands)) * if left { -520.0 } else { 520.0 }).to_i32(), y: at.y + (at.h - ch) / 2 + jolt.to_i32(), w: at.w, h: ch }
+    // The light goes on to the edges of the screen, the bar at the top and the list at the right.
+    let open = Area { x: 0, y: 69, w: room.x + room.w + 14, h: Lettering.sheet().h - 68 }
+    let c = place(open)
+    scissor(c.x.to_i32(), c.y.to_i32(), c.width.to_i32(), c.height.to_i32())
+    let much = (0.35 + 0.65 * strong) * ease(t, 0.2, 0.7) * (1.0 + 0.6 * (1.0 - ease(t, 0.7, 1.3))) * (0.9 + 0.1 * std.f32.sin(t * 3.2))
+    let g = place(card)
+    let mid = point(g.x + g.width / 2.0, g.y + g.height / 2.0)
+    raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+    if since >= 0.0 { burst_behind(mid, g.height, since, colour, level + 1 == rules.LEVELS.len()) }
+    glow(mid, g.height * 1.75, glass(colour, much))
+    raylib.RL.EndBlendMode()
+    let copies = a.mine.copies(a.book)
+    full_card(a.book, a.lore, u, card, .Some(copies[u]), .None, a.now, mut kit.art, mut a.dwell)
+    border(CARD_FRAME, card.inset(-3), 24, glass(colour, std.f32.min(1.0, much)))
+    // The flash of the landing lies over all of the scene for a blink.
+    if since >= 0.0 && since < 0.6 {
+        raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+        fill(open, glass(shade(colour, 1.2), (0.3 + 0.4 * strong) * std.f32.exp(-since * 9.0)))
+        raylib.RL.EndBlendMode()
+    }
+    let middle = card.x + card.w / 2
+    // The level on a tag at the top, where there is room at every size of window.
+    if t >= 0.45 {
+        let name = if copies[u] == 1 { "New: ${title(rules.LEVELS[level])}" } else { title(rules.LEVELS[level]) }
+        let wide = carved_width(name, 22) + 36
+        let tag = Area { x: middle - wide / 2, y: std.num.max(card.y - 16, room.y + 2), w: wide, h: 34 }
+        slab(BONE, tag)
+        carve_centred(name, middle, tag.y + 6, 22, SEPIA)
+    }
+    unscissor()
+}
+
+/// Seconds until the card of a rare or legendary recruit lands. Its sound begins with that blow.
+const HARD_LANDING: f32 = 0.27
+
+/// Seconds from there to the climax of the legendary one's sound, when the light swells once more.
+const HAIL: f32 = 1.25
+
+/// The light that breaks out behind such a card: a wide glow that opens and fades, and rays that turn slowly. The rays
+/// of a legendary one are more, longer, and stay. `tall` is the card's height.
+fn burst_behind(mid: raylib.Vector2, tall: f32, since: f32, colour: u32, best: bool) needs { raylib.RL, Lettering } {
+    let hail = if best && since >= HAIL { std.f32.exp((HAIL - since) * 1.2) * ease(since, HAIL, HAIL + 0.1) } else { 0.0 }
+    let open = ease(since, 0.0, 0.5)
+    glow(mid, tall * (1.4 + if best { 2.2 } else { 1.2 } * open), glass(colour, std.f32.min(1.0, 0.9 * std.f32.exp(-since * 1.8) + hail)))
+    // Each ray is the same soft light drawn long and thin, through the middle, so it shows on both sides.
+    let rays: i32 = if best { 9 } else { 5 }
+    let last: f32 = if best { 0.35 } else { 0.0 }
+    let lit = glass(colour, std.f32.min(1.0, last + (1.0 - last) * std.f32.exp(-since * 1.6) + 0.65 * hail))
+    for n in 0..rays {
+        let turn = (n.to_f32() + 0.5 * chance(n.to_u32() * 7 + 3)) * 180.0 / rays.to_f32() + since * 7.0
+        let long = tall * (if best { 3.4 } else { 2.3 }) * (0.5 + 0.5 * open + 0.2 * hail) * (0.7 + 0.3 * chance(n.to_u32() * 13 + 5))
+        let thick = tall * (0.14 + 0.16 * chance(n.to_u32() * 5 + 1))
+        raylib.RL.DrawTexturePro(Lettering.paints().doors, GLOW, rect(mid.x, mid.y, long, thick), point(long / 2.0, thick / 2.0), turn, lit)
+    }
+}
+
+/// The pub where squads are recruited, below the bar along the top and a little darker, so that the panels read.
+/// Until `data/art/interface/recruiting.png` is there, the wall stays.
+fn pub_behind() needs { raylib.RL, Lettering } {
+    let .Some(t) = Lettering.paints().tavern else { return }
+    let top = place(Area { x: 0, y: 69, w: 1, h: 1 }).y
+    let (w, h) = (raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+    // It fills the whole screen from its middle, as it was painted; the bar at the top hides its strip.
+    let k = std.f32.max(w / t.width.to_f32(), h / t.height.to_f32())
+    raylib.RL.DrawTexturePro(t, rect((t.width.to_f32() - w / k) / 2.0, (t.height.to_f32() - h / k) / 2.0 + top / k, w / k, (h - top) / k), rect(0.0, top, w, h - top), point(0.0, 0.0), 0.0, rgb(0x9c9c9c))
+}
+
+/// Lets the pub show again towards the edges of an area, over what was drawn there: rings of it, thinner inwards.
+fn fade_to_pub(a: Area) needs { raylib.RL, Lettering } {
+    let .Some(t) = Lettering.paints().tavern else { return }
+    let (w, h) = (raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+    let k = std.f32.max(w / t.width.to_f32(), h / t.height.to_f32())
+    let (left, top) = ((t.width.to_f32() - w / k) / 2.0, (t.height.to_f32() - h / k) / 2.0)
+    let rings: i32 = 24
+    for n in 0..rings {
+        let b = a.inset(2 * n)
+        let see = 1.0 - ease((n.to_f32() + 0.5) / rings.to_f32(), 0.0, 1.0)
+        for side in [Area { h: 2, ..b }, Area { y: b.y + b.h - 2, h: 2, ..b }, Area { y: b.y + 2, w: 2, h: b.h - 4, ..b }, Area { x: b.x + b.w - 2, y: b.y + 2, w: 2, h: b.h - 4 }] {
+            let to = place(side)
+            raylib.RL.DrawTexturePro(t, rect(left + to.x / k, top + to.y / k, to.width / k, to.height / k), to, point(0.0, 0.0), 0.0, tint(0x9c9c9c, (see * 255.0).to_u8()))
+        }
+    }
+}
+
+/// One seal to choose. `full` is whether the player owns every squad behind it.
+fn App.seal_row(a: App, at: Area, p: u64, name: str, under: str, full: bool) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = touched(at)
+    let lit = a.box == p
+    let (kind, sink) = stone_for(lit, true, over)
+    slab(kind, at)
+    let size = std.num.min(at.h - 8, if p == PACT { 60 } else { 48 })
+    seal(p, Area { x: at.x + 8, y: at.y + (at.h - size) / 2 + sink, w: size, h: size }, 0, WHITE)
+    let x = at.x + size + 18
+    let low = at.h < 60
+    let y = at.y + at.h / 2 - if low { 19 } else { 22 } + sink
+    carve(name, x, y, if low || carved_width(name, 28) > at.w - size - 30 { 22 } else { 28 }, if lit { SEPIA } else { PAPER })
+    text(short(under, at.w - size - 26, 16), x, y + if low { 21 } else { 27 }, 16, if lit { FADED } else if full { GOLD } else { DIM })
+    hit
+}
+
+/// The doors of the box. `t` is the time since the seal broke.
+fn App.doors(mut a: App, at: Area, t: f32, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs } {
+    let paints = Lettering.paints()
+    let shut = a.opened is .None
+    let apart = if shut { 0.0 } else { ease(t, CRACKS, PARTS) }
+    let middle = at.x + at.w / 2
+    let glow = shade(wax_of(if a.opened is .Some(u) { people_of(a.book, u) } else { a.box }), 1.5)
+    if !shut {
+        // Light behind the doors, then the card in it.
+        let fade = 1.0 - ease(t, PARTS, TURNS + 0.9)
+        fill(at.inset(8), glass(0x0b0807, 1.0 - ease(t, PARTS, TURNS)))
+        raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+        let share = apart * fade
+        let c = place(at)
+        let heart = point(c.x + c.width / 2.0, c.y + c.height / 2.0)
+        for (top, turn, size, power, hex) in [(520.0f32, 0.0f32, 1.9f32, 0.8f32, glow), (0.0, t * 14.0, 2.3, 0.9, 0xffe2a8), (0.0, 200.0 - t * 9.0, 1.7, 0.6, glow)] {
+            let d = c.height * size * (0.4 + 0.6 * apart)
+            raylib.RL.DrawTexturePro(paints.doors, rect(948.0, top, 512.0, 512.0), rect(heart.x, heart.y, d, d), point(d / 2.0, d / 2.0), turn, glass(hex, power * share))
+        }
+        raylib.RL.EndBlendMode()
+        if a.opened is .Some(u) && t > CRACKS {
+            let ch = card_height(a.book, a.lore, u, at.w, at.h)
+            let card = Area { x: at.x, y: at.y + (at.h - ch) / 2, w: at.w, h: ch }
+            // The card turns: its back grows thin, then its face grows wide.
+            let turn = ease(t, PARTS - 0.15, TURNS)
+            if turn < 0.5 {
+                let half = ((card.w / 2).to_f32() * (1.0 - 2.0 * turn)).to_i32()
+                let back = Area { x: middle - half, y: card.y, w: 2 * half, h: card.h }
+                if half > 14 {
+                    stamp(paints.slate, rect(0.0, 0.0, 900.0, 1200.0), back, WHITE)
+                    border(CARD_FRAME, back, std.num.min(24, half), rgb(shade(glow, 0.8)))
+                    let s = std.num.min(half, 80)
+                    mark(people_of(a.book, u), Area { x: middle - s, y: card.y + card.h / 2 - 80, w: 2 * s, h: 160 }, glass(glow, 0.9))
+                }
+            } else {
+                let half = ((card.w / 2).to_f32() * (2.0 * turn - 1.0)).to_i32()
+                let copies = a.mine.copies(a.book)
+                if turn < 1.0 { let c = place(Area { x: middle - half, w: 2 * half, ..card }); scissor(c.x.to_i32(), c.y.to_i32(), c.width.to_i32(), c.height.to_i32()) }
+                full_card(a.book, a.lore, u, card, .Some(copies[u]), .None, a.now, mut kit.art, mut a.dwell)
+                if turn < 1.0 { unscissor() }
+                if copies[u] == 1 && turn == 1.0 {
+                    let tag = Area { x: middle - 56, y: card.y - 16, w: 112, h: 34 }
+                    slab(BONE, tag)
+                    carve_centred("New", middle, tag.y + 6, 22, SEPIA)
+                }
+            }
+        }
+    }
+    if apart >= 1.0 { return }
+    // Two stone leaves slide away to the sides and fade into the dark.
+    let half = at.w / 2
+    let slide = (apart * half.to_f32() * 1.05).to_i32()
+    let shake = if !shut && t < CRACKS { (std.f32.sin(t * 90.0) * 3.0).to_i32() } else { 0 }
+    let tone = glass(0xffffff, 1.0 - ease(apart, 0.55, 1.0))
+    for n in 0..2i32 {
+        let leaf = Area { x: if n == 0 { at.x - slide + shake } else { middle + slide + shake }, y: at.y, w: half, h: at.h }
+        stamp(paints.doors, rect(n.to_f32() * 470.0, 0.0, 470.0, 1520.0), leaf, tone)
+    }
+    // The marks of those who may be behind them shine.
+    let k = at.w.to_f32() / 940.0
+    let size = (96.0 * k).to_i32()
+    let pulse = 0.55 + 0.25 * std.f32.sin(a.now * 2.0)
+    for p in 0..PEOPLES {
+        if a.box != PACT && a.box != p { continue }
+        let side = if p < PEOPLES / 2 { 190.0 * k - (slide - shake).to_f32() } else { 750.0 * k + (slide + shake).to_f32() }
+        mark(p, Area { x: at.x + side.to_i32() - size / 2, y: at.y + ((152 + (p % (PEOPLES / 2)).to_i32() * 152).to_f32() * at.h.to_f32() / 1520.0).to_i32() - size / 2, w: size, h: size }, raylib.Color { a: (tone.a.to_f32() * pulse).to_u8(), ..rgb(GOLD) })
+    }
+    let wide = at.w * 2 / 5
+    let place = Area { x: middle - wide / 2 + shake, y: at.y + (at.h - wide) / 2, w: wide, h: wide }
+    if shut {
+        let (over, hit) = touched(at)
+        let swell = if over && a.mine.coins >= a.box_price() { 6 } else { 0 }
+        seal(a.box, place.inset(-swell), 0, WHITE)
+        if hit && a.mine.coins >= a.box_price() { a.open_box(mut kit) }
+    } else {
+        let gap = (ease(t, CRACKS * 0.4, CRACKS) * 7.0).to_i32() + slide
+        seal(a.box, Area { x: place.x - gap, ..place }, 1, tone)
+        seal(a.box, Area { x: place.x + gap, ..place }, 2, tone)
+    }
+}

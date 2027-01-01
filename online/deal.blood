@@ -1,0 +1,187 @@
+namespace online
+
+/// The match a lobby agreed on.
+@derive(std.Json)
+pub struct Game {
+    pub board: rules.Board
+    pub goal: rules.Goal = .Shrines
+    pub points: i32
+    /// Two teams, or everyone for themselves. In a siege always teams: 0 defends the keep and 1 attacks it. Against
+    /// waves everyone is in team 0.
+    pub teams: bool = false
+    /// How strong the waves are, and how well they fight.
+    pub horde: rules.Level = .Normal
+    /// Seconds for each go, or 0 for no clock.
+    pub timer: u64 = 0
+    /// Everyone builds from the same units, which this number draws. See pool.blood.
+    pub same: bool = false
+    pub draw: Option<u64> = .None
+}
+
+/// Whether anyone shares the win with a partner.
+pub fn Game.partners(g: Game) -> bool { g.teams && (g.board.starts.len() > 2 || g.goal is .Waves) }
+
+/// The times for a go that a host can choose, in seconds. Without a clock only when no friend plays.
+pub const TIMERS: [u64; 5] = [0, 15, 30, 45, 60]
+
+/// The time for a go among friends unless the host chooses another.
+pub const USUAL_TIMER: u64 = 30
+
+/// The seconds everybody has together to place their squads, when a clock runs. Bigger armies need longer.
+pub fn placing_time(points: i32) -> u64 { if points <= 1000 { 120 } else if points <= 2000 { 180 } else { 300 } }
+
+/// What one seat brings. Seat 0 is the host.
+@derive(std.Json)
+pub struct Pick {
+    pub army: Vec<u64>
+    pub team: u64 = 0
+    /// A person sits here, not a computer player.
+    pub human: bool = false
+    /// What the army bought with its last points, see `rules.EXTRAS`.
+    pub extras: u32 = 0
+}
+
+/// Whether an army is made of real units, not too many alike, and fits the points.
+pub fn affordable(book: rules.Book, army: Vec<u64>, points: i32) -> bool {
+    let left = points
+    for u in army {
+        if u >= book.units.len() { return false }
+        left -= book.units[u].stats.cost
+        if left < 0 || book.units[u].stats.cost > rules.heaviest(points) { return false }
+    }
+    army.len() > 0 && rules.too_alike(book, army) is .None && rules.loose(book, army) <= rules.loosest(points)
+}
+
+/// Decides by chance which seat plays first. Returns the setup and the player number of each seat. The horde comes
+/// last and has no seat.
+pub fn deal(game: Game, book: rules.Book, picks: Vec<Pick>, seed: u64) -> (rules.Setup, Vec<u64>) {
+    let rng = std.rand.seeded(seed ^ 0x5ea7)
+    let waiting = [i for i in 0..picks.len()]
+    rng.shuffle(mut waiting)
+    let armies: Vec<Vec<u64>> = []
+    let teams: Vec<u64> = []
+    let extras: Vec<u32> = []
+    let player_of: Vec<u64> = Vec.filled(picks.len(), 0)
+    while waiting.len() > 0 {
+        // Teams take turns, so the next player is from the other team while it has anyone left.
+        let next: u64 = 0
+        // In a siege the attackers begin.
+        let last = if teams.len() > 0 { teams[teams.len() - 1] } else { rules.DEFENDERS }
+        if game.teams && teams.len() > 0 || game.goal is .Siege {
+            for i in 0..waiting.len() {
+                if picks[waiting[i]].team != last { next = i; break }
+            }
+        }
+        let seat = waiting[next]
+        waiting = [waiting[i] for i in 0..waiting.len() if i != next]
+        player_of[seat] = armies.len()
+        teams.push(if game.teams { picks[seat].team } else { seat })
+        armies.push(picks[seat].army.clone())
+        extras.push(picks[seat].extras)
+    }
+    let waves: Vec<u64> = []
+    if game.goal is .Waves {
+        let (army, sizes) = rules.horde(mut rng, book, game.board.waves(), game.points * picks.len().to_i32() * rules.horde_size(game.horde) / 100)
+        armies.push(army)
+        teams.push(rules.ATTACKERS)
+        waves = sizes
+    }
+    // Who is a person: a clock runs only for them.
+    let people = [player_of[i] for i in 0..picks.len() if picks[i].human]
+    (rules.Setup { goal: game.goal, armies, extras, teams, seed, waves, people }, player_of)
+}
+
+fn hex(text: str) -> str { std.enc.hex_str(std.crypto.sha256(std.bytes.of_str(text).view_of())) }
+
+/// The luck of a match, mixed from everyone's random text so no one player can choose it.
+fn seed_of(secret: str, salts: Vec<str>) -> u64 {
+    let all = secret.clone()
+    for s in salts { all.push("/$s") }
+    let h = std.crypto.sha256(std.bytes.of_str(all).view_of())
+    let seed: u64 = 0
+    for i in 0..8u64 { seed = (seed << 8) | h[i].to_u64() }
+    seed
+}
+
+fn random_text() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.hex_str(std.sys.Random.bytes(16)?.view_of()) }
+
+/// Everything needed to play the match again and check it.
+@derive(std.Json)
+pub struct Record { pub secret: str, pub salts: Vec<str>, pub picks: Vec<Pick>, pub orders: Vec<rules.Order> }
+
+/// One view a guest got: after how many orders, and whether it was a calm one, without the news of that order,
+/// as someone gets who comes back.
+@derive(Copy, std.Json)
+struct Sight { after: u64, calm: bool }
+
+/// What a guest saw and did, to hold the host's record against.
+@derive(std.Json)
+pub struct Witness {
+    pub pledge: str
+    /// A fingerprint of the map and the terms, once the match starts.
+    pub game: str = ""
+    pub seat: u64
+    pub salt: str
+    pub army: Vec<u64>
+    pub extras: u32 = 0
+    /// Orders the host accepted from this guest.
+    pub gave: Vec<rules.Order> = []
+    /// A running fingerprint of every view.
+    pub digest: str = ""
+    /// Which views those were. Someone who was away has missed a few.
+    pub sights: Vec<Sight> = []
+    /// The host ended this guest's turn long before the time was up.
+    pub rushed: bool = false
+    /// This guest gave up, so the host may say so.
+    pub left: bool = false
+}
+
+pub fn Witness.saw(mut w: Witness, s: Sight, view: str) {
+    w.digest = hex("${w.digest}$view")
+    w.sights.push(s)
+}
+
+/// Looks again at everything this guest saw after the order `m` just followed.
+fn Witness.look_again(w: Witness, mut m: rules.Match, team: u64, board: rules.Board, mut again: Witness) {
+    while again.sights.len() < w.sights.len() && w.sights[again.sights.len()].after == m.orders.len() {
+        let s = w.sights[again.sights.len()]
+        if s.calm { m.events.clear() }
+        again.saw(s, std.json.encode(m.view_for(team, board)))
+    }
+    m.events.clear()
+}
+
+/// Plays the record again and compares. `.None` when everything adds up, else what doesn't.
+pub fn Witness.check(w: Witness, game: Game, book: rules.Book, r: Record) -> Option<str> {
+    let seats = r.picks.len()
+    if hex(r.secret) != w.pledge { return .Some("the host changed the luck after promising it") }
+    if r.salts.len() != seats || w.seat >= seats || r.salts[w.seat] != w.salt || r.picks[w.seat].army != w.army || !r.picks[w.seat].human || r.picks[w.seat].extras != w.extras || seats > game.board.starts.len() { return .Some("the host changed what you brought") }
+    for p in r.picks {
+        if !game.takes(book, p.army) || !game.equips(book, p.army, p.extras) || p.team > (if game.goal is .Waves { 0 } else { 1 }) { return .Some("someone brought an army that isn't allowed") }
+    }
+    let (setup, player_of) = deal(game, book, r.picks, seed_of(r.secret, r.salts))
+    let me = player_of[w.seat]
+    let m = rules.Match.new(game.board, book, setup)
+    let team = m.players[me].team
+    let again = Witness { pledge: "", seat: 0, salt: "", army: [] }
+    w.look_again(mut m, team, game.board, mut again)
+    let gave: u64 = 0
+    for o in r.orders {
+        let who = match o {
+            .Place { squad, .. } => if squad < m.squads.len() { m.squads[squad].owner } else { seats }
+            .TimeUp => { if game.timer == 0 || !m.person(m.turn) { return .Some("the host ended a turn without a clock") }; seats }
+            .Leave { player } => { if player == me && !w.left { return .Some("the host threw you out") }; seats }
+            .Act { .. } | .TakeBack | .Swear { .. } | .EndTurn => m.turn
+        }
+        if who == me {
+            if gave >= w.gave.len() || w.gave[gave] != o { return .Some("the host gave orders in your name") }
+            gave += 1
+        }
+        m.follow(o) catch { rules.Illegal { why } => return .Some("someone broke the rules: $why") }
+        w.look_again(mut m, team, game.board, mut again)
+    }
+    if gave != w.gave.len() { return .Some("the host dropped one of your orders") }
+    if w.rushed { return .Some("the host cut your turn short") }
+    if again.digest != w.digest || again.sights.len() != w.sights.len() { return .Some("the host showed you something that didn't happen") }
+    .None
+}

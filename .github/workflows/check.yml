@@ -1,0 +1,51 @@
+name: check
+on:
+  push:
+    branches: [main]
+  pull_request:
+  # Every night too, because the installers and the runners change without us. In a public repository all of this is free.
+  schedule:
+    - cron: "0 11 * * *"
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  # A push must not stop the nightly run.
+  group: ${{ github.ref }}-${{ github.event_name }}
+  cancel-in-progress: true
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15, windows-2025]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Blood
+        if: runner.os != 'Windows'
+        run: |
+          curl -fsSL --retry 5 https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.25
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install Blood
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Invoke-WebRequest https://raw.githubusercontent.com/anomalyco/blood/v0.0.25/tools/install/install.ps1 -OutFile $env:RUNNER_TEMP\install.ps1
+          & $env:RUNNER_TEMP\install.ps1 -Version 0.0.25
+          "$env:LOCALAPPDATA\Programs\Blood\bin" >> $env:GITHUB_PATH
+      - name: Install libraries
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev
+      - run: blood pkg fetch
+      - run: blood check
+      - run: blood test rules
+      - run: blood test online relay
+      - run: blood test game sim
+      - run: blood build sim.main -o build/sim
+      - run: ./build/sim crossroads -n 200
+      - run: blood build relay.main -o build/relay
+      - run: blood build replay.main -o build/replay
+      - run: blood build game.main -o build/blood-game

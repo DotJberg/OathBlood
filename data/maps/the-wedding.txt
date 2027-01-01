@@ -1,0 +1,44 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .40 .45 .60 sun .60 .42 .22 long .95 clouds .15 haze .95 .60 .36 thick .03 lamps 1 water .25 glitter .55
+name: The Wedding at Low Ferry
+points: 750 1000
+mode: shrines
+mode: rout
+land: water-elves
+land: tidefolk 14 0 15 14
+land: tidefolk 0 14 14 15
+start: 0 0 7 7 2 2
+start: 23 0 6 6 26 2
+start: 22 22 7 7 26 26
+start: 0 22 7 7 2 26
+story: The bride was of the river and the groom was of the sea. The families were seated by how often they had drowned each other, and the soup was salty. It was the best feast in a hundred years.
+map:
+...TT....~~~~~~~~~~.....f....
+...TT....-~~~~~~~-..c..f.....
+..==.f....c~~~~~-....ww...=..
+...==......--~~-..fh..11.==TT
+f...===.h....-...f.h..11==.TT
+.f.111=.h.p...S....hh.11=.f..
+..w111===.........f...===....
+..w.....==.f.f..f.....=......
+.c...h...==...f..cp..==hh....
+...hhh....=cc.......==.....-~
+~..f..f.p.===....f===..p..c~~
+~-..f...c.f.=ccc..=c.f...-~~~
+~~-....f....==..===c.....-~~~
+~~~-.......c....=c...f..-~~~~
+~~~~.S..f..c..S..c..f..S.~~~~
+~~~~-..f...c=....c.......-~~~
+~~~-.....c===..==....f....-~~
+~~~-...f.c=..ccc=.f.c...f..-~
+~~c..p..===f....===.p.f..f..~
+~-.....==.......cc=....hhh...
+....hh==..pc..f...==...h...c.
+......=.....f..f.f.==.....w..
+....===...f.........===111w..
+..f.=11.hh....S...p.h.=111.f.
+TT.==11..h.f...-....h.===...f
+TT==.11..hf..-~~--......==...
+..=...ww....-~~~~~c....f.==..
+.....f..c..-~~~~~~~-....TT...
+....f.....~~~~~~~~~~....TT...

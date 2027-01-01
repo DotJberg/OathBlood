@@ -1,0 +1,1182 @@
+namespace online
+
+/// What a guest tells the host.
+@derive(std.Json)
+pub enum Ask {
+    /// `rules` is a fingerprint of the guest's rules, because both sides must play the same game, and `version` its
+    /// number, to say which is older. `key` is that of the place they held before their line broke, if they held one.
+    Join { name: str, rules: str, key: str = "", version: str = "" }
+    /// Someone who was cut off is here again. Only they know the key of their seat.
+    Back { key: str }
+    Army { units: Vec<u64>, extras: u32, salt: str }
+    /// Their part in drawing the units, for a match where all have the same. The answer to this promise.
+    Mix { pledge: str, mix: str }
+    /// `seen` is the last view that had arrived, so the host can tell an order for a turn that is over. Older games don't
+    /// say it.
+    Order { order: rules.Order, seen: Option<u64> = .None }
+    Ready
+    /// The map is on their screen, see `await_sight`.
+    Sees
+    /// They went to build an army or to recruit, or are back in the room.
+    Building { on: bool }
+    /// They point at a place for their team.
+    Mark { sign: Sign, x: i32, y: i32 }
+    /// They give up and won't be back.
+    Leave
+    /// What came of checking the host's record: nothing, or why the match doesn't count.
+    Checked { why: str }
+}
+
+/// What everyone in the room can see about a place. A free one is open for a friend, a closed one for nobody, and
+/// neither is in the match. `level` is the computer player's. A person can be away building an army, or have lost
+/// the line: then `away` is the milliseconds their place is still kept.
+@derive(std.Json)
+pub struct Chair { pub name: str, pub human: bool, pub free: bool, pub closed: bool = false, pub level: Option<rules.Level> = .None, pub ready: bool, pub building: bool = false, pub reading: bool = false, pub away: Option<u64> = .None, pub team: u64, pub extras: u32 = 0 }
+
+/// What a place holds that no person sits in.
+@derive(Copy, Eq)
+pub enum Sitter { Open, Computer(rules.Level), Closed }
+
+/// Who plays, by player number.
+@derive(std.Json)
+pub struct Cast { pub player: u64, pub players: u64, pub teams: Vec<u64>, pub names: Vec<str> }
+
+/// A player whose connection is gone, and the milliseconds they have left to come back.
+@derive(Copy, std.Json)
+pub struct Absence { pub player: u64, pub left: u64 }
+
+/// The milliseconds a go of theirs would still wait for them, if the clock lets it.
+pub fn Absence.patience(a: Absence) -> u64 { let late = (GRACE - PATIENCE) / 1_000_000; if a.left > late { a.left - late } else { 0 } }
+
+/// What the host tells a guest.
+@derive(std.Json)
+pub enum News {
+    Refused { why: str }
+    /// `key` is this guest's alone, and opens their seat again if they are cut off.
+    Lobby { seat: u64, key: str, game: Game, pledge: str, chairs: Vec<Chair>, lot: Lot }
+    /// The match begins.
+    Start { cast: Cast }
+    /// What this guest's team can see after `after` orders.
+    View { after: u64, view: rules.View }
+    /// Everyone has placed their squads.
+    Play
+    /// The last order was followed. A view comes right after.
+    Yes
+    /// The last order was not allowed.
+    No { why: str }
+    End { record: Record }
+    /// Someone of this guest's team points at a place.
+    Mark { mark: Mark }
+    /// The milliseconds left on the clock, if it runs, and who is away.
+    /// `still` is how many of them the clock waits before it runs, while the last go of the others is shown.
+    State { clock: Option<u64>, away: Vec<Absence>, still: u64 = 0 }
+    /// Welcome back. `gave` is how many of this guest's orders were followed. A view without news comes right after.
+    Back { game: Game, cast: Cast, gave: u64, playing: bool }
+    /// This guest was away too long.
+    TooLate
+    /// The host has ended the match and left the room, which closes with that.
+    Bye
+    /// The host has ended the running match for everyone. The room stays, and a lobby follows.
+    CalledOff
+}
+
+/// The version of the rules and of what games tell each other. The number goes up when either changes.
+pub const VERSION: str = "blood-game 19"
+
+/// The number alone, as a guest tells it.
+fn version_number() -> str { "${VERSION[(VERSION.find(" ") ?? 0) + 1..]}" }
+
+/// What a guest hears whose game doesn't play by the host's rules. `theirs` is what they said their number is.
+/// The words about different versions still say Blood: 0.3.0 knows them by that, and offers the update then.
+fn versions_differ(theirs: str) -> str {
+    if theirs == version_number() { "Your game and the host's are the same version, but your units or maps differ. Install OathBlood again." } else { "Your game and the host's are different versions. Both need the newest Blood." }
+}
+
+/// Whether a newer version of the game may be what helps.
+pub fn outdated(why: str) -> bool { [versions_differ(""), OLD_GAME.clone()].any({ w => why == w || why == renamed(w) }) }
+
+/// What a player reads of such a message: with the game's name of today.
+pub fn renamed(why: str) -> str { if why == versions_differ("") || why == OLD_GAME { why.replace(" Blood.", " OathBlood.") } else { why.clone() } }
+
+pub const PLACE_CLOSED: str = "The host has closed your place."
+/// Why the table hung up on someone who said goodbye, or who had no answer for the draw. Their place is free at once.
+const LEFT: str = "they left"
+const NO_PART: str = "they had no part in the draw"
+
+/// Two copies of the game can only play together if this is the same.
+pub fn fingerprint(book: rules.Book) -> str {
+    let text = VERSION.clone()
+    for u in book.units { text.push("/${u.id} ${std.json.encode(u.stats)}") }
+    for m in book.matchups { text.push(" $m") }
+    hex(text)
+}
+
+/// The clock of a go waits this long when the go before it was somebody else's, so its player sees what they did.
+pub const SHOWN: u64 = 2 * SECOND
+/// How much longer for each blow of theirs that hit the player whose go comes: a game shows those slowly. No more than so many count.
+pub const DWELT: u64 = SECOND * 3 / 2
+const BLOWS_SHOWN: u64 = 3
+/// The clock for placing waits this long at most for those whose computer still loads the map. A game shows its map after
+/// 20 seconds even if pictures are missing.
+const SIGHT: u64 = 25 * SECOND
+/// Whoever is cut off has this long to come back.
+pub const GRACE: u64 = 180 * SECOND
+/// This long after a line broke its player's go waits for them. From then on they are passed over at once.
+const PATIENCE: u64 = 30 * SECOND
+/// Guests get this much longer than their clock shows. Their clock starts when they hear of it, and their orders take
+/// as long to arrive: over a satellite, both together more than a second.
+const SLACK: u64 = 3 * SECOND
+/// How long to wait before calling the relay again.
+const REDIAL: u64 = 10 * SECOND
+/// Guests hear about the clock at least this often. Without a clock that is all the relay sees while someone thinks
+/// for an hour, and it must not take the match for over.
+const REMIND: u64 = 600 * SECOND
+/// While the clock runs they hear about it this often. Once isn't enough: on a bad line that one message can come late.
+const TICK: u64 = 15 * SECOND
+/// How soon guests hear about the next change to the lobby. The whole lobby is a long message.
+const LOBBY_EVERY: u64 = SECOND / 10
+
+struct Seat {
+    wire: Wire
+    /// Someone else sits here, or did when the match began. The host's own seat has no line.
+    taken: bool = false
+    /// The computer player here, if nobody sits.
+    level: Option<rules.Level> = .None
+    /// Nobody may sit here, and it stays empty in the match.
+    closed: bool = false
+    /// They are away building an army or recruiting.
+    building: bool = false
+    /// The map of this match is on their screen.
+    sees: bool = false
+    /// They haven't come back from the results of the last match, or are watching it again.
+    reading: bool = false
+    name: str = ""
+    army: Vec<u64> = []
+    extras: u32 = 0
+    salt: str = ""
+    /// Their part in drawing the units, and when they were asked for it.
+    mix: str = ""
+    asked: u64 = 0
+    ready: bool = false
+    team: u64 = 0
+    /// What this guest must show to get their seat back.
+    key: str = ""
+    /// Who had this place last, while it is free. They get it back with its side, if they still want it.
+    held: str = ""
+    /// When their line broke. In the room their place is kept for `GRACE`, as in a match.
+    gone: Option<u64> = .None
+    /// They are back and need to hear where things stand.
+    fresh: bool = false
+    /// They left the match for good.
+    out: bool = false
+    /// The coins they took along, because their army was gone before they were.
+    took: i32 = 0
+    /// How many of their orders were followed.
+    gave: u64 = 0
+    /// They said what came of checking the record.
+    checked: bool = false
+    /// When their last marks were passed on.
+    pointed: Vec<u64> = []
+}
+
+/// The place when whoever sat here is gone for good. Only who it was stays known.
+fn Seat.freed(s: Seat) -> Seat { Seat { wire: Wire.unused(), team: s.team, level: s.level, closed: s.closed, key: s.key.clone(), held: s.name.clone() } }
+
+@derive(Copy, Eq)
+pub enum Phase { Gathering, Placing, Playing, Over }
+
+/// The host's side: the lobby, then the referee. Guests can only ask, and only hear what their squads see.
+pub struct Table {
+    pub game: Game
+    pub port: u16
+    pub phase: Phase = .Gathering
+    /// Whether friends can join, through the relay or from the home network.
+    priv friends: bool = false
+    /// -1 when nobody can come in from the home network.
+    priv listener: i32
+    /// Seat 0 is the host.
+    priv seats: Vec<Seat>
+    priv secret: str
+    /// The host's part in drawing the units.
+    priv lot: str = ""
+    priv mixes: Vec<str> = []
+    /// The units were drawn before, but someone came or went.
+    priv redrawn: bool = false
+    priv rules: str
+    priv picks: Vec<Pick> = []
+    /// The player number of each seat, once the match starts.
+    priv player_of: Vec<u64> = []
+    /// How many closed places the match left out. The open ones are whatever the map has more.
+    priv shut: u64 = 0
+    /// People still introducing themselves.
+    priv door: Vec<Wire> = []
+    /// Who was last turned away since the room opened or the last match, and why.
+    priv turned: Vec<(str, str)> = []
+    /// Where the relay is, or nothing to do without.
+    pub relay: str
+    /// The relay that a player has to change something about before it is any use to call again.
+    priv refused: str = ""
+    /// The line to the relay, if there is one, and the code it gave.
+    pub post: Wire
+    pub code: str = ""
+    /// Someone with another version of the game tried to join. The host should hear why a friend can't get in.
+    pub other_version: bool = false
+    /// The code to ask for when calling again, and what the host must show to get it.
+    priv room: str = ""
+    priv room_key: str = ""
+    priv call_at: u64 = 0
+    /// How often the relay was called since it last answered, and whether the player stopped the calls.
+    priv calls: u64 = 0
+    priv stopped: bool = false
+    /// What the last call that failed said, kept while the next one is under way.
+    priv said: str = ""
+    /// When the line to the relay broke.
+    priv post_gone: Option<u64> = .None
+    /// Why the match can't go on, if it can't.
+    pub cut: Option<str> = .None
+    /// The host chose a time for a go.
+    priv timed: bool = false
+    /// The time at the last `pump`, when the time on the clock is up, and the seconds of it that the file knows are gone.
+    priv now: u64 = 0
+    priv ends: u64 = 0
+    priv used: u64 = 0
+    /// Until when the clock for placing waits for people who don't see the map yet, or 0.
+    priv unseen: u64 = 0
+    /// The player, the round and the go the clock runs for.
+    priv turn: u64 = 0
+    priv round: i32 = 0
+    priv go: u64 = 0
+    /// When the clock of this go begins to run.
+    priv still: u64 = 0
+    /// Who hit whose squads since this go began, for as long as that takes to show.
+    priv struck: Vec<(u64, u64)> = []
+    /// After how many orders each squad last changed its place, to tell an order aimed at where it no longer is.
+    /// How many orders the match has, and why the host's own last one was turned down, until someone reads it.
+    priv given: u64 = 0
+    pub refusal: Option<str> = .None
+    /// How many orders there were when this go began.
+    priv opened: u64 = 0
+    /// Something in the last `State` is out of date.
+    priv stale: bool = false
+    /// When that was sent.
+    priv reported: u64 = 0
+    /// Guests haven't heard yet what changed in the lobby, and when they last did.
+    priv changed: bool = false
+    priv announced: u64 = 0
+    /// Lines for the file that lets the host come back, not yet written.
+    priv unsaved: str = ""
+    priv file_start: bool = false
+    /// Marks to pass on, and those the host's own screen has yet to show.
+    priv pointed: Vec<Mark> = []
+    pub marks: Vec<Mark> = []
+    /// One for each player when the match starts or goes on. Those of people do nothing.
+    pub bots: Vec<rules.Bot> = []
+    priv diary: Diary
+}
+
+/// Opens a room. An online one has open places, the other only has computer players. With a relay friends come in
+/// through that, and nothing listens here: Windows would ask every host about its firewall.
+pub fn Table.open(move game: Game, book: rules.Book, name: str, online: bool, relay: str) -> Table needs { std.sys.Net, std.sys.Env, std.sys.Random } fails { std.sys.IoError, std.os.Errno } {
+    let secret = random_text()?
+    let salt = random_text()?
+    let lot = random_text()?
+    let level: Option<rules.Level> = if online { .None } else { .Some(.Normal) }
+    let seats = [Seat { wire: Wire.unused(), level, team: if game.goal is .Waves { rules.DEFENDERS } else { i % 2 } } for i in 0..game.board.starts.len()]
+    seats[0].name = seat_name(name, [])
+    seats[0].salt = salt
+    let (listener, port) = if online && relay.is_empty() { listen_from(FIRST_PORT)? } else { (-1i32, FIRST_PORT) }
+    let t = Table { game, port, friends: online, listener, seats, secret, lot, rules: fingerprint(book), relay: relay.clone(), post: Wire.unused(), diary: Diary.new(book) }
+    t.game.timer = if online { USUAL_TIMER } else { 0 }
+    t
+}
+
+/// Listens on the first free port from `first`.
+fn listen_from(first: u16) -> (i32, u16) needs { std.sys.Net, std.sys.Env } fails { std.sys.IoError } {
+    // For tests on Windows, which asks the person about its firewall for every program that others could reach.
+    let alone = std.sys.Env.var_non_empty("BLOOD_GAME_LOOPBACK") is .Some(_)
+    let port = first
+    loop {
+        let at = if alone { std.sys.SocketAddr.localhost(port) } else { std.sys.SocketAddr.unspecified(port) }
+        let fd = std.sys.Net.listen(at, std.sys.ListenOptions {}) catch {
+            std.sys.IoError { path, kind } => {
+                port += 1
+                if port >= FIRST_PORT + PORTS { fail std.sys.IoError { path, kind } }
+                continue
+            }
+        }
+        std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { path, kind } => {
+            std.sys.Net.close_quiet(move fd)
+            fail std.sys.IoError { path, kind }
+        } }
+        break (std.os.into_raw(move fd), port)
+    }
+}
+
+/// Whether others can join.
+pub fn Table.online(t: Table) -> bool { t.friends }
+
+/// Whether friends can come in from the home network, with the code of this computer's address.
+pub fn Table.at_home(t: Table) -> bool { t.listener >= 0 }
+
+/// Lets friends in from the home network too. Only when the host asks for it.
+pub fn Table.open_at_home(mut t: Table) needs { std.sys.Net, std.sys.Env } fails { std.sys.IoError } {
+    if !t.friends || t.listener >= 0 { return }
+    let (listener, port) = listen_from(t.port)?
+    t.listener = listener
+    t.port = port
+}
+
+pub fn level_name(l: rules.Level) -> str { match l { .Easy => "easy", .Normal => "normal", .Hard => "hard" } }
+
+pub fn Table.chairs(t: Table) -> Vec<Chair> { t.chairs_for(0) }
+
+/// The room as one seat may know it: what an army bought with its last points is its owner's secret until the match
+/// starts, so every other chair has no extras here.
+fn Table.chairs_for(t: Table, seat: u64) -> Vec<Chair> {
+    let out: Vec<Chair> = []
+    for i in 0..t.seats.len() {
+        let s = t.seats[i]
+        let human = t.human(i)
+        let free = !human && s.level is .None && !s.closed
+        let name = if human { s.name.clone() } else if s.level is .Some(l) { "Computer (${level_name(l)})" } else if s.closed { "Closed" } else { "Open place" }
+        let away: Option<u64> = if human && !s.out && s.gone is .Some(since) { .Some(until(since + GRACE, t.now)) } else { .None }
+        out.push(Chair { name, human, free, closed: s.closed, level: s.level, ready: s.ready && away is .None || !human, building: s.building, reading: s.reading, away, team: s.team, extras: if s.ready && i == seat { s.extras } else { 0 } })
+    }
+    out
+}
+
+fn Table.human(t: Table, seat: u64) -> bool { seat == 0 || t.seats[seat].taken }
+
+fn Table.tell(mut t: Table, seat: u64, news: News) {
+    if t.seats[seat].wire.open { t.seats[seat].wire.put_news(std.json.encode(news)) }
+}
+
+/// Tells every guest what the lobby looks like now.
+fn Table.announce(mut t: Table) {
+    t.changed = false
+    t.announced = t.now
+    for i in 1..t.seats.len() {
+        if t.seats[i].taken { t.tell(i, .Lobby { seat: i, key: t.seats[i].key.clone(), game: t.game.clone(), pledge: hex(t.secret), chairs: t.chairs_for(i), lot: t.lots() }) }
+    }
+}
+
+/// Whether the host attacks in a siege.
+pub fn Table.attacks(t: Table) -> bool { t.game.goal is .Siege && t.seats[0].team == rules.ATTACKERS }
+
+pub fn Table.swap_team(mut t: Table, seat: u64) {
+    if t.game.goal is .Waves { return }
+    // In a duel the two change places.
+    let mover = if t.game.board.starts.len() == 2 { 0u64 } else { seat }
+    t.seats[mover].team = 1 - t.seats[mover].team
+    t.fit()
+    t.announce()
+}
+
+/// How many of those are remembered.
+const MOST_TURNED: u64 = 16
+
+/// The most people and computers in a room. It may be more than its map has places: then the host has to pick another.
+const MOST_SEATS: u64 = 4
+
+/// How many people and computers sit in these chairs. Open and closed places don't count.
+pub fn sitting(chairs: Vec<Chair>) -> u64 { [1u64 for c in chairs if !c.free && !c.closed].len() }
+
+/// Why these can't play on a map with so many places, or nothing: "Room for 2, you are 3 with the computer". Every
+/// screen and the room itself ask here.
+pub fn too_many(chairs: Vec<Chair>, places: u64) -> Option<str> {
+    let n = sitting(chairs)
+    if n <= places { return .None }
+    let computers = [1u64 for c in chairs if c.level is .Some(_) && !c.human].len()
+    .Some("Room for $places, you are $n${if computers == 0 { "" } else if computers == 1 { " with the computer" } else { " with $computers computers" }}")
+}
+
+/// Gives the computer a seat that the map has no place for.
+pub fn Table.squeeze_in(mut t: Table, level: rules.Level) {
+    if !(t.phase is .Gathering) || t.seats.len() >= MOST_SEATS { return }
+    t.seats.push(Seat { wire: Wire.unused(), level: .Some(level), team: t.new_team() })
+    t.fit()
+    t.announce()
+}
+
+fn Table.new_team(t: Table) -> u64 { if t.game.goal is .Waves { rules.DEFENDERS } else { t.seats.len() % 2 } }
+
+/// Takes away the seats that nobody needs and the map has no place for. A closed one stays, because it keeps the door
+/// shut, and while a draw of units stands no seat goes: each guest checks it by the order of the seats. On a map for two
+/// everybody else is on the other side than the host.
+fn Table.fit(mut t: Table) {
+    if !(t.phase is .Gathering) { return }
+    let places = t.game.board.starts.len()
+    while t.seats.len() > places {
+        let free = [i for i in 1..t.seats.len() if !t.human(i) && t.seats[i].level is .None && !t.seats[i].closed]
+        if free.is_empty() || t.game.draw is .Some(_) { break }
+        let _ = t.seats.remove(free[free.len() - 1]) catch { std.NotFound { .. } => break }
+        t.changed = true
+    }
+    if places != 2 || t.game.goal is .Waves { return }
+    let other = 1 - t.seats[0].team
+    for i in 1..t.seats.len() { t.seats[i].team = other }
+}
+
+/// Changes a place. Closing one that a person holds sends them out, and nothing else moves a person. A closed place
+/// lets nobody in, which is also the answer to an invite in the wrong hands.
+pub fn Table.set_place(mut t: Table, seat: u64, place: Sitter) {
+    if seat == 0 || seat >= t.seats.len() || !(t.phase is .Gathering) { return }
+    if t.seats[seat].taken && place != .Closed { return }
+    if t.seats[seat].wire.open {
+        // `listen_to` hangs up once this is on its way, and then the place is empty.
+        t.tell(seat, .Refused { why: PLACE_CLOSED })
+        t.seats[seat].closed = true
+        t.changed = true
+        return
+    }
+    t.seats[seat] = Seat { wire: Wire.unused(), team: t.seats[seat].team, level: if place is .Computer(l) { .Some(l) } else { .None }, closed: place == .Closed }
+    t.fit()
+    t.announce()
+}
+
+/// The host went to build an army or to recruit, or is back in the room.
+pub fn Table.build(mut t: Table, on: bool) {
+    t.seats[0].building = on
+    t.changed = true
+}
+
+/// Changes the map, the objective, the sides or the army size. People and computers keep their places, so another map
+/// with too few for them is refused, and this says why. Whoever's army doesn't fit any more has to bring one again.
+pub fn Table.set_game(mut t: Table, game: Game) -> Option<str> {
+    if !(t.phase is .Gathering) { return .None }
+    let next = Game { timer: t.game.timer, same: t.game.same, draw: t.game.draw, ..game.clone() }
+    if !next.sound() { return .Some("This map can't be played like that.") }
+    let places = next.board.starts.len()
+    if next.board.name != t.game.board.name && too_many(t.chairs(), places) is .Some(why) { return .Some("$why.") }
+    // Closed places go with the old map.
+    let old = t.seats.len()
+    for i in 1..old {
+        let last = old - i
+        if t.seats.len() > places && t.game.draw is .None && !t.human(last) && t.seats[last].level is .None { let _ = t.seats.remove(last) catch { std.NotFound { .. } => break } }
+    }
+    while t.seats.len() < places { t.seats.push(Seat { wire: Wire.unused() }) }
+    if places != t.game.board.starts.len() || (next.goal is .Waves) != (t.game.goal is .Waves) {
+        for i in 0..t.seats.len() { t.seats[i].team = if next.goal is .Waves { rules.DEFENDERS } else { i % 2 } }
+    }
+    if next.terms() != t.game.terms() { for s in mut t.seats { s.ready = false } }
+    t.game = next
+    t.fit()
+    t.announce()
+    .None
+}
+
+/// What a host keeps of the room's settings, to have them again after their game was closed.
+@derive(std.Json)
+pub struct Kept { pub map: str, pub goal: rules.Goal, pub points: i32, pub teams: bool, pub horde: rules.Level, pub same: bool, timer: Option<u64>, places: Vec<KeptPlace> }
+
+@derive(std.Json)
+struct KeptPlace { level: Option<rules.Level>, closed: bool, team: u64 }
+
+/// The settings as one line of text, or nothing while a match runs: then some places are missing.
+pub fn Table.kept_settings(t: Table) -> str {
+    if !(t.phase is .Gathering) { return "" }
+    let places = [KeptPlace { level: s.level, closed: s.closed, team: s.team } for s in t.seats]
+    std.json.encode(Kept { map: t.game.board.name.clone(), goal: t.game.goal, points: t.game.points, teams: t.game.teams, horde: t.game.horde, same: t.game.same, timer: if t.timed { .Some(t.game.timer) } else { .None }, places })
+}
+
+pub fn read_kept(text: str) -> Option<Kept> { .Some(std.json.decode<Kept>(text) catch { std.json.Bad { .. } => return .None }) }
+
+pub fn Kept.attacks(k: Kept) -> bool { k.goal is .Siege && !k.places.is_empty() && k.places[0].team == rules.ATTACKERS }
+
+/// Gives a new room the time a round and the places of the one before. The places only if it is the same match.
+pub fn Table.settle_like(mut t: Table, k: Kept) {
+    if k.timer is .Some(s) && s > 0 && TIMERS.find_index({ n => n == s }) is .Some(_) { t.set_timer(s) }
+    if t.game.board.name != k.map || t.game.goal != k.goal || t.game.teams != k.teams { return }
+    for i in 0..std.num.min(t.seats.len(), k.places.len()) {
+        let p = k.places[i]
+        if i > 0 && p.closed { t.set_place(i, .Closed) } else if i > 0 && p.level is .Some(l) { t.set_place(i, .Computer(l)) }
+        if !(t.game.goal is .Waves) && p.team < 2 { t.seats[i].team = p.team }
+    }
+    t.fit()
+    t.announce()
+}
+
+/// Changes the army size. Everyone has to bring an army again.
+pub fn Table.set_points(mut t: Table, points: i32) { let _ = t.set_game(Game { points, ..t.game.clone() }) }
+
+pub fn Table.set_timer(mut t: Table, seconds: u64) {
+    if seconds == 0 && t.has_guests() { return }
+    t.game.timer = seconds
+    t.timed = true
+    t.announce()
+}
+
+/// The host's army. An empty one takes it back.
+pub fn Table.bring(mut t: Table, army: Vec<u64>) { t.bring_with(army, 0) }
+
+/// The same with what its last points bought, see `rules.EXTRAS`. Whoever calls has checked them.
+pub fn Table.bring_with(mut t: Table, army: Vec<u64>, extras: u32) {
+    t.seats[0].extras = extras
+    t.seats[0].army = army.clone()
+    t.seats[0].ready = !army.is_empty()
+    t.announce()
+}
+
+/// What the host reads who isn't ready.
+pub const NOT_READY: str = "Choose an army, then click Ready"
+
+/// Why the match can't start yet, if it can't. It starts with whoever is there: open and closed places stay empty.
+pub fn Table.missing(t: Table) -> Option<str> {
+    let chairs = t.chairs()
+    if too_many(chairs, t.game.board.starts.len()) is .Some(_) { return .Some("This map has room for ${t.game.board.starts.len()} and you are ${sitting(chairs)}. Pick a bigger map to start.") }
+    if t.game.same && t.game.draw is .None {
+        if chairs.find_index({ c => c.free }) is .None && t.seats.find({ s => s.taken && s.mix.is_empty() }) is .Some(s) { return .Some(if s.reading { "${s.name} is still at the results" } else { "Waiting for ${s.name}'s part in the draw" }) }
+        return .Some(draw_note(t.redrawn))
+    }
+    if !chairs[0].ready { return .Some(NOT_READY.clone()) }
+    let sides: [u64; 2] = [0, 0]
+    for c in chairs {
+        if c.free || c.closed { continue }
+        if c.away is .Some(_) { return .Some("Waiting for ${c.name} to come back") }
+        if !c.ready { return .Some(if c.reading { "${c.name} is still at the results" } else if c.building { "${c.name} is building an army" } else { "Waiting for ${c.name} to be ready" }) }
+        sides[c.team % 2] += 1
+    }
+    let playing = sides[0] + sides[1]
+    if t.game.goal is .Waves { return .None }
+    if t.game.goal is .Base && t.game.board.paired(.Base) && (playing < chairs.len() || sides[0] != sides[1]) { return .Some("Bases on this map is two against two: fill all four places, two on each team") }
+    if t.game.goal is .Siege && sides[0] != sides[1] { return .Some("A siege needs as many attackers as defenders") }
+    if t.game.teams && (sides[0] == 0 || sides[1] == 0) { return .Some("Someone has to be on the other team") }
+    if playing < 2 { return .Some("Wait for a friend, or give an open place to the computer") }
+    .None
+}
+
+/// Lets people in, moves messages, and answers the lobby ones. Returns orders for the match, with
+/// the player number of who gave each. Some come from the table: a turn that took too long, and players who
+/// left. Give them all to `obey`, then call `catch_up`.
+pub fn Table.pump(mut t: Table, book: rules.Book, now: u64) -> Vec<(u64, rules.Order)> needs { std.sys.Net, std.sys.Random } {
+    // A match alone starts before the first call.
+    let first = t.now == 0
+    t.now = now
+    if first { t.wind(0) }
+    t.call_relay()
+    t.fetch(now)
+    t.greet(now)
+    let orders: Vec<(u64, rules.Order)> = []
+    for i in 1..t.seats.len() {
+        if t.seats[i].wire.open || t.seats[i].taken && t.seats[i].gone is .None { t.listen_to(i, book, mut orders) }
+    }
+    t.fit()
+    t.draw_lots()
+    t.settle_in()
+    t.free_places()
+    t.give_up_on(mut orders)
+    if t.unseen > 0 && (!(t.phase is .Placing) || now >= t.unseen || !t.seats.any({ s => !s.sees && !s.ready && !s.out && s.gone is .None })) {
+        t.unseen = 0
+        if t.phase is .Placing { t.wind(0) }
+        t.stale = true
+    }
+    if t.phase is .Placing && t.deadline() is .Some(end) && now > end {
+        for s in mut t.seats { s.ready = true }
+        t.note("CLOCK the time for placing squads is up")
+        t.settle_in()
+    }
+    if t.phase is .Playing && (t.deadline() is .Some(end) && now > end + (if t.has_guests() { SLACK } else { 0 }) || t.absent()) { orders.push((t.player_of[0], .TimeUp)) }
+    if t.phase is .Placing | .Playing && now > t.reported + (if t.deadline() is .Some(_) { TICK } else { REMIND }) { t.stale = true }
+    if t.stale { t.report() }
+    if t.changed && t.phase is .Gathering && now >= t.announced + LOBBY_EVERY { t.announce() }
+    t.post_diary()
+    orders
+}
+
+/// Handles everything one guest sent, and notices when their line breaks.
+fn Table.listen_to(mut t: Table, i: u64, book: rules.Book, mut orders: Vec<(u64, rules.Order)>) needs { std.sys.Net } {
+    t.seats[i].wire.pump(t.now)
+    if t.seats[i].closed { t.seats[i].wire.shut("the host closed their place") }
+    let asked: Vec<Ask> = []
+    for _ in 0..PASS {
+        let text = t.seats[i].wire.next() ?? break
+        // A guest who sends nonsense is cut off.
+        asked.push(std.json.decode<Ask>(text) catch { std.json.Bad { .. } => { t.seats[i].wire.shut("it sent something unreadable: ${head_of(text)}"); break } })
+    }
+    for a in asked {
+        // Anew each time, because they may leave in between.
+        let playing = t.phase is .Placing | .Playing && !t.seats[i].out
+        match a {
+            .Army { units, extras, salt } => {
+                // An empty army takes the last one back.
+                if t.phase is .Gathering && (units.is_empty() && extras == 0 || t.game.takes(book, units) && t.game.equips(book, units, extras)) && salt.len() <= 64 {
+                    t.seats[i].army = units.clone()
+                    t.seats[i].extras = extras
+                    t.seats[i].salt = salt.clone()
+                    t.seats[i].ready = !units.is_empty()
+                    t.changed = true
+                }
+            }
+            .Mix { pledge, mix } => if t.phase is .Gathering && t.game.draw is .None && pledge == hex(t.lot) && mix.len() <= 64 { t.seats[i].mix = mix.clone() }
+            .Order { order, seen } => {
+                if !playing { continue }
+                if order is .TimeUp | .Leave { .. } {
+                    t.refuse(i, order, "only the host gives that order")
+                } else if !(seen is .Some(n) && n <= t.given) {
+                    // Nobody has seen more than there is, and every game says what it has seen.
+                    t.refuse(i, order, "your game is out of step")
+                } else if seen is .Some(n) && n < t.opened {
+                    // It was on its way when the clock ended their go. It may be their turn again by now.
+                    t.refuse(i, order, "the time was up")
+                } else {
+                    orders.push((t.player_of[i], order))
+                }
+            }
+            .Ready => if t.phase is .Placing { t.seats[i].ready = true }
+            .Sees => t.seats[i].sees = true
+            .Building { on } => if t.phase is .Gathering {
+                t.seats[i].building = on
+                t.seats[i].reading = false
+                t.changed = true
+            }
+            .Mark { sign, x, y } => if !t.seats[i].out { t.point_from(i, sign, x, y) }
+            .Leave => {
+                if playing {
+                    // The line stays: they wait for the others, and are back in the room with them.
+                    t.seats[i].out = true
+                    orders.push((t.player_of[i], .Leave { player: t.player_of[i] }))
+                } else if t.phase is .Gathering | .Over {
+                    t.seats[i].wire.shut(LEFT)
+                }
+            }
+            .Checked { why } => if t.phase is .Over && !t.seats[i].checked {
+                t.seats[i].checked = true
+                t.note("CHECK ${t.seats[i].name}: ${if why.is_empty() { "fair" } else { head_of(why) }}")
+            }
+            .Join { .. } | .Back { .. } => {}
+        }
+    }
+    let broken = !t.seats[i].wire.open
+    if broken {
+        t.seats[i].wire.close()
+        t.seats[i].fresh = false
+    }
+    t.post.carry(mut t.seats[i].wire)
+    if !broken { return }
+    if t.phase is .Gathering {
+        // Whoever said goodbye or was sent out frees the place. A line that broke keeps it for a while, as in a match.
+        if t.seats[i].closed || t.seats[i].wire.why == LEFT || t.seats[i].wire.why == NO_PART { t.seats[i] = t.seats[i].freed() } else if t.seats[i].gone is .None { t.seats[i].gone = .Some(t.now) }
+        t.changed = true
+    } else if t.seats[i].gone is .None {
+        t.seats[i].gone = .Some(t.now)
+        t.stale = true
+        if !t.seats[i].out { t.note("LOST ${t.seats[i].name}'s connection: ${if t.seats[i].wire.why.is_empty() { "it was closed" } else { t.seats[i].wire.why.clone() }}") }
+    }
+}
+
+/// Opens the places of people who lost the line in the room and didn't come back in time.
+fn Table.free_places(mut t: Table) {
+    if !(t.phase is .Gathering) { return }
+    for i in 1..t.seats.len() {
+        if !(t.seats[i].taken && t.seats[i].gone is .Some(since) && t.now > since + GRACE) { continue }
+        t.seats[i] = t.seats[i].freed()
+        t.changed = true
+    }
+    t.fit()
+}
+
+/// Takes players who have been away too long out of the match.
+fn Table.give_up_on(mut t: Table, mut orders: Vec<(u64, rules.Order)>) {
+    if !(t.phase is .Placing | .Playing) { return }
+    let company = t.seats.find_index({ s => s.wire.open }) is .Some(_)
+    for i in 1..t.seats.len() {
+        if t.seats[i].out || !(t.seats[i].gone is .Some(since) && t.now > since + GRACE) { continue }
+        // Whoever can't reach the relay is the one who is gone. Here that is the host.
+        if t.seats[i].wire.road == .Shared && t.post_gone is .Some(_) && !company {
+            t.cut = .Some("You were cut off for too long.")
+            return
+        }
+        t.seats[i].out = true
+        t.stale = true
+        t.note("GONE ${t.seats[i].name} didn't come back within ${GRACE / SECOND} seconds")
+        orders.push((t.player_of[i], .Leave { player: t.player_of[i] }))
+    }
+}
+
+/// When the time for this go, or for placing, is up, if the clock runs. It only runs for people.
+pub fn Table.deadline(t: Table) -> Option<u64> {
+    let runs = t.game.timer > 0 && (t.phase is .Placing && t.unseen == 0 || t.phase is .Playing && t.is_human(t.turn))
+    if runs { .Some(t.ends) } else { .None }
+}
+
+/// When the clock of this go begins to run, while it still waits.
+pub fn Table.still_until(t: Table) -> Option<u64> { if t.phase is .Playing && t.now < t.still { .Some(t.still) } else { .None } }
+
+/// Whether nobody waits any longer for the player of this go, whose line is gone: for `PATIENCE` they do, but not past
+/// the end of the clock. When the host can't reach the relay, everyone there seems gone, but it is the host who is: then
+/// only the clock runs.
+fn Table.absent(t: Table) -> bool {
+    let i = t.seat_of(t.turn)
+    t.phase is .Playing && t.is_human(t.turn) && i > 0 && t.seats[i].gone is .Some(since) && !t.seats[i].fresh && !t.seats[i].out && (t.now > since + PATIENCE || t.deadline() is .Some(end) && t.now > end) && !(t.seats[i].wire.road == .Shared && t.post_gone is .Some(_))
+}
+
+/// The seconds on the clock when it starts: for a go, or for everybody to place their squads.
+fn Table.span(t: Table) -> u64 { if t.phase is .Placing { placing_time(t.game.points) } else { t.game.timer } }
+
+/// Starts the clock, with so many seconds already gone.
+fn Table.wind(mut t: Table, used: u64) {
+    t.used = std.num.min(used, t.span())
+    t.ends = std.num.max(t.now, t.still) + (t.span() - t.used) * SECOND
+}
+
+/// Who is away, by player number, with the milliseconds they have left.
+pub fn Table.away(t: Table) -> Vec<Absence> {
+    let out: Vec<Absence> = []
+    if t.phase is .Gathering { return out }
+    for i in 1..t.seats.len() {
+        if t.seats[i].out || t.seats[i].fresh { continue }
+        if t.seats[i].gone is .Some(since) { out.push(Absence { player: t.player_of[i], left: until(since + GRACE, t.now) }) }
+    }
+    out
+}
+
+/// Milliseconds from `now` to `end`.
+pub fn until(end: u64, now: u64) -> u64 { if end > now { (end - now) / 1_000_000 } else { 0 } }
+
+/// Tells everyone about the clock and who is away.
+fn Table.report(mut t: Table) {
+    t.stale = false
+    t.reported = t.now
+    let clock: Option<u64> = if t.deadline() is .Some(end) { .Some(until(end, t.now)) } else { .None }
+    for i in 1..t.seats.len() {
+        if !t.seats[i].fresh { t.tell(i, .State { clock, away: t.away(), still: until(t.still, t.now) }) }
+    }
+}
+
+/// Accepts connections and seats whoever plays by the same rules.
+fn Table.greet(mut t: Table, now: u64) needs { std.sys.Net, std.sys.Random } {
+    if t.listener >= 0 {
+        let fd = std.os.from_raw(t.listener)
+        // At most a few strangers at the door at once.
+        while t.door.len() < 8 {
+            let guest = std.sys.Net.accept_nonblocking(fd) catch { std.sys.IoError { .. } => break }
+            t.door.push(Wire.new(move guest, now))
+        }
+        let _ = std.os.into_raw(move fd)
+    }
+    let waiting = std.mem.take(mut t.door)
+    for w in move waiting {
+        let w = move w
+        w.pump(now)
+        let hello = w.next()
+        // Nobody may stand in the doorway.
+        if hello is .None && now > w.born + MANNERS { w.shut("it said nothing") }
+        if hello is .Some(text) {
+            let refusal = FULL.clone()
+            let seat: Option<u64> = .None
+            // Who asks, if they say it.
+            let who = ""
+            let fresh_key = random_text() catch { std.os.Errno { .. } => "" }
+            match std.json.decode<Ask>(text) catch { std.json.Bad { .. } => Ask.Ready } {
+                .Join { name, rules, key, version } => {
+                    who = name.clone()
+                    if rules != t.rules {
+                        t.other_version = true
+                        refusal = versions_differ(version)
+                    } else if !(t.phase is .Gathering) {
+                        // Whoever lost the line as the match began never heard that it did, and asks for the room. The key
+                        // of their place says who they are, as it does for `Back`.
+                        let theirs = [i for i in 1..t.seats.len() if t.seats[i].taken && !t.seats[i].out && !key.is_empty() && t.seats[i].key == key]
+                        if theirs.is_empty() { refusal = STARTED.clone() } else { seat = .Some(theirs[0]) }
+                    } else if !fresh_key.is_empty() {
+                        // Whoever lost the line gets the kept place back: by its key, or by their name while it is marked as lost.
+                        let kept = [i for i in 1..t.seats.len() if t.seats[i].taken && !t.seats[i].closed && (!key.is_empty() && t.seats[i].key == key || t.seats[i].gone is .Some(_) && t.seats[i].name == name)]
+                        // A friend may come in although the map is full, unless the host closed a place.
+                        if kept.is_empty() && t.seats.len() < MOST_SEATS && !t.seats.any({ s => s.closed || !s.taken && s.level is .None && s.name.is_empty() }) {
+                            // Whoever started the game again would sit beside their own old self.
+                            if t.seats.any({ s => s.taken && s.name == seat_name(name, []) }) { refusal = "Someone called ${seat_name(name, [])} is still in the room. If that was you, try again in half a minute." } else { t.seats.push(Seat { wire: Wire.unused(), team: t.new_team() }) }
+                        }
+                        let open = [i for i in 1..t.seats.len() if !t.seats[i].taken && t.seats[i].level is .None && !t.seats[i].closed]
+                        let mine = kept.find({ i => t.seats[i].key == key })
+                        // Whoever gave up or left finds their old place and side again, and a stranger takes another while there is one.
+                        let asked = seat_name(name, [])
+                        let old = open.find({ i => !key.is_empty() && t.seats[i].key == key }) ?? open.find({ i => t.seats[i].held == asked }) ?? open.find({ i => t.seats[i].held.is_empty() }) ?? 0
+                        seat = if mine is .Some(_) { mine } else if !kept.is_empty() { .Some(kept[0]) } else if old > 0 { .Some(old) } else if !open.is_empty() { .Some(open[0]) } else { .None }
+                        if seat is .Some(i) && mine is .None {
+                            let taken = [t.seats[n].name.clone() for n in 0..t.seats.len() if n != i && !t.seats[n].name.is_empty()]
+                            t.seats[i] = Seat { wire: Wire.unused(), taken: true, name: seat_name(name, taken), key: fresh_key, asked: now, team: t.seats[i].team }
+                            // Among people there is always a clock, or one who does nothing would hold up all the others.
+                            if t.game.timer == 0 { t.game.timer = USUAL_TIMER }
+                        }
+                    }
+                }
+                .Back { key } => {
+                    refusal = NO_SEAT.clone()
+                    for i in 1..t.seats.len() {
+                        if t.phase is .Gathering || key.is_empty() || t.seats[i].key != key { continue }
+                        if t.seats[i].out { refusal = "" } else { seat = .Some(i) }
+                    }
+                }
+                _ => refusal = "That is not how to join."
+            }
+            if seat is .Some(i) {
+                // Their old line may not know yet that it is broken.
+                t.seats[i].wire.close()
+                t.post.carry(mut t.seats[i].wire)
+                t.seats[i].wire = move w
+                if t.phase is .Gathering {
+                    t.seats[i].gone = .None
+                    t.changed = true
+                } else { t.seats[i].fresh = true }
+            } else {
+                let why = if refusal.is_empty() { "they were away too long" } else { refusal }
+                // Whoever waits for the end of the match asks every few seconds. That is news only once.
+                let news = who.is_empty() || !t.turned.contains((who.clone(), why.clone()))
+                if news {
+                    t.turned = [r.clone() for r in t.turned if r.0 != who]
+                    if t.turned.len() >= MOST_TURNED { t.turned.clear() }
+                    t.turned.push((who.clone(), why.clone()))
+                    t.note("REFUSED someone at the door: $why")
+                }
+                w.put(std.json.encode(if refusal.is_empty() { News.TooLate } else { News.Refused { why: refusal.clone() } }))
+                w.pump(now)
+                w.close()
+                t.post.carry(mut w)
+                // The relay's owner should be able to tell a friend why they didn't get in.
+                if news && w.road == .Shared { t.post.put("0 $TURNED_AWAY$why") }
+            }
+        } else if w.open {
+            t.door.push(move w)
+        } else {
+            if !w.why.is_empty() { t.note("ERROR at the door: ${w.why}") }
+            w.close()
+            t.post.carry(mut w)
+        }
+    }
+}
+
+/// What someone hears who asks for a place in a match that this table isn't playing, or isn't playing any more.
+const NO_SEAT: str = "The match ended while you were away. Join again with the same invite."
+
+/// Tells whoever just came back where things stand, and passes on what was pointed at. Call it after `pump` and its orders, before drawing.
+pub fn Table.catch_up(mut t: Table, m: rules.Match) {
+    for i in 1..t.seats.len() {
+        if !t.seats[i].fresh { continue }
+        t.seats[i].fresh = false
+        t.note("BACK ${t.seats[i].name} is here again${if t.seats[i].gone is .Some(since) { " after ${(t.now - since) / SECOND} s" } else { "" }}")
+        t.seats[i].gone = .None
+        t.stale = true
+        t.tell(i, .Back { game: t.game.clone(), cast: t.cast(i), gave: t.seats[i].gave, playing: !(t.phase is .Placing) })
+        let view = m.view_for(m.players[t.player_of[i]].team, t.game.board)
+        view.events = []
+        t.tell(i, .View { after: m.orders.len(), view })
+        if t.phase is .Over { t.tell(i, .End { record: t.record(m) }) }
+    }
+    if t.stale { t.report() }
+    t.pass_marks(m)
+}
+
+/// What a guest needs to know about the players.
+fn Table.cast(t: Table, seat: u64) -> Cast {
+    let teams: Vec<u64> = Vec.filled(t.seats.len(), 0)
+    for i in 0..t.seats.len() { teams[t.player_of[i]] = if t.game.teams { t.seats[i].team } else { i } }
+    if t.game.goal is .Waves { teams.push(rules.ATTACKERS) }
+    Cast { player: t.player_of[seat], players: teams.len(), teams, names: t.names() }
+}
+
+/// What to call the computer player in place `i`, in the room and in the match. `bots` says which places have one. Two or
+/// more are counted in the order of the places.
+pub fn computer_name(bots: Vec<bool>, i: u64) -> str {
+    if [b for b in bots if b].len() < 2 { "Computer" } else { "Computer ${[k for k in 0..i + 1 if bots[k]].len()}" }
+}
+
+/// What to call each player.
+pub fn Table.names(t: Table) -> Vec<str> {
+    let names: Vec<str> = Vec.filled(t.seats.len(), "")
+    let bots = [!t.human(i) for i in 0..t.seats.len()]
+    for i in 0..t.seats.len() { names[t.player_of[i]] = if t.human(i) { t.seats[i].name.clone() } else { computer_name(bots, i) } }
+    if t.game.goal is .Waves { names.push(rules.HORDE.clone()) }
+    names
+}
+
+/// How well the computer plays each player it has.
+pub fn Table.levels(t: Table) -> Vec<rules.Level> {
+    let out: Vec<rules.Level> = Vec.filled(t.seats.len(), .Normal)
+    for i in 0..t.seats.len() { out[t.player_of[i]] = t.seats[i].level ?? .Normal }
+    if t.game.goal is .Waves { out.push(t.game.horde) }
+    out
+}
+
+/// Starts the match with whoever is there. Computer players bring the armies from `drafts`, which has one for every
+/// place. Open and closed places stay empty and are not in the match.
+pub fn Table.start(mut t: Table, book: rules.Book, drafts: Vec<Vec<u64>>) -> (rules.Match, Vec<str>) requires drafts.len() == t.seats.len() {
+    let all = std.mem.take(mut t.seats)
+    let n: u64 = 0
+    t.shut = 0
+    for s in move all {
+        let s = move s
+        n += 1
+        if s.closed { t.shut += 1 }
+        // The host's own place is the first. Whoever held a place that was closed a moment ago is out too: the door
+        // sends them the last word and hangs up.
+        if n > 1 && (s.closed || !s.taken && s.level is .None) {
+            if s.taken {
+                let Seat { wire, .. } = move s
+                t.door.push(move wire)
+            }
+            continue
+        }
+        if n > 1 && !s.taken && s.level is .Some(level) {
+            s.army = drafts[n - 1].clone()
+            s.extras = rules.rival_extras(book, s.army, t.game.points, level)
+        }
+        t.seats.push(move s)
+    }
+    if !t.timed && !t.has_guests() { t.game.timer = 0 }
+    // Guests hear which places are in the match.
+    t.announce()
+    for i in 0..t.seats.len() { t.seats[i].ready = !t.human(i) }
+    let m = t.begin(book)
+    for i in 1..t.seats.len() { t.tell(i, .Start { cast: t.cast(i) }) }
+    t.phase = .Placing
+    t.wind(0)
+    t.save_start()
+    t.seat_bots(m)
+    t.note_start(m, book)
+    t.publish(m)
+    t.report()
+    (m, t.names())
+}
+
+/// Friends start to place their squads together: their clock begins when the map is on every screen, but nobody holds it
+/// up for longer than `SIGHT`. Call it right after `start`, and `sees` when the host's own screen shows the map.
+pub fn Table.await_sight(mut t: Table) {
+    if !t.has_guests() || !(t.phase is .Placing) { return }
+    t.unseen = t.now + SIGHT
+    for i in 0..t.seats.len() { t.seats[i].sees = !t.human(i) }
+    t.stale = true
+}
+
+pub fn Table.sees(mut t: Table) { t.seats[0].sees = true }
+
+/// Stops the clock of a match alone until the next `pump` at `now`, while the player can't see the board.
+pub fn Table.hold(mut t: Table, now: u64) { if t.now > 0 && now > t.now && !t.has_guests() { t.ends += now - t.now } }
+
+/// How well the computer plays in each seat after the host's.
+pub fn Table.sitters(t: Table) -> Vec<rules.Level> { [t.seats[i].level ?? .Normal for i in 1..t.seats.len()] }
+
+/// The host's army.
+pub fn Table.army(t: Table) -> Vec<u64> { t.seats[0].army.clone() }
+
+pub fn Table.extras(t: Table) -> u32 { t.seats[0].extras }
+
+pub fn Table.has_guests(t: Table) -> bool { t.seats.find_index({ s => s.taken }) is .Some(_) }
+
+/// Deals the armies and sets up the board.
+fn Table.begin(mut t: Table, book: rules.Book) -> rules.Match {
+    t.picks = [Pick { army: t.seats[i].army.clone(), team: t.seats[i].team, human: t.human(i), extras: t.seats[i].extras } for i in 0..t.seats.len()]
+    let (setup, player_of) = deal(t.game, book, t.picks, seed_of(t.secret, [s.salt.clone() for s in t.seats]))
+    t.player_of = player_of
+    rules.Match.new(t.game.board, book, setup)
+}
+
+/// The host's own player number.
+pub fn Table.me(t: Table) -> u64 { t.player_of[0] }
+
+/// Which seat a player sits in. The horde has none, and gives its orders from the host's.
+fn Table.seat_of(t: Table, player: u64) -> u64 { t.player_of.find_index({ p => p == player }) ?? 0 }
+
+/// Whether a person plays this player.
+pub fn Table.is_human(t: Table, player: u64) -> bool { t.player_of.contains(player) && t.human(t.seat_of(player)) }
+
+pub fn Table.ready(mut t: Table) {
+    t.seats[0].ready = true
+    t.settle_in()
+}
+
+/// Once everyone has placed their squads, the match begins.
+fn Table.settle_in(mut t: Table) {
+    if !(t.phase is .Placing) { return }
+    for s in t.seats {
+        if !s.ready && !s.out { return }
+    }
+    t.phase = .Playing
+    t.still = t.now
+    t.wind(0)
+    t.diary.since = t.now
+    t.stale = true
+    t.save_line(PLAY)
+    for i in 1..t.seats.len() { t.tell(i, .Play) }
+    t.note("PLAY everyone has placed their squads. ${t.names()[t.turn]} opens round 1")
+}
+
+/// Follows an order if this player may give it now, and tells everyone.
+pub fn Table.obey(mut t: Table, mut m: rules.Match, player: u64, order: rules.Order) -> bool {
+    let i = t.seat_of(player)
+    if order is .Leave { .. } && t.seats[i].out && !m.over && !m.players[player].playing {
+        // Nothing changes for the others.
+        t.seats[i].took = rules.pay(t.game.points, t.game.partners(), m.round, false)
+        t.note("OUT ${t.seats[i].name} left in round ${m.round}, with no army any more")
+        return false
+    }
+    let allowed = match order {
+        .Place { squad, .. } => t.phase is .Placing && squad < m.squads.len() && m.squads[squad].owner == player
+        .Leave { player: who } => who == player && t.seats[i].out
+        .TimeUp => t.phase is .Playing && t.turn == m.turn && m.goes == t.go && (t.deadline() is .Some(end) && t.now > end || t.absent())
+        .Act { .. } | .TakeBack | .Swear { .. } | .EndTurn => t.phase is .Playing && m.may_order(player)
+    }
+    t.diary.without = order is .TimeUp && !(t.deadline() is .Some(end) && t.now > end)
+    let refusal = if !allowed {
+        "it's not your turn"
+    } else if i == 0 && t.phase is .Playing && !(order is .TimeUp | .Leave { .. }) && t.deadline() is .Some(end) && t.now > end {
+        // Guests get a moment more, for the way their orders have to come.
+        "the time was up"
+    } else {
+        try { m.follow_from(player, order)?; "" } catch { rules.Illegal { why } => why }
+    }
+    if !refusal.is_empty() {
+        t.refuse(i, order, refusal)
+        return false
+    }
+    if !(order is .TimeUp | .Leave { .. }) && !t.seats[i].fresh {
+        t.tell(i, .Yes)
+    }
+    if !(order is .TimeUp | .Leave { .. }) { t.seats[i].gave += 1 }
+    t.publish(m)
+    t.settle_in()
+    true
+}
+
+fn Table.refuse(mut t: Table, seat: u64, order: rules.Order, why: str) {
+    t.tell(seat, .No { why: why.clone() })
+    if seat == 0 { t.refusal = .Some(why.clone()) }
+    t.note("REFUSED ${t.seats[seat].name}'s order, $why: ${std.json.encode(order)}")
+}
+
+fn Table.record(t: Table, m: rules.Match) -> Record {
+    Record { secret: t.secret.clone(), salts: [s.salt.clone() for s in t.seats], picks: t.picks.clone(), orders: m.orders.clone() }
+}
+
+/// Sends each guest what their team can see now. Call it once after every order, before clearing events.
+pub fn Table.publish(mut t: Table, m: rules.Match) {
+    let n = m.orders.len()
+    if n > 0 { t.save_line(std.json.encode(m.orders[n - 1])) }
+    // Everybody one blow hits is hit together, so it counts once.
+    if n > t.given { for e in m.events { if e is .Hit { by, squad, .. } && m.squads[by].owner != m.squads[squad].owner { t.struck.push((by, m.squads[squad].owner)) } } }
+    t.given = n
+    if m.turn != t.turn || m.round != t.round || m.goes != t.go {
+        if m.round != t.round && t.round > 0 { t.save_line("$ROUND${m.round}") }
+        // Their own last go they have seen. Somebody else's is shown first, and the clock waits for that.
+        let shown = t.has_guests() && m.turn != t.turn && t.is_human(m.turn)
+        t.turn = m.turn
+        t.round = m.round
+        t.go = m.goes
+        t.opened = n
+        if t.phase is .Playing {
+            let blows: Vec<u64> = []
+            for (by, on) in t.struck { if on == m.turn && !blows.contains(by) { blows.push(by) } }
+            t.still = if shown { t.now + SHOWN + std.num.min(blows.len(), BLOWS_SHOWN) * DWELT } else { t.now }
+            t.wind(0)
+        }
+        t.struck.clear()
+        t.stale = true
+    }
+    for i in 1..t.seats.len() {
+        if !t.seats[i].taken || i >= t.player_of.len() { continue }
+        let view = m.view_for(m.players[t.player_of[i]].team, t.game.board)
+        if t.seats[i].wire.open && !t.seats[i].fresh { t.tell(i, .View { after: n, view }) }
+    }
+    t.note_order(m)
+    if m.over && !(t.phase is .Over) {
+        t.phase = .Over
+        t.stale = true
+        for i in 1..t.seats.len() {
+            if !t.seats[i].fresh && t.seats[i].wire.open { t.tell(i, .End { record: t.record(m) }) }
+        }
+        t.note_result(m)
+    }
+}
+
+/// Back to the room after a match, with everybody who is still there in their place and the same invite. The luck
+/// is promised anew, so everyone brings an army again. Call it when the host has seen the result.
+pub fn Table.again(mut t: Table) needs { std.sys.Net, std.sys.Random } fails { std.os.Errno } {
+    if !(t.phase is .Over) { return }
+    let (secret, lot, salt) = (random_text()?, random_text()?, random_text()?)
+    // The last lines of this match go now, and the next match gets a log of its own.
+    t.diary.next = 0
+    t.post_diary()
+    t.note(NEXT)
+    // shortcut: the lines of every match of the room stay in memory, 2 MB each at most. Drop the sent ones if rooms ever last for days.
+    t.diary = Diary { ids: std.mem.take(mut t.diary.ids), lines: std.mem.take(mut t.diary.lines), sent: t.diary.sent, before: t.diary.before, shared: t.diary.shared }
+    let all = std.mem.take(mut t.seats)
+    for s in move all {
+        let Seat { wire, taken, name, key, team, level, .. } = move s
+        let wire = move wire
+        // Whoever lost the line has no place any more. They can join again with the invite. Whoever gave up is still
+        // on the line, and stays.
+        if t.seats.is_empty() || taken && wire.open {
+            t.seats.push(Seat { wire, taken, name, key, team, asked: t.now, reading: taken })
+        } else {
+            wire.close()
+            t.post.carry(mut wire)
+            t.seats.push(Seat { wire: Wire.unused(), level, team, key, held: if taken { name } else { "" } })
+        }
+    }
+    // The places the match left out are back.
+    while t.seats.len() < t.game.board.starts.len() {
+        t.seats.push(Seat { wire: Wire.unused(), closed: t.shut > 0, team: if t.game.goal is .Waves { rules.DEFENDERS } else { t.seats.len() % 2 } })
+        if t.shut > 0 { t.shut -= 1 }
+    }
+    // One closed beyond the map keeps the door shut.
+    while t.shut > 0 && t.seats.len() < MOST_SEATS {
+        t.seats.push(Seat { wire: Wire.unused(), closed: true, team: t.new_team() })
+        t.shut -= 1
+    }
+    t.seats[0].salt = salt
+    t.secret = secret
+    t.lot = lot
+    t.mixes = []
+    t.turned = []
+    t.redrawn = false
+    t.game.draw = .None
+    if !t.timed { t.game.timer = USUAL_TIMER }
+    t.picks = []
+    t.player_of = []
+    t.bots = []
+    t.pointed = []
+    t.marks = []
+    t.turn = 0
+    t.round = 0
+    t.opened = 0
+    t.still = 0
+    t.struck.clear()
+    t.given = 0
+    t.refusal = .None
+    t.cut = .None
+    t.phase = .Gathering
+    t.announce()
+}
+
+/// The host ends a running match for everyone. The others are paid like winners, as when a host walks out, but the
+/// room stays: `again` leads everybody back there.
+pub fn Table.call_off(mut t: Table) {
+    if !(t.phase is .Placing | .Playing) { return }
+    t.note_abandoned()
+    for i in 1..t.seats.len() { t.tell(i, .CalledOff) }
+    t.phase = .Over
+}
+
+/// Ends the match and closes the room for everyone, because the host wants to go.
+pub fn Table.leave(mut t: Table) needs { std.sys.Net } {
+    if t.phase is .Placing | .Playing { t.note_abandoned() }
+    for i in 1..t.seats.len() {
+        t.tell(i, .Bye)
+        t.seats[i].wire.pump(t.now)
+        t.post.carry(mut t.seats[i].wire)
+    }
+    // The last lines go now or never.
+    t.diary.next = 0
+    t.post_diary()
+    // The room is closed for good, so its invite says so from now on.
+    t.post.put("0 $CLOSING")
+    t.post.pump(t.now)
+}
+
+pub fn Table.close(mut t: Table) needs { std.sys.Net } {
+    if t.listener >= 0 { std.sys.Net.close_quiet(std.os.from_raw(t.listener)) }
+    t.listener = -1
+    t.friends = false
+    for s in mut t.seats { s.wire.close() }
+    for w in mut t.door { w.close() }
+    t.post.close()
+}

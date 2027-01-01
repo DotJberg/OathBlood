@@ -1,0 +1,136 @@
+namespace online
+
+// A code for the same network is the host's address: 32 bits of IPv4 and 8 bits of port, in 8 letters.
+// A room at the relay has a code of 6 random letters, which its logs show, and a secret of 12 that only an invite
+// holds. An invite is "blood:" with the server's address, a "/" and those 18 letters: it opens that one room, and
+// neither tells the server's password nor opens a room of its own.
+
+/// No letters that look like digits, so a code survives being read out loud.
+const LETTERS: str = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+/// Hosts listen on the first free port from here.
+pub const FIRST_PORT: u16 = 47300
+const PORTS: u16 = 16
+
+pub fn code_of(ip: std.sys.Ipv4Addr, port: u16) -> str requires port >= FIRST_PORT && port < FIRST_PORT + 256 {
+    let bits = (ip.bits().to_u64() << 8) | (port - FIRST_PORT).to_u64()
+    spell([(bits >> (35 - 5 * i)) & 31 for i in 0..8u64])
+}
+
+/// The letters of a code by number, or `.None` if one can't be in a code.
+fn letters_of(text: str) -> Option<Vec<u64>> {
+    let out: Vec<u64> = []
+    for i in 0..text.len() {
+        if text.byte(i) == '-' || text.byte(i) == ' ' { continue }
+        let c = text.byte(i)
+        out.push([v for v in 0..LETTERS.len()].find({ v => LETTERS.byte(v) == c }) ?? return .None)
+    }
+    .Some(out)
+}
+
+/// Reads a room's code, however it was typed.
+pub fn room_of(text: str) -> Option<str> {
+    let letters = letters_of(std.text.upper(text.trim())) ?? return .None
+    if letters.len() == 6 { .Some(spell(letters)) } else { .None }
+}
+
+/// How an invite begins, and the letters of a room's secret: 60 bits.
+const INVITE: str = "blood:"
+const SECRET: u64 = 12
+/// What a friend reads in front of an invite. The reader skips it.
+const INVITE_WORDS: str = "Join my room in OathBlood: Play > Friends > Join a friend, then paste this."
+
+/// The text a host sends to friends: where the server is, without its password, and the room with its secret.
+fn invite(server: str, code: str, pass: str) -> str {
+    let line = server.trim()
+    "$INVITE_WORDS $INVITE${line[..line.find(" ") ?? line.len()]}/${code.replace("-", "")}$pass"
+}
+
+/// What a pasted text holds.
+enum Pasted {
+    Nothing
+    /// An invite that lost its end on the way.
+    Cut
+    Invite { server: str, code: str, pass: str }
+}
+
+/// Finds the invite in what a chat program made of it: a sentence in front or behind, quotes around it, a line
+/// break in the middle, capitals.
+fn pasted(text: str) -> Pasted {
+    let low = std.text.lower(text)
+    let from: Option<u64> = .None
+    let at: u64 = 0
+    // The last one, because the sentence in front has the game's name and a colon too.
+    while (try low[at..].find(INVITE)) is .Ok(n) {
+        at += n + INVITE.len()
+        from = .Some(at)
+    }
+    let start = from ?? return .Nothing
+    let clean = ""
+    for i in start..text.len() {
+        let c = text.byte(i)
+        if c == '\n' || c == '\r' || c == '"' || c == '\'' || c == '`' { continue }
+        let plain = c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || c == '.' || c == ':' || c == '/' || c == '-'
+        if !plain { break }
+        clean.push(text[i..i + 1])
+    }
+    let parts = clean.split("/")
+    if parts.len() < 2 || parts[0].is_empty() { return .Cut }
+    // A server with its own way in has the mark of its key behind the address.
+    let marked = parts.len() > 2 && parts[1].len() == MARK
+    let room: Vec<u64> = []
+    let word = std.text.upper(parts[if marked { 2 } else { 1 }])
+    for i in 0..word.len() {
+        if word.byte(i) == '-' { continue }
+        // Whatever follows the last letter is not part of it.
+        let .Some(l) = letters_of(word[i..i + 1]) else { break }
+        room.push(l[0])
+        if room.len() == 6 + SECRET { break }
+    }
+    let server = if marked { "${std.text.lower(parts[0])}/${std.text.upper(parts[1])}" } else { std.text.lower(parts[0]) }
+    if room.len() < 6 + SECRET || address_problem(server) is .Some(_) { return .Cut }
+    .Invite { server, code: spell([room[i] for i in 0..6u64]), pass: letters_for([room[i] for i in 6..room.len()]) }
+}
+
+/// Writes a code with a dash in the middle.
+fn spell(letters: Vec<u64>) -> str {
+    let out = ""
+    for i in 0..letters.len() {
+        if i == letters.len() / 2 { out.push("-") }
+        out.push(LETTERS[letters[i]..letters[i] + 1])
+    }
+    out
+}
+
+/// Reads a code, or a plain address such as 192.168.1.20.
+pub fn address_of(text: str) -> Option<std.sys.SocketAddr> {
+    let typed = std.text.upper(text.trim())
+    if typed.contains(".") {
+        let ip = std.sys.Ipv4Addr.parse(typed) catch { std.Malformed { .. } => return .None }
+        return .Some(std.sys.SocketAddr.v4(ip, FIRST_PORT))
+    }
+    let letters = letters_of(typed) ?? return .None
+    if letters.len() != 8 { return .None }
+    let bits: u64 = 0
+    for l in letters { bits = (bits << 5) | l }
+    .Some(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(((bits >> 8) & 0xffff_ffff).to_u32()), FIRST_PORT + (bits & 255).to_u16()))
+}
+
+/// This computer's addresses that friends could reach, most likely first.
+pub fn my_addresses() -> Vec<std.sys.Ipv4Addr> needs { std.sys.Net } { likeliest(std.sys.Net.local_addrs() catch { std.sys.IoError { .. } => return [] }) }
+
+fn likeliest(all: Vec<std.sys.Ipv4Addr>) -> Vec<std.sys.Ipv4Addr> {
+    let ranked: Vec<(u64, u32)> = []
+    for ip in all {
+        let o = ip.octets()
+        // Skip this computer itself, addresses nobody assigned, and Docker's usual network.
+        if o[0] == 127 || o[0] == 0 || o[0] == 169 && o[1] == 254 || o[0] == 172 && o[1] == 17 { continue }
+        let rank: u64 = if hosts_others(ip) { 4 } else if o[0] == 192 && o[1] == 168 { 0 } else if o[0] == 10 { 1 } else if o[0] == 172 { 2 } else { 3 }
+        ranked.push((rank, ip.bits()))
+    }
+    ranked.sort()
+    [std.sys.Ipv4Addr.from_bits(r.1) for r in ranked]
+}
+
+/// Whether this is most likely a network inside this computer, for virtual machines and the like. There the computer
+/// itself is number 1, which at home the router is.
+fn hosts_others(ip: std.sys.Ipv4Addr) -> bool { ip.octets()[3] == 1 }

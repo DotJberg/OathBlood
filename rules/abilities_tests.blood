@@ -1,0 +1,684 @@
+namespace rules
+
+// Each ability against the words the player reads for it, in `TRAIT_HELP` and `SKILLS`. Those with a test elsewhere are not repeated.
+
+/// Gives a unit of the test book these traits and nothing else.
+fn Match.gift(mut m: Match, kind: u64, traits: u64) { m.stats[kind].traits = traits }
+fn Match.teach(mut m: Match, kind: u64, skill: u64) { m.stats[kind].skill = skill }
+
+/// Whether the match turns this order down.
+fn Match.refuses(m: Match, i: u64, to: Spot, target: Option<Target>) -> bool {
+    let then = m.clone()
+    try { then.act(i, to, target)?; false } catch { Illegal { .. } => true }
+}
+
+test "an aimed shot ignores half cover but not full cover" {
+    let m = drawn(.Rout, "...f....\n........\n...v....")?
+    let bow = m.add(T_BOW, 0, 0, 0, 0)
+    let wood = m.add(T_FOOT, 1, 3, 0, 0)
+    let low = m.add(T_BOW, 0, 0, 2, 0)
+    let trench = m.add(T_FOOT, 1, 3, 2, 0)
+    assert m.damage(bow, at(0, 0), Swing {}, wood) == 37 && m.damage(low, at(0, 2), Swing {}, trench) == 27
+    m.gift(T_BOW, AIM)
+    assert m.damage(bow, at(0, 0), Swing {}, wood) == 50 && m.damage(low, at(0, 2), Swing {}, trench) == 27
+}
+
+test "a bulwark shelters the friends beside it from ranged attacks, not itself, and not from blows" {
+    let m = drawn(.Rout, "........\n........\n........")?
+    m.gift(T_WALL, BULWARK)
+    let bow = m.add(T_BOW, 0, 1, 0, 0)
+    let near = m.add(T_FOOT, 1, 4, 0, 0)
+    let wall = m.add(T_WALL, 1, 4, 1, 0)
+    let foot = m.add(T_FOOT, 0, 3, 0, 0)
+    // The footman beside the target adds a tenth.
+    assert m.damage(bow, at(1, 0), Swing {}, near) == 44 && m.damage(foot, at(3, 0), Swing {}, near) == 50
+    // The footman stands at a corner of the bulwark, which counts as beside it.
+    assert m.damage(bow, at(1, 1), Swing {}, wall) == 55
+}
+
+test "climbers and foresters walk freely where others are slow" {
+    let m = drawn(.Rout, ".^r#h...\n.fhTT...")?
+    let a = m.add(T_FOOT, 0, 0, 0, 0)
+    let b = m.add(T_WALL, 0, 0, 1, 0)
+    m.gift(T_FOOT, CLIMB)
+    m.gift(T_WALL, FORESTWALK)
+    let r = m.reach(a, m.known_to(0))
+    for x in 1..5i32 { assert r.cost[m.board.cell(at(x, 0))] == x }
+    assert !m.can_stop(a, m.known_to(0), at(3, 0)) && m.can_stop(a, m.known_to(0), at(1, 0))
+    let q = m.reach(b, m.known_to(0))
+    for x in 1..5i32 { assert q.cost[m.board.cell(at(x, 1))] == x }
+}
+
+test "frenzy grows with each one who falls, and a leader helps himself and those within three tiles" {
+    let m = drawn(.Rout, ".........\n.........")?
+    let a = m.add(T_FOOT, 0, 3, 0, 0)
+    let foe = m.add(T_WALL, 1, 4, 0, 0)
+    m.gift(T_WALL, 0)
+    m.gift(T_FOOT, FRENZY)
+    assert m.damage(a, at(3, 0), Swing {}, foe) == 50
+    m.squads[a].hp = 60
+    assert m.damage(a, at(3, 0), Swing {}, foe) == 36
+    m.squads[a].hp = 1
+    assert m.damage(a, at(3, 0), Swing {}, foe) == 14
+    m.squads[a].hp = 100
+    let chief = m.add(T_CHIEF, 0, 0, 0, 0)
+    assert m.damage(a, at(3, 0), Swing {}, foe) == 55 && m.damage(a, at(4, 1), Swing {}, foe) == 50 && m.damage(chief, at(3, 0), Swing {}, foe) == 60
+    m.squads[chief].hp = 0
+    assert m.damage(a, at(3, 0), Swing {}, foe) == 50
+}
+
+test "nobody holds the nimble" {
+    let m = drawn(.Rout, "........\n........")?
+    let a = m.add(T_FOOT, 0, 2, 0, 0)
+    let _ = m.add(T_WALL, 1, 3, 1, 0)
+    assert m.reach(a, m.known_to(0)).cost[m.board.cell(at(5, 0))] < 0
+    m.gift(T_FOOT, NIMBLE)
+    m.act(a, at(5, 0), .None)?
+    assert m.squads[a].at == at(5, 0)
+}
+
+test "whoever regrows heals after a round without a hit" {
+    let m = drawn(.Base, "............\n............")?
+    m.gift(T_WALL, REGROW)
+    let a = m.add(T_WALL, 1, 6, 0, 0)
+    let b = m.add(T_WALL, 1, 9, 1, 0)
+    let foe = m.add(T_FOOT, 0, 5, 0, 0)
+    m.squads[a].hp = 80
+    m.squads[b].hp = 80
+    m.plays(foe, at(5, 0), .Some(.Squad(a)))?
+    let hp = m.squads[a].hp
+    m.idle_round()?
+    assert m.squads[a].hp == hp && m.squads[b].hp == 92
+}
+
+test "sappers do full damage to structures, and no more than others to whoever is inside" {
+    let m = drawn(.Rout, "....#...\n........\n....2...\n........")?
+    let a = m.add(T_FOOT, 0, 4, 3, 0)
+    let foe = m.add(T_WALL, 1, 4, 2, 0)
+    m.gift(T_WALL, 0)
+    assert m.wreck(a) == 5 && m.damage(a, at(4, 3), Swing {}, foe) == 37
+    m.gift(T_FOOT, SAPPER)
+    assert m.wreck(a) == 50 && m.damage(a, at(4, 3), Swing {}, foe) == 37
+    m.jump(a, at(3, 0))
+    m.act(a, at(3, 0), .Some(.Tile(at(4, 0))))?
+    assert m.board.tile(4, 0).hp == 50
+}
+
+test "nobody strikes back at a skirmisher, and a splash hits all eight tiles around for two fifths" {
+    let m = drawn(.Rout, ".......\n.......\n.......")?
+    let h = m.add(T_HUSSAR, 0, 3, 1, 0)
+    let mid = m.add(T_FOOT, 1, 4, 1, 0)
+    m.plays(h, at(3, 1), .Some(.Squad(mid)))?
+    assert m.squads[h].hp == 100 && m.squads[mid].hp < 60
+    let up = m.add(T_FOOT, 1, 4, 0, 0)
+    let own = m.add(T_FOOT, 0, 4, 2, 0)
+    let corner = m.add(T_FOOT, 1, 5, 0, 0)
+    let far = m.add(T_FOOT, 1, 2, 0, 0)
+    let pot = m.add(T_POT, 0, 6, 1, 0)
+    // What is told before it: everyone beside the target, friends too, and what they then lose.
+    let told = m.foresee_splash(pot, at(6, 1), mid, 0)
+    assert [o.squad for o in told] == [h, up, own, corner]
+    m.plays(pot, at(6, 1), .Some(.Squad(mid)))?
+    for i in [up, own, corner] { assert m.squads[i].hp >= 100 - 28 && m.squads[i].hp <= 100 - 18 }
+    for o in told { assert o.hurt.0 >= 18 && o.hurt.1 <= 28 && 100 - m.squads[o.squad].hp >= o.hurt.0 && 100 - m.squads[o.squad].hp <= o.hurt.1 }
+    assert m.squads[far].hp == 100
+}
+
+test "whoever is steady takes less until it moves or is moved" {
+    let m = drawn(.Base, "..........\n..........")?
+    m.gift(T_FOOT, STEADY)
+    let a = m.add(T_FOOT, 0, 3, 0, 0)
+    let foe = m.add(T_TIDE, 1, 4, 0, 0)
+    assert m.damage(foe, at(4, 0), Swing {}, a) == 40
+    m.plays(a, at(3, 1), .None)?
+    assert m.damage(foe, at(4, 1), Swing {}, a) == 50
+    // It is steady again from its next go on, if it stays then.
+    m.idle_round()?
+    assert m.damage(foe, at(4, 1), Swing {}, a) == 50
+    m.rests(a)
+    assert m.damage(foe, at(4, 1), Swing {}, a) == 40
+    m.plays(foe, at(4, 1), .Some(.Skill(at(3, 1))))?
+    assert m.squads[a].at == at(1, 1) && m.damage(foe, at(2, 1), Swing {}, a) == 50
+}
+
+test "a swarm gets twice as much from each friend beside its target" {
+    let m = drawn(.Rout, ".....\n.....\n.....")?
+    let a = m.add(T_FOOT, 0, 1, 1, 0)
+    let foe = m.add(T_WALL, 1, 2, 1, 0)
+    m.gift(T_WALL, 0)
+    m.gift(T_FOOT, SWARM)
+    assert m.damage(a, at(1, 1), Swing {}, foe) == 50
+    let _ = m.add(T_BOW, 0, 2, 0, 0)
+    assert m.damage(a, at(1, 1), Swing {}, foe) == 60
+    let _ = m.add(T_BOW, 0, 2, 2, 0)
+    assert m.damage(a, at(1, 1), Swing {}, foe) == 70
+}
+
+test "thorns give a fifth back to whoever strikes by hand, for each of two blows too, and nothing to archers" {
+    let m = drawn(.Base, "........\n........")?
+    // Without an answer of its own, so only the thorns hurt.
+    m.stats[T_HOG].damage = 0
+    m.stats[T_HOG].health = 100
+    m.stats[T_HOG].hp = 500
+    m.stats[T_HOG].attack = SIEGE
+    let a = m.add(T_FOOT, 0, 3, 0, 0)
+    let hog = m.add(T_HOG, 1, 4, 0, 0)
+    m.plays(a, at(3, 0), .Some(.Squad(hog)))?
+    assert m.squads[a].hp == 100 - (500 - m.squads[hog].hp) / 5
+    let bow = m.add(T_BOW, 0, 4, 1, 0)
+    m.jump(bow, at(6, 0))
+    m.plays(bow, at(6, 0), .Some(.Squad(hog)))?
+    assert m.squads[bow].hp == 100
+    m.teach(T_WALL, FLURRY)
+    let twice = m.add(T_WALL, 0, 4, 1, 0)
+    m.events.clear()
+    m.plays(twice, at(4, 1), .Some(.Skill(at(4, 0))))?
+    let (hit, back) = (0i32, 0i32)
+    for e in m.events { if e is .Hit { squad, damage, .. } { if squad == hog { hit += damage } else { back += damage } } }
+    assert hit > 80 && back >= hit / 5 - 1
+}
+
+test "chill slows whoever it strikes back at" {
+    let m = drawn(.Base, "........")?
+    let snake = m.add(T_SNAKE, 1, 4, 0, 0)
+    let a = m.add(T_FOOT, 0, 3, 0, 0)
+    m.act(a, at(3, 0), .Some(.Squad(snake)))?
+    assert m.squads[a].has(SLOWED) && m.squads[a].has(POISONED)
+}
+
+test "a mender upstairs heals the friend in the next room and nobody outside" {
+    let m = drawn(.Base, "........\n..22....\n........")?
+    let nurse = m.add(T_NURSE, 0, 2, 1, 1)
+    let near = m.add(T_FOOT, 0, 3, 1, 1)
+    let below = m.add(T_FOOT, 0, 3, 1, 0)
+    let out = m.add(T_FOOT, 0, 2, 2, 0)
+    let _ = m.add(T_FOOT, 1, 7, 0, 0)
+    for i in [near, below, out] { m.squads[i].hp = 50 }
+    m.end_turn()
+    m.end_turn()
+    assert m.squads[near].hp == 62 && m.squads[below].hp == 50 && m.squads[out].hp == 50 && m.squads[nurse].hp == 100
+}
+
+test "whoever broke a wall doesn't keep overwatch" {
+    let m = drawn(.Base, "p.........")?
+    let g = m.add(T_GUARD, 0, 2, 0, 0)
+    let foe = m.add(T_FOOT, 1, 9, 0, 0)
+    m.act(g, at(2, 0), .Some(.Tile(at(0, 0))))?
+    m.end_turn()
+    m.act(foe, at(5, 0), .None)?
+    assert m.squads[foe].hp == 100
+}
+
+test "a hex takes armour and shield until the end of the next turn" {
+    let m = drawn(.Base, "..........\n..........")?
+    m.teach(T_WITCH, HEX)
+    let w = m.add(T_WITCH, 0, 0, 0, 0)
+    let foot = m.add(T_FOOT, 0, 3, 0, 0)
+    let bow = m.add(T_BOW, 0, 1, 1, 0)
+    let plate = m.add(T_PLATE, 1, 4, 0, 0)
+    let far = m.add(T_PLATE, 1, 5, 0, 0)
+    let ward = m.add(T_WARD, 1, 9, 1, 0)
+    assert m.damage(foot, at(3, 0), Swing {}, plate) == 30
+    assert m.refuses(w, at(0, 0), .Some(.Skill(at(5, 0)))) && m.squads[far].hp == 100
+    m.act(w, at(0, 0), .Some(.Skill(at(4, 0))))?
+    assert m.damage(foot, at(3, 0), Swing {}, plate) == 50 && m.damage(bow, at(1, 1), Swing {}, plate) == 55
+    m.end_turn()
+    assert m.squads[plate].has(SUNDERED)
+    m.end_turn()
+    assert !m.squads[plate].has(SUNDERED)
+    m.mark(ward, SUNDERED)
+    m.hurt(foot, ward, 10)
+    assert m.squads[ward].hp == 90 && m.squads[ward].shield == 25
+}
+
+test "smoke hides the squad and the friends beside it until their next go, but not from close by" {
+    let m = drawn(.Base, "............\n............")?
+    m.teach(T_WALL, SMOKE)
+    let a = m.add(T_WALL, 0, 3, 0, 0)
+    let near = m.add(T_FOOT, 0, 4, 0, 0)
+    let far = m.add(T_FOOT, 0, 5, 0, 0)
+    let foe = m.add(T_FOOT, 1, 8, 0, 0)
+    // Even one the enemy knows of because it struck him.
+    m.betray(near, m.side(foe))
+    m.plays(a, at(3, 0), .Some(.Skill(at(3, 0))))?
+    assert !m.sees(1, a) && !m.sees(1, near) && m.sees(1, far)
+    m.jump(foe, at(6, 0))
+    assert m.sees(1, near) && !m.sees(1, a)
+    m.jump(foe, at(8, 0))
+    // Until each of them has its next go.
+    m.rests(near)
+    assert !m.sees(1, a) && m.sees(1, near)
+    m.idle_round()?
+    m.rests(a)
+    assert m.sees(1, a) && m.sees(1, near)
+}
+
+test "whoever fortifies has a low wall beside it and takes less until its next go" {
+    let m = drawn(.Base, "..f.......\n..........")?
+    m.teach(T_FOOT, FORTIFY)
+    let a = m.add(T_FOOT, 0, 2, 1, 0)
+    let foe = m.add(T_WALL, 1, 3, 1, 0)
+    let whole = m.damage(foe, at(3, 1), Swing {}, a)
+    for s in [at(3, 1), at(2, 1), at(2, 0), at(4, 1)] { assert m.refuses(a, at(2, 1), .Some(.Skill(s))) }
+    m.plays(a, at(2, 1), .Some(.Skill(at(1, 1))))?
+    assert m.board.tile(1, 1).ground is .LowWall && m.damage(foe, at(3, 1), Swing {}, a) == whole * 80 / 100
+    m.idle_round()?
+    assert m.damage(foe, at(3, 1), Swing {}, a) == whole * 80 / 100
+    m.rests(a)
+    assert m.damage(foe, at(3, 1), Swing {}, a) == whole && m.board.tile(1, 1).ground is .LowWall
+}
+
+test "nobody raises a wall outside from the upper floor of a house or through its side" {
+    let m = drawn(.Base, "........\n..22....\n........")?
+    m.teach(T_FOOT, FORTIFY)
+    let up = m.add(T_FOOT, 0, 2, 1, 1)
+    let down = m.add(T_FOOT, 0, 3, 1, 0)
+    assert m.refuses(up, m.squads[up].at, .Some(.Skill(at(2, 0))))
+    assert m.refuses(down, at(3, 1), .Some(.Skill(at(4, 1)))) && !m.refuses(down, at(3, 1), .Some(.Skill(at(3, 0))))
+}
+
+test "a deadeye finds the gaps, and a flurry strikes twice and is struck back once" {
+    let m = drawn(.Base, "..w......\n.........")?
+    m.teach(T_BOW, DEADEYE)
+    let bow = m.add(T_BOW, 0, 0, 0, 0)
+    let plate = m.add(T_PLATE, 1, 3, 0, 0)
+    m.plays(bow, at(0, 0), .Some(.Skill(at(3, 0))))?
+    // 15 a blow, of which the shield, that is neither armour nor cover, stops 40%.
+    assert 100 - m.squads[plate].hp >= 40 && 100 - m.squads[plate].hp <= 50
+    m.teach(T_FOOT, FLURRY)
+    let a = m.add(T_FOOT, 0, 6, 1, 0)
+    let foe = m.add(T_OGRE, 1, 7, 1, 0)
+    m.stats[T_OGRE].health = 500
+    m.stats[T_OGRE].hp = 500
+    m.squads[foe].hp = 500
+    m.events.clear()
+    m.plays(a, at(6, 1), .Some(.Skill(at(7, 1))))?
+    assert m.hits() == [foe, foe, a] && 500 - m.squads[foe].hp >= 60 && 500 - m.squads[foe].hp <= 80
+}
+
+test "a rally helps friends within two tiles through their next go, and its own answer to nobody" {
+    let m = drawn(.Base, "..........")?
+    let horn = m.add(T_HORN, 0, 0, 0, 0)
+    let near = m.add(T_FOOT, 0, 2, 0, 0)
+    let far = m.add(T_FOOT, 0, 3, 0, 0)
+    let foe = m.add(T_WARD, 1, 5, 0, 0)
+    m.plays(horn, at(0, 0), .Some(.Skill(at(0, 0))))?
+    assert m.damage(near, at(4, 0), Swing {}, foe) == 62 && m.damage(far, at(4, 0), Swing {}, foe) == 50
+    // Through its next go, in this round or the next.
+    m.idle_round()?
+    assert m.damage(near, at(4, 0), Swing {}, foe) == 50
+}
+
+test "a move that is taken back takes nothing away: steady again, still in smoke and rallied" {
+    let m = drawn(.Base, "......\n......")?
+    m.gift(T_FOOT, STEADY)
+    let a = m.add(T_FOOT, 0, 2, 0, 0)
+    // A friend who has seen all there is, and an enemy who is not a person.
+    let _ = m.add(T_FOOT, 0, 2, 1, 0)
+    let _ = m.add(T_FOOT, 1, 5, 1, 0)
+    m.squads[a].effects = VEILED | ROUSED
+    m.act(a, at(1, 0), .None)?
+    assert m.squads[a].has(MOVED) && m.takes_back(0) == .Some(a)
+    m.follow(.TakeBack)?
+    assert m.squads[a].at == at(2, 0) && !m.squads[a].has(MOVED) && m.squads[a].has(VEILED) && m.squads[a].has(ROUSED)
+}
+
+test "every skill of the game does the same for a guest as for the host, whoever follows the orders" {
+    provide { std.sys.Host } {
+        let units = parse_units(std.sys.Fs.read_text("data/units.txt")?)?
+        let book = Book { units: move units, matchups: parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+        let board = parse_board("t", "points: 1\nstart: 0 0 5 8 0 3\nstart: 9 0 5 8 13 4\nmap:\n......f.......\n....w....g....\n..............\n.....222......\n..............\n....r....w....\n......-.......\n..............")?
+        let used: Vec<i32> = Vec.filled(SKILLS.len(), 0)
+        for k in 1..SKILLS.len() {
+            // Everyone who has the skill, and some to use it on.
+            let mine = [u for u in 0..book.units.len() if book.units[u].stats.skill == k]
+            mine.truncate(3)
+            for id in ["tin-soldiers", "windup-knights", "guild-master", "footmen"] { mine.push(book.find(id) ?? 0) }
+            let setup = Setup { goal: .Base, armies: [mine.clone(), mine], teams: [0, 1], seed: k }
+            let m = Match.new(board, book, setup)
+            let again = m.clone()
+            let blank = m.clone()
+            let bots = [Bot.new(m, k, .Normal), Bot.new(m, k + 1, .Normal)]
+            while !m.over && m.round < 7 {
+                let n = m.orders.len()
+                let team = m.players[m.turn].team
+                // Matches are short since a diagonal is one step. A skill the computer used first would rest to the end.
+                if used[k] == 0 {
+                    for i in 0..m.squads.len() {
+                        if m.squads[i].owner == m.turn && m.stats[m.squads[i].kind].skill == k {
+                            m.squads[i].wait = 0
+                            again.squads[i].wait = 0
+                        }
+                    }
+                }
+                let guest = sent(m, blank, team, board)?
+                // Computer players rarely use some skills. So the first place that will do gets it, if the guest's game agrees.
+                let known = m.known_to(team)
+                let done = false
+                for i in 0..m.squads.len() {
+                    let q = m.squads[i]
+                    if done || q.owner != m.turn || !m.can_act(i) || m.stats[q.kind].skill != k { continue }
+                    for c in 0..board.cells() {
+                        if done { break }
+                        let at = board.spot(c)
+                        let can = m.can_attack(i, q.at, .Skill(at), known)
+                        assert can == guest.can_attack(i, q.at, .Skill(at), guest.known_to(team))
+                        if can {
+                            m.plays(i, q.at, .Some(.Skill(at)))?
+                            used[k] += 1
+                            done = true
+                        }
+                    }
+                }
+                let p = m.turn
+                while !m.over && m.turn == p { bots[p].play(mut m)? }
+                for o in m.orders.slice(n, m.orders.len()) { again.follow(o)? }
+                for t in 0..2u64 { assert std.json.encode(again.view_for(t, board)) == std.json.encode(m.view_for(t, board)) }
+            }
+        }
+        let never = [SKILLS[k].name.clone() for k in 1..SKILLS.len() if used[k] == 0]
+        assert std.text.join(never, " ") == ""
+    }
+}
+
+test "a shieldwall and a steady squad are said to be at work when they are, as far as one knows" {
+    let m = drawn(.Base, "......\n......")?
+    m.gift(T_FOOT, STEADY)
+    m.gift(T_WARD, SHIELDWALL)
+    let a = m.add(T_FOOT, 0, 0, 0, 0)
+    let wall = m.add(T_WARD, 0, 2, 0, 0)
+    let all: Vec<bool> = [true, true]
+    assert m.at_work(a, STEADY, all) && !m.at_work(wall, SHIELDWALL, all)
+    m.act(a, at(1, 0), .None)?
+    assert !m.at_work(a, STEADY, all) && m.at_work(wall, SHIELDWALL, all)
+    // A friend beside it whom the player doesn't know of must not show.
+    assert !m.at_work(wall, SHIELDWALL, [false, true])
+}
+
+/// Whether using a skill does what was foreseen, and nothing to anybody else. `luck` is the luck it really has.
+fn Match.comes_true(m: Match, i: u64, at: Spot, luck: u64) -> bool fails { Illegal } {
+    let ahead = m.foresee_skill(i, m.squads[i].at, at, 0)
+    let then = m.clone()
+    then.rng = std.rand.seeded(luck)
+    then.events.clear()
+    then.act(i, m.squads[i].at, .Some(.Skill(at)))?
+    // The last go of a round wakes everybody: that is not the skill's doing.
+    if then.round != m.round { return true }
+    for j in 0..m.squads.len() {
+        let (a, b) = (m.squads[j], then.squads[j])
+        let (hurt, healed): (i32, i32) = (0, 0)
+        for e in then.events {
+            if e is .Hit { squad, damage, soaked, .. } && squad == j { hurt += damage + soaked }
+            if e is .Healed { squad, amount, .. } && squad == j { healed += amount }
+        }
+        let news = b.effects & ~a.effects & TOUCHES
+        let o = ahead.find({ o => o.squad == j }) ?? Omen { squad: j, hurt: (0, 0), healed: (0, 0) }
+        if hurt < o.hurt.0 || hurt > o.hurt.1 || healed < o.healed.0 || healed > o.healed.1 { return false }
+        if b.hp == 0 { continue }
+        if news & ~o.effects != 0 || (b.at != a.at || a.hp == 0) && o.to != .Some(b.at) || o.to is .Some(s) && s != b.at { return false }
+        if (a.hp > 0 && a.acted() && !b.acted()) != o.wakes || (a.hp == 0) != o.rises { return false }
+        if !b.has(SUNDERED) && std.num.max(b.barrier - a.barrier, 0) > o.barrier { return false }
+    }
+    true
+}
+
+// In four parts, which run side by side: together they take half a minute.
+test "every skill does what the player was shown before, from upstairs too, and nobody hidden is shown: 1 to 5" { provide { std.sys.Host } { skills_come_true(1, 6)? } }
+test "every skill does what the player was shown before, from upstairs too, and nobody hidden is shown: 6 to 10" { provide { std.sys.Host } { skills_come_true(6, 11)? } }
+test "every skill does what the player was shown before, from upstairs too, and nobody hidden is shown: 11 to 15" { provide { std.sys.Host } { skills_come_true(11, 16)? } }
+test "every skill does what the player was shown before, from upstairs too, and nobody hidden is shown: 16 to 20" { provide { std.sys.Host } { skills_come_true(16, SKILLS.len())? } }
+
+fn skills_come_true(first: u64, end: u64) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad, BadData, Illegal } {
+    let units = parse_units(std.sys.Fs.read_text("data/units.txt")?)?
+    let book = Book { units: move units, matchups: parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+    let board = parse_board("t", "points: 1\nstart: 0 0 5 8 0 3\nstart: 9 0 5 8 13 4\nmap:\n......f.......\n....w..p.g....\n..............\n.....222......\n..............\n....r....w....\n......-..p....\n..............")?
+    let tried: Vec<i32> = Vec.filled(SKILLS.len(), 0)
+    let upstairs: i32 = 0
+    for k in first..end {
+        let mine = [u for u in 0..book.units.len() if book.units[u].stats.skill == k]
+        mine.truncate(3)
+        // One that bursts, one with thorns and one that can't be shaken are among those it is used on.
+        for bit in [BURST, THORNS, CLOCKWORK] { mine.push(book.units.find_index({ u => u.stats.has(bit) }) ?? 0) }
+        let m = Match.new(board, book, Setup { goal: .Base, armies: [mine.clone(), mine], teams: [0, 1], seed: k })
+        let blank = m.clone()
+        let bots = [Bot.new(m, k, .Normal), Bot.new(m, k + 1, .Normal)]
+        while !m.over && m.round < 8 {
+            let team = m.players[m.turn].team
+            let guest = sent(m, blank, team, board)?
+            let known = m.known_to(team)
+            for i in 0..m.squads.len() {
+                if m.squads[i].owner != m.turn || !m.can_act(i) || m.stats[m.squads[i].kind].skill != k { continue }
+                for high in [false, true] {
+                    let n = m.clone()
+                    let up = Spot { x: 6, y: 3, floor: 1 }
+                    if high {
+                        if m.squad_at(up) is .Some(_) || !m.stands(m.stats[m.squads[i].kind], up) { continue }
+                        n.jump(i, up)
+                        n.relook(team)
+                    }
+                    if k == WIND { for j in 0..n.squads.len() { if j != i { n.squads[j].struck = true } } }
+                    // Matches are short since a diagonal is one step. A skill the computer used first would rest to the end.
+                    if tried[k] == 0 { n.squads[i].wait = 0 }
+                    for c in 0..board.cells() {
+                        let at = board.spot(c)
+                        // A skill for the ground reaches twice the tiles since a diagonal counts as one. Every second one will do.
+                        if SKILLS[k].aim is .Ground && (at.x + at.y) % 2 == 1 { continue }
+                        if !n.can_attack(i, n.squads[i].at, .Skill(at), n.known_to(team)) { continue }
+                        tried[k] += 1
+                        if high { upstairs += 1 }
+                        assert n.comes_true(i, at, c + m.round.to_u64())?
+                        if !high { for o in guest.foresee_skill(i, m.squads[i].at, at, 0) { assert known[o.squad] || m.team_of(o.squad) == team } }
+                    }
+                }
+            }
+            let p = m.turn
+            while !m.over && m.turn == p { bots[p].play(mut m)? }
+        }
+    }
+    assert std.text.join([SKILLS[k].name.clone() for k in first..end if tried[k] == 0], " ") == "" && upstairs > 25
+}
+
+test "an attack on powder or a house foresees whom it hurts, as it then happens" {
+    let m = drawn(.Rout, "..........\n....pp....\n.......22.\n.......22.")?
+    let bow = m.add(T_BOW, 0, 1, 1, 0)
+    let own = m.add(T_FOOT, 0, 3, 0, 0)
+    let twice = m.add(T_FOOT, 1, 4, 0, 0)
+    let up = m.add(T_FOOT, 1, 7, 2, 1)
+    let _ = m.add(T_FOOT, 1, 1, 3, 0)
+    let omens = m.foresee_wreck(bow, at(1, 1), at(4, 1), 0)
+    assert [(o.squad, o.hurt.0, o.hurt.1) for o in omens] == [(own, POWDER_DAMAGE, POWDER_DAMAGE), (twice, 2 * POWDER_DAMAGE, 2 * POWDER_DAMAGE)]
+    let then = m.clone()
+    then.act(bow, at(1, 1), .Some(.Tile(at(4, 1))))?
+    for o in omens { assert then.squads[o.squad].hp == m.squads[o.squad].hp - o.hurt.0 }
+    // A house that stands firm hurts nobody. One that loses its floor drops them.
+    let foot = m.add(T_FOOT, 0, 6, 2, 0)
+    assert m.foresee_wreck(foot, at(6, 2), at(7, 2), 0).is_empty()
+    for x in 7..9i32 { for y in 2..4i32 { let t = m.board.tile_index(x, y); m.board.tiles[t].hp = m.board.whole(7, 2).floor_hp() + 1 } }
+    let falls = m.foresee_wreck(foot, at(6, 2), at(7, 2), 0)
+    assert falls.len() == 1 && falls[0].squad == up && falls[0].hurt == (FALL_DAMAGE, FALL_DAMAGE) && falls[0].to is .Some(_)
+}
+
+test "a skill that would change nothing foresees nobody: shaken already, hexed, or nobody near" {
+    let m = drawn(.Base, "..........")?
+    let drum = m.add(T_DRUM, 0, 0, 0, 0)
+    let near = m.add(T_FOOT, 1, 2, 0, 0)
+    assert [o.squad for o in m.foresee_skill(drum, at(0, 0), at(0, 0), 0)] == [near]
+    m.squads[near].effects = COWED
+    assert m.foresee_skill(drum, at(0, 0), at(0, 0), 0).is_empty()
+    let clerk = m.add(T_CLERK, 0, 1, 0, 0)
+    assert m.foresee_skill(clerk, at(1, 0), at(0, 0), 0)[0].barrier == 30
+    // One barrier at a time.
+    m.squads[drum].barrier = 30
+    assert m.foresee_skill(clerk, at(1, 0), at(0, 0), 0).is_empty()
+}
+
+/// A match between two people.
+fn duel(picture: str) -> Match fails { BadData } {
+    let m = drawn(.Base, picture)?
+    m.people = 3
+    m
+}
+
+test "a skill that would do nothing is refused, stays ready and costs no attack" {
+    let m = drawn(.Base, "............\n............")?
+    let horn = m.add(T_HORN, 0, 0, 0, 0)
+    let drum = m.add(T_DRUM, 0, 1, 0, 0)
+    let witch = m.add(T_WITCH, 0, 0, 1, 0)
+    let near = m.add(T_FOOT, 0, 2, 0, 0)
+    let foe = m.add(T_FOOT, 1, 4, 1, 0)
+    let tin = m.add(T_TIN, 1, 3, 0, 0)
+    // Friends who are roused already have nothing from a rally. One who has had its go keeps it for the next.
+    for j in [drum, witch] { m.squads[j].effects = ROUSED }
+    m.squads[near].done = true
+    assert !m.refuses(horn, at(0, 0), .Some(.Skill(at(0, 0))))
+    m.squads[near].effects = ROUSED
+    assert m.refuses(horn, at(0, 0), .Some(.Skill(at(0, 0))))
+    for j in [drum, witch] { m.squads[j].effects = 0 }
+    // Nobody to shake: too far, a machine, or shaken already.
+    m.squads[drum].struck = false
+    assert m.refuses(drum, at(1, 0), .Some(.Skill(at(1, 0))))
+    m.jump(foe, at(2, 1))
+    assert !m.refuses(drum, at(1, 0), .Some(.Skill(at(1, 0))))
+    m.mark(foe, COWED)
+    assert m.refuses(drum, at(1, 0), .Some(.Skill(at(1, 0))))
+    m.squads[witch].struck = false
+    assert !m.refuses(witch, at(0, 1), .Some(.Skill(at(2, 1))))
+    m.squads[foe].effects = SNARED
+    assert m.refuses(witch, at(0, 1), .Some(.Skill(at(2, 1))))
+    m.teach(T_WITCH, HEX)
+    m.squads[foe].effects = 0
+    assert !m.refuses(witch, at(0, 1), .Some(.Skill(at(2, 1))))
+    m.mark(foe, SUNDERED)
+    assert m.refuses(witch, at(0, 1), .Some(.Skill(at(2, 1)))) && m.squads[tin].hp == 100
+    assert try { m.plays(witch, at(0, 1), .Some(.Skill(at(2, 1))))?; false } catch { Illegal { .. } => true }
+    assert m.squads[witch].wait == 0 && !m.squads[witch].struck && m.orders.is_empty()
+}
+
+test "a refused warcry tells nothing about somebody hidden, and neither does one that is not refused" {
+    let m = drawn(.Base, "........\n..22....\n........")?
+    let blank = m.clone()
+    let drum = m.add(T_DRUM, 0, 1, 1, 0)
+    // In a house behind its solid side: beside the drummers, but they don't see him.
+    let hidden = m.add(T_FOOT, 1, 2, 1, 0)
+    m.squads[hidden].effects = VEILED
+    assert !m.sees(0, hidden) && m.squads[hidden].at.steps_to(at(1, 1)) <= 2
+    let guest = sent(m, blank, 0, blank.board)?
+    let empty = m.clone()
+    empty.squads[hidden].hp = 0
+    empty.set_at(empty.squads[hidden].at, -1)
+    let why: Vec<str> = []
+    for g in [m.clone(), guest, empty] {
+        let then = g.clone()
+        why.push(try { then.act(drum, at(1, 1), .Some(.Skill(at(1, 1))))?; "" } catch { Illegal { why } => why.clone() })
+    }
+    assert !why[0].is_empty() && why[0] == why[1] && why[0] == why[2]
+    // With one he knows of it works, for host and guest, and reaches the hidden one too.
+    let foe = m.add(T_FOOT, 1, 1, 0, 0)
+    assert m.can_use(drum, at(1, 1), at(1, 1), m.known_to(0))
+    let two = sent(m, blank, 0, blank.board)?
+    assert two.can_use(drum, at(1, 1), at(1, 1), two.known_to(0))
+    assert [o.squad for o in two.foresee_skill(drum, at(1, 1), at(1, 1), 0)] == [foe]
+    m.act(drum, at(1, 1), .Some(.Skill(at(1, 1))))?
+    assert m.squads[hidden].has(COWED) && m.squads[foe].has(COWED)
+}
+
+test "a barrier stays until it is used up, and another only fills it up" {
+    let m = drawn(.Base, "........")?
+    let clerk = m.add(T_CLERK, 0, 0, 0, 0)
+    let a = m.add(T_FOOT, 0, 1, 0, 0)
+    let foe = m.add(T_FOOT, 1, 2, 0, 0)
+    m.act(clerk, at(0, 0), .Some(.Skill(at(1, 0))))?
+    m.squads[clerk].wait = 0
+    assert m.squads[a].barrier == 30 && m.refuses(clerk, at(0, 0), .Some(.Skill(at(1, 0))))
+    // What is left of one is filled up, and no more.
+    m.squads[a].barrier = 12
+    assert m.foresee_skill(clerk, at(0, 0), at(1, 0), 0)[0].barrier == 18
+    m.squads[a].barrier = 30
+    m.rests(a)
+    m.hand(0)
+    assert m.squads[a].barrier == 30
+    m.plays(foe, at(2, 0), .Some(.Squad(a)))?
+    assert m.squads[a].hp > 70 && m.squads[a].barrier == 0
+}
+
+test "computer players with skills that would do nothing play on" {
+    for id in [T_HORN, T_DRUM, T_CLERK, T_WITCH] {
+        for level in [Level.Easy, Level.Normal, Level.Hard] {
+            let m = drawn(.Base, "..........\n..........")?
+            for y in 0..2i32 { let _ = m.add(id, 0, 3, y, 0) }
+            // All the foes are shaken, snared and hexed already.
+            for y in 0..2i32 { let _ = m.add(T_WALL, 1, 5, y, 0) }
+            for j in 0..4u64 { m.squads[j].effects = COWED | SNARED | SUNDERED | ROUSED }
+            let bot = Bot.new(m, 7, level)
+            let n: i32 = 0
+            while !m.over && m.turn == 0 && n < 20 { bot.play(mut m)?; n += 1 }
+            assert m.over || m.turn == 1
+        }
+    }
+}
+
+test "whoever swoops ends its move with its attack, also if it strikes first, and at a wall" {
+    let m = drawn(.Base, "..........\n.....p....")?
+    let hawk = m.add(T_HAWK, 0, 3, 0, 0)
+    let foe = m.add(T_WALL, 1, 4, 0, 0)
+    let _ = m.add(T_FOOT, 1, 9, 1, 0)
+    m.stats[T_WALL].damage = 0
+    m.plays(hawk, at(3, 0), .Some(.Squad(foe)))?
+    assert m.squads[hawk].at == at(3, 0) && m.squads[hawk].done
+    assert try { m.plays(hawk, at(0, 0), .None)?; false } catch { Illegal { .. } => true }
+    // It moves again in the next round, and there it may walk first and come back.
+    m.idle_round()?
+    m.jump(hawk, at(0, 0))
+    m.plays(hawk, at(3, 0), .Some(.Squad(foe)))?
+    assert m.squads[hawk].at == at(1, 0) && m.squads[hawk].done
+    m.idle_round()?
+    m.plays(hawk, at(4, 1), .Some(.Tile(at(5, 1))))?
+    assert m.squads[hawk].at == at(4, 1) && m.squads[hawk].done
+}
+
+test "what reaches everyone beside a place stops at the walls and floors of a house" {
+    let m = drawn(.Base, ".......\n..22...\n.......")?
+    // The house is two wide. Its door and windows are in front and behind, its sides are solid.
+    let up = m.add(T_IMP, 0, 3, 1, 1)
+    let room = m.add(T_FOOT, 1, 2, 1, 1)
+    let street = m.add(T_FOOT, 1, 4, 1, 0)
+    let below = m.add(T_FOOT, 1, 3, 2, 0)
+    m.hurt(street, up, 1000)
+    assert m.squads[room].hp == 75 && m.squads[street].hp == 100 && m.squads[below].hp == 100
+    // On the ground it gets out through a window or the door, but not through the side.
+    let down = m.add(T_IMP, 0, 3, 1, 0)
+    m.hurt(street, down, 1000)
+    assert m.squads[street].hp == 100 && (m.squads[below].hp == 75) == m.board.next_to(at(3, 1), at(3, 2))
+    // Healing goes the same ways.
+    let n = drawn(.Base, ".......\n..22...\n.......")?
+    let _ = n.add(T_NURSE, 0, 3, 1, 0)
+    let _ = n.add(T_FOOT, 1, 6, 0, 0)
+    let mate = n.add(T_FOOT, 0, 2, 1, 0)
+    let out = n.add(T_FOOT, 0, 4, 1, 0)
+    for j in [mate, out] { n.squads[j].hp = 50 }
+    n.end_turn()
+    n.end_turn()
+    assert n.squads[mate].hp == 62 && n.squads[out].hp == 50
+}
+
+test "whoever is brought to a squad upstairs comes to the same floor, and nobody falls out of the house" {
+    let m = drawn(.Base, ".......\n..22...\n.......")?
+    let porter = m.add(T_PORTER, 0, 2, 1, 1)
+    let friend = m.add(T_FOOT, 0, 5, 1, 0)
+    let up = Spot { x: 2, y: 1, floor: 1 }
+    let next = Spot { x: 3, y: 1, floor: 1 }
+    let digger = m.add(T_DIGGER, 0, 3, 1, 1)
+    let _ = m.add(T_FOOT, 1, 6, 2, 0)
+    // The only room is taken.
+    assert m.refuses(porter, up, .Some(.Skill(at(5, 1))))
+    m.jump(digger, at(0, 0))
+    m.plays(porter, up, .Some(.Skill(at(5, 1))))?
+    assert m.squads[friend].at == next
+    m.squads[friend].hp = 0
+    m.set_at(next, -1)
+    m.set_at(up, -1)
+    m.squads[porter].hp = 0
+    m.jump(digger, up)
+    m.plays(digger, up, .Some(.Skill(up)))?
+    assert [s.at for s in m.squads if s.hp > 0].contains(next)
+}

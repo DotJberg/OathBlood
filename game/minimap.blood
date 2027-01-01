@@ -1,0 +1,87 @@
+namespace game
+
+// The whole map in small, in the lower left corner of the board while the view shows only a part of it. A click goes
+// there. The player can fold it away.
+
+const SMALL_MAP: f32 = 190.0
+
+/// Where it is on the screen, if it isn't folded away.
+fn Battle.small_map(b: Battle, c: Camera) -> Option<raylib.Rectangle> needs { Lettering } { if b.folded { .None } else { b.map_place(c) } }
+
+/// Where it belongs, if the board doesn't fit the view whole.
+fn Battle.map_place(b: Battle, c: Camera) -> Option<raylib.Rectangle> needs { Lettering } {
+    let (bw, bh) = (b.m.board.w.to_f32(), b.m.board.h.to_f32())
+    if b.telling || bw * c.tile <= c.w + c.tile && bh * c.tile <= c.h + c.tile { return .None }
+    let scale = Lettering.sheet().scale
+    let k = SMALL_MAP * scale / std.f32.max(bw, bh)
+    // The orders have the right corner.
+    .Some(rect(14.0 * scale, c.h - (bh * k + 14.0 * scale), bw * k, bh * k))
+}
+
+/// Moves the view while the button is down on the small map. Whatever is under it gets no clicks.
+fn Battle.go_on_map(mut b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let down = raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT)
+    if !down { b.steering = false }
+    let .Some(r) = b.small_map(c) else { return }
+    if b.wheel is .Some(_) { return }
+    let p = raylib.RL.GetMousePosition()
+    if Lettering.sheet().awake && raylib.RL.IsMouseButtonPressed(raylib.MOUSE_BUTTON_LEFT) && holds(r, p.x, p.y) { b.steering = true }
+    if !b.steering { return }
+    b.x = (p.x - r.x) / r.width * b.m.board.w.to_f32()
+    b.y = (p.y - r.y) / r.height * b.m.board.h.to_f32()
+    b.glide = .None
+    b.steer()
+}
+
+fn Battle.draw_small_map(b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let .Some(r) = b.small_map(c) else { return }
+    let k = r.width / b.m.board.w.to_f32()
+    let small = Camera { x: r.x, y: r.y, tile: k, w: r.width, h: r.height }
+    let edge = 3.0 * Lettering.sheet().scale
+    paint(rect(r.x - edge, r.y - edge, r.width + 2.0 * edge, r.height + 2.0 * edge), tint(0x1a1512, 235))
+    for t in 0..b.stage.tiles.len() {
+        let (x, y) = ((t.to_i32() % b.m.board.w).to_f32(), (t.to_i32() / b.m.board.w).to_f32())
+        let hue = match b.stage.tiles[t].ground {
+            .Building => 0x6e5038
+            .Wall | .LowWall | .Rubble => 0xa39c8c
+            .Shrine => 0xf0e2b0
+            g => ground_colour(g)
+        }
+        let p = small.at(x, y)
+        paint(rect(p.x, p.y, k + 0.6, k + 0.6), rgb(shade(hue, 1.25 - 0.45 * b.fog[t])))
+    }
+    b.draw_wave_edge(small)
+    let dot = std.f32.max(0.55 * k, 2.5)
+    for i in 0..b.m.shrines.len() {
+        let s = b.m.shrines[i].at
+        let (p, r) = (small.at(s.x.to_f32() + 0.5, s.y.to_f32() + 0.5), 7.0 * Lettering.sheet().scale)
+        blob(p, r + 1.0, r + 1.0, rgb(INK))
+        snip(icon_from(I_SHRINE), around(p, r), rgb(if b.stage.shrines[i] is .Some(team) { shade(b.team_colour(team), 1.3) } else { PAPER }))
+    }
+    for a in b.stage.actors {
+        if a.clear < 0.3 || a.fighters.is_empty() { continue }
+        let p = small.at(a.x, a.y)
+        blob(p, dot + 1.0, dot + 1.0, rgb(INK))
+        blob(p, dot, dot, rgb(shade(b.hue(a.owner), 1.3)))
+    }
+    if b.m.goal is .Base | .Siege {
+        for (base, p, side) in b.bases() { if b.m.players[p].playing && (b.m.goal is .Base || base == b.m.keep()) { base_flag(small.at(base.x.to_f32() + 0.5, base.y.to_f32() + 0.5), Lettering.sheet().scale, SIDES[side]) } }
+    }
+    b.draw_lost(small, true)
+    b.draw_din(small, true)
+    b.draw_small_marks(small)
+    // What the view shows now.
+    let (left, top) = (std.f32.max(-c.x / c.tile, 0.0), std.f32.max(-c.y / c.tile, 0.0))
+    let (right, low) = (std.f32.min((c.w - c.x) / c.tile, b.m.board.w.to_f32()), std.f32.min((c.h - c.y) / c.tile, b.m.board.h.to_f32()))
+    let corner = small.at(left, top)
+    frame(rect(corner.x, corner.y, (right - left) * k, (low - top) * k), 1.5 * Lettering.sheet().scale, rgb(0xfff4d8))
+}
+
+/// A flag for a base, whose foot stands at `p`. Everybody knows from the start where the bases are.
+fn base_flag(p: raylib.Vector2, scale: f32, hue: u32) needs { raylib.RL } {
+    for (ink, edge) in [(INK, 1.5f32 * scale), (hue, 0.0)] {
+        let (left, top) = (p.x - 1.0 * scale, p.y - 13.0 * scale)
+        paint(rect(left - edge, top - edge, 2.0 * scale + 2.0 * edge, 14.0 * scale + 2.0 * edge), rgb(if edge > 0.0 { ink } else { PAPER }))
+        raylib.RL.DrawTriangle(point(left - edge, top - 1.5 * edge), point(left - edge, top + 8.0 * scale + 1.5 * edge), point(left + 11.0 * scale + 2.0 * edge, top + 4.0 * scale), rgb(ink))
+    }
+}

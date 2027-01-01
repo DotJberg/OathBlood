@@ -1,0 +1,682 @@
+namespace game
+
+// The badge at a squad's foot: a wax seal in its side's colour with what it fights with. A hurt squad has a short bar
+// beside it, and whatever the player looks at a long one with numbers. The panel shows the same one. Everything but the numbers is on one sheet, so
+// that a crowd of them is one step for the graphics card.
+
+/// Where the badges are on the sheet, how far one is from the next, and how big they are.
+const BADGES: (f32, f32) = (642.0, 618.0)
+const BADGE_STEP: f32 = 100.0
+const BADGE: f32 = 96.0
+/// The empty bar, and what fills it.
+const TROUGH: raylib.Rectangle = raylib.Rectangle { x: 1244.0, y: 618.0, width: 400.0, height: 64.0 }
+const POURED: raylib.Rectangle = raylib.Rectangle { x: 1254.0, y: 692.0, width: 380.0, height: 52.0 }
+const HATCHED: raylib.Rectangle = raylib.Rectangle { x: 1254.0, y: 758.0, width: 380.0, height: 52.0 }
+
+/// Seconds a bar stays open after a blow, and until the lost part of it drains.
+const BAR_STAYS: f32 = 1.3
+const BAR_WAITS: f32 = 0.4
+/// Bars that slide all the way in a second, and how often a whole bar could drain in one.
+const BAR_SLIDES: f32 = 10.0
+const BAR_DRAINS: f32 = 1.6
+/// What a blow took or will take.
+const PALE: u32 = 0xfff0d0
+const STEEL: u32 = 0xb4dcf2
+/// Around every letter that lies on wax.
+const RIM: [(f32, f32); 8] = [(1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (0.7, 0.7), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)]
+/// More soldiers than this are a swarm, and nobody counts their shares.
+const COUNTED: i32 = 8
+/// How big the seal in the panel is.
+const PANEL_SEAL: i32 = 40
+/// An open bar, from the middle of the badge to its end, in tiles. Shorter if it has no numbers.
+const OPEN: f32 = 0.8
+const OPEN_FAR: f32 = 0.72
+/// How big the numbers in it are, and the smallest badge with a sign.
+const FIGURES: i32 = 13
+const SIGNED: f32 = 12.0
+/// The sides' wax, as in art/interface.py: clearer than their cloth, because it is only a dot from far away.
+const SIDE_WAX: [u32; 5] = [0x2f6fdc, 0xd02a2e, 0x46ccb4, 0xf09420, 0x8b5fb5]
+
+/// A bar when damage is expected, as shares of its length: what stays, what may go, what goes, and the shield.
+@derive(Copy, Eq, Show)
+struct Portions { stays: f32, may_go: f32, goes: f32, shield: f32 }
+
+/// `hit` is the least and the most damage. A shield that is `bare` stops nothing.
+fn portions(hp: i32, shield: i32, most: i32, hit: (i32, i32), bare: bool) -> Portions {
+    let all = most.to_f32()
+    let soak = if bare { 0 } else { shield }
+    let worst = std.num.max(hp - std.num.max(hit.1 - soak, 0), 0).to_f32() / all
+    let best = std.num.max(hp - std.num.max(hit.0 - soak, 0), 0).to_f32() / all
+    Portions { stays: worst, may_go: best - worst, goes: hp.to_f32() / all - best, shield: std.num.min(shield, most).to_f32() / all }
+}
+
+/// Moves a bar on: open or shut, up to the health there is, and what was lost drains.
+fn Actor.slide(mut a: Actor, looked: bool, most: f32, now: f32, dt: f32) {
+    let step = dt * BAR_SLIDES
+    a.open = std.f32.clamp(a.open + if looked || now - a.hit < BAR_STAYS { step } else { -step }, 0.0, 1.0)
+    let hp = a.hp.to_f32()
+    // Out of sight nothing is told.
+    if a.clear <= 0.0 && now - a.hit > BAR_STAYS {
+        a.filled = hp
+        a.pale = hp
+        return
+    }
+    a.filled = std.f32.min(a.filled + dt * BAR_DRAINS * most, hp)
+    if now - a.hit > BAR_WAITS { a.pale = std.f32.max(a.pale - dt * BAR_DRAINS * most, a.filled) }
+}
+
+/// How long a bar is: nothing for an unhurt squad, `short` for a hurt one, and `full` when it is open.
+fn Actor.bar(a: Actor, most: i32, short: f32, full: f32) -> f32 {
+    mix(if a.filled < most.to_f32() { short } else { 0.0 }, full, a.open * a.open * (3.0 - 2.0 * a.open))
+}
+
+/// The damage the skill that is being aimed would do to a squad.
+fn Battle.skill_on(b: Battle, i: u64) -> (i32, i32) {
+    for o in b.omens { if o.squad == i { return o.hurt } }
+    (0, 0)
+}
+
+/// Opens the bars of the squad under the mouse, the picked one, whoever is aimed at, and whoever was just hit.
+fn Battle.slide_bars(mut b: Battle, under: Option<u64>, dt: f32) {
+    let now = b.stage.now
+    for i in 0..b.stage.actors.len() {
+        let looked = under == .Some(i) || b.picked == .Some(i) || b.aimed is .Some(f) && (f.0 == i || f.1 == i) || b.skill_on(i).1 > 0
+        let most = b.m.stats[b.stage.actors[i].kind].hp.to_f32()
+        b.stage.actors[i].slide(looked, most, now, dt)
+    }
+}
+
+/// All badges, and the open bars over their neighbours.
+fn Battle.draw_bars(b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    for open in [false, true] {
+        for i in 0..b.stage.actors.len() {
+            let a = b.stage.actors[i]
+            if (a.open > 0.0) != open || !b.shows(a.at) || !c.shows(a.x, a.y) { continue }
+            // The bar of a squad that fell empties and goes with it.
+            let clear = if a.hp <= 0 { std.f32.min((0.4 - (b.stage.now - a.hit)) * 5.0, 1.0) } else if a.fighters.is_empty() { 0.0 } else { a.clear }
+            if clear > 0.0 { b.draw_bar(c, a, i, clear) }
+        }
+    }
+}
+
+/// A piece of the sheet over a place in points.
+fn snip(from: raylib.Rectangle, to: raylib.Rectangle, color: raylib.Color) needs { raylib.RL, Lettering } {
+    raylib.RL.DrawTexturePro(Lettering.paints().sheet, from, to, point(0.0, 0.0), 0.0, color)
+}
+
+fn badge_from(column: u64, row: u64) -> raylib.Rectangle { rect(BADGES.0 + column.to_f32() * BADGE_STEP, BADGES.1 + row.to_f32() * BADGE_STEP, BADGE, BADGE) }
+
+fn around(p: raylib.Vector2, r: f32) -> raylib.Rectangle { rect(p.x - r, p.y - r, 2.0 * r, 2.0 * r) }
+
+/// How big a badge is. From far away it takes more of its tile, so that its sign can still be told.
+fn Camera.seal(c: Camera) -> f32 needs { Lettering } { std.f32.max(0.27 * c.tile, std.f32.min(17.0 * Lettering.sheet().scale, 0.42 * c.tile)) }
+
+/// Where the badge of a squad is.
+fn Camera.foot(c: Camera, a: Actor) -> raylib.Vector2 {
+    let p = c.at(a.x - 0.36, a.y + 0.25 - a.lift)
+    point(std.f32.floor(p.x), std.f32.floor(p.y))
+}
+
+/// What has room in an open bar, which never leaves its squad's tile: the health, and the soldiers beside it. The name
+/// plate tells the rest.
+fn Camera.room(c: Camera, u: rules.Stats) -> (bool, bool) needs { raylib.RL, Lettering } {
+    let room = ((OPEN * c.tile - 0.42 * c.seal()) / Lettering.sheet().scale).to_i32() - 4
+    let health = width("${u.hp}/${u.hp}", FIGURES)
+    (health <= room, u.size > 1 && health + width("${u.size}", FIGURES) + 8 <= room)
+}
+
+fn Battle.draw_bar(b: Battle, c: Camera, a: Actor, i: u64, clear: f32) needs { raylib.RL, Lettering } {
+    let u = b.m.stats[a.kind]
+    let scale = Lettering.sheet().scale
+    let size = c.seal()
+    let p = c.foot(a)
+    let told = c.room(u)
+    let full = if told.0 { OPEN * c.tile } else { OPEN_FAR * c.tile }
+    let long = a.bar(u.hp, 0.46 * c.tile, full)
+    let high = std.f32.round(mix(0.52 * size, std.f32.max(0.62 * size, if told.0 { 19.0 * scale } else { 0.0 }), a.open))
+    if long > size * 0.5 {
+        let inside = b.draw_trough(a, i, p, size, long, high, a.open, clear)
+        // On a short bar it would hide the side's colour, and the iron around the seal tells it.
+        if a.open > 0.3 { shield_strip(a, u, rect(inside.x, inside.y, inside.width, 0.36 * inside.height), a.open * clear) }
+        let hp = std.num.max(a.hp, 0)
+        if a.open >= 0.8 && told.0 {
+            if b.hit_on(i).1 > 0 {
+                // What a blow will take has the whole bar, and the health is above it.
+                let wide = width("$hp/${u.hp}", FIGURES).to_f32() * scale
+                etched("$hp/${u.hp}", p.x + 0.62 * size + 0.5 * wide, p.y - 0.5 * high - 6.5 * scale, FIGURES.to_f32() * scale, clear)
+            } else { numbers(hp, u, inside, told.1, clear) }
+        }
+    }
+    b.draw_seal(a, i, p, size, clear)
+    draw_shields(b.shields_at(c, i), 0.9 * clear)
+    // From far away only the side and the health can be read.
+    if a.doing == WALK || size < SIGNED * scale { return }
+    let worn = b.worn(i)
+    // Several are smaller, clear of the next badge.
+    let r = if worn.len() > 1 { 0.31 * size } else { 0.37 * size }
+    // Beside a short bar, and on top of the end of an open one.
+    let step = std.f32.min(1.7 * r, 0.36 * c.tile / worn.len().to_f32())
+    let shut = p.x + std.f32.max(a.bar(u.hp, 0.46 * c.tile, 0.46 * c.tile), 0.5 * size) + 1.05 * r
+    let wide = p.x + full - r - step * (worn.len().to_f32() - 1.0)
+    let at = point(mix(shut, wide, a.open), p.y - (0.5 * high + 0.8 * r) * a.open)
+    for (sign, color) in worn {
+        snip(badge_from(5, 1), around(at, r), glass(0xffffff, clear))
+        snip(icon_from(sign), around(at, 0.68 * r), glass(shade(color, 1.15), clear))
+        at.x += step
+    }
+}
+
+/// The least and the most damage a squad will take from the blow that is being aimed.
+fn Battle.hit_on(b: Battle, i: u64) -> (i32, i32) {
+    let .Some(f) = b.aimed else { return b.skill_on(i) }
+    if f.1 == i { f.2.hit } else if f.0 == i { f.2.answer ?? (0, 0) } else { b.skill_on(i) }
+}
+
+/// The wax of a squad with what it fights with, in iron if it has a shield.
+fn Battle.draw_seal(b: Battle, a: Actor, i: u64, p: raylib.Vector2, size: f32, clear: f32) needs { raylib.RL, Lettering } {
+    let rests = b.rests(i)
+    let from = badge_from(b.side(a.owner), if rests { 1 } else { 0 })
+    let scale = Lettering.sheet().scale
+    // A gold edge round the player's squads that are still to play in this round, at any time. It breathes while they can.
+    if b.to_go(i) { raylib.RL.DrawRing(p, 0.0, std.f32.max(0.56 * size, 0.42 * size + 2.0 * scale) + 1.6 * scale, 0.0, 360.0, 32, glass(GOLD, clear * if b.is_left(i) { 0.7 + 0.3 * b.pulse() } else { 0.85 })) }
+    if size < SIGNED * scale {
+        // A dot of wax needs a dark edge on every ground.
+        snip(from, around(p, 0.6 * size + 0.9 * scale), glass(0x000000, clear))
+        snip(from, around(p, 0.6 * size), glass(0xffffff, clear))
+        return if rests { snip(icon_from(I_CHECK), around(p, 0.6 * size), glass(PAPER, clear)) }
+    }
+    if a.shield > 0 { snip(badge_from(5, 0), around(p, 0.64 * size), glass(if rests { 0x6c7076 } else { 0xffffff }, clear)) }
+    snip(from, around(p, 0.55 * size), glass(0xffffff, clear))
+    let sign = icon_from(charge_of(b.m.stats[a.kind]))
+    // A small seal is nearly all sign.
+    let r = if size < 20.0 * scale { 0.4 } else { 0.28 } * size
+    let deep = std.f32.max(size / 26.0, 0.7)
+    if !rests { snip(sign, around(point(p.x + deep, p.y + deep), r), glass(0x000000, clear * 0.6)) }
+    snip(sign, around(p, r), glass(0xf2e4c6, if rests { 0.5 * clear } else { clear }))
+    if b.m.stats[a.kind].has(rules.LEADER) { b.draw_badge(I_CROWN, point(p.x, p.y - 0.56 * size), 0.27 * size, GOLD, if rests { 0.6 * clear } else { clear }) }
+    // Whoever has had their go in this round is ticked off.
+    if rests && !b.unplayed { b.draw_badge(I_CHECK, point(p.x + 0.42 * size, p.y + 0.4 * size), 0.27 * size, PAPER, clear) }
+}
+
+/// A small sign at the edge of a seal, with a dark edge of its own.
+fn Battle.draw_badge(b: Battle, sign: i32, p: raylib.Vector2, r: f32, hue: u32, clear: f32) needs { raylib.RL, Lettering } {
+    let edge = std.f32.max(0.12 * r, 1.0)
+    for side in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] { snip(icon_from(sign), around(point(p.x + side.0 * edge, p.y + side.1 * edge), r), glass(INK, clear)) }
+    snip(icon_from(sign), around(p, r), glass(hue, clear))
+}
+
+/// Whether squad `i` is the player's and still has its go in this round.
+fn Battle.to_go(b: Battle, i: u64) -> bool {
+    let q = b.m.squads[i]
+    !b.placing && !b.unplayed && !b.m.over && q.owner == b.me && q.hp > 0 && !q.done
+}
+
+/// The dark inside of the iron.
+const HOLLOW: u32 = 0x231c18
+
+/// Worn iron around a dark hollow. The corners keep their shape, and the rest is cut or drawn out.
+fn iron(to: raylib.Rectangle, corner: f32, clear: f32) needs { raylib.RL, Lettering } {
+    let half = TROUGH.height / 2.0
+    let e = std.f32.min(corner, std.f32.min(to.width, to.height) / 2.0)
+    let middle = std.f32.min((to.width - 2.0 * e) / e * half, TROUGH.width - 2.0 * half)
+    let across = [(TROUGH.x, half, to.x, e), (TROUGH.x + half, middle, to.x + e, to.width - 2.0 * e), (TROUGH.x + TROUGH.width - half, half, to.x + to.width - e, e)]
+    let down = [(TROUGH.y, half, to.y, e), (TROUGH.y + half - 1.0, 2.0, to.y + e, to.height - 2.0 * e), (TROUGH.y + half, half, to.y + to.height - e, e)]
+    for (fx, fw, x, w) in across {
+        for (fy, fh, y, h) in down { if w > 0.0 && h > 0.0 { snip(rect(fx, fy, fw, fh), rect(x, y, w, h), glass(0xffffff, clear)) } }
+    }
+    // The few rows of the picture's middle, drawn out over a tall box, would show as streaks.
+    if to.height > 2.0 * e + 1.0 {
+        let rim = 0.36 * e
+        for r in [rect(to.x + e, to.y + rim, to.width - 2.0 * e, e - rim), rect(to.x + rim, to.y + e, to.width - 2.0 * rim, to.height - 2.0 * e), rect(to.x + e, to.y + to.height - e, to.width - 2.0 * e, e - rim)] { paint(r, glass(HOLLOW, clear)) }
+    }
+}
+
+/// The bar beside the badge at `p`, `long` points from the middle of the badge to its end. Returns where its wax is.
+fn Battle.draw_trough(b: Battle, a: Actor, i: u64, p: raylib.Vector2, size: f32, long: f32, high: f32, open: f32, clear: f32) -> raylib.Rectangle needs { raylib.RL, Lettering } {
+    let u = b.m.stats[a.kind]
+    let scale = Lettering.sheet().scale
+    let top = std.f32.floor(p.y - high / 2.0)
+    iron(rect(p.x, top, long, high), high / 2.0, clear)
+    let rim = 0.2 * high
+    let inside = rect(p.x + 0.42 * size, top + rim, long - 0.42 * size - 1.1 * rim, high - 2.0 * rim)
+    let most = u.hp.to_f32()
+    let hit = b.hit_on(i)
+    let parts = portions(a.hp, a.shield, u.hp, hit, b.m.squads[i].has(rules.SUNDERED))
+    let hue = if b.rests(i) { shade(SIDE_WAX[b.side(a.owner)], 0.62) } else { SIDE_WAX[b.side(a.owner)] }
+    if hit.1 > 0 {
+        let beat = 0.8 + 0.2 * std.f32.sin(b.age * 6.0)
+        let sure = parts.stays + parts.may_go
+        let gone = sure + parts.goes
+        pour(POURED, inside, 0.0, parts.stays, glass(hue, clear))
+        pour(POURED, inside, parts.stays, sure, glass(hue, clear))
+        pour(POURED, inside, sure, gone, glass(PALE, clear * beat))
+        // Strokes this fine would only be grey on a small bar.
+        if inside.height > 6.0 * scale { pour(HATCHED, inside, parts.stays, gone, glass(0x5a2418, clear * 0.8)) }
+        // A bright edge where the wax may end.
+        let edge = std.f32.max(1.6 * scale, 1.0) / inside.width
+        if gone > parts.stays { pour(POURED, inside, parts.stays, std.f32.min(parts.stays + edge, 1.0), glass(0xffffff, clear)) }
+    } else {
+        pour(POURED, inside, 0.0, a.filled / most, glass(hue, clear))
+        pour(POURED, inside, a.filled / most, a.pale / most, glass(PALE, clear))
+    }
+    let share = inside.width / u.size.to_f32()
+    if open > 0.3 && u.size > 1 && u.size <= COUNTED && share > 6.0 * scale {
+        // Notches in the iron only, because the numbers lie over the wax.
+        let wide = std.f32.max(std.f32.round(1.5 * scale), 1.0)
+        for n in 1..u.size {
+            let x = std.f32.round(inside.x + n.to_f32() * share - wide / 2.0)
+            for y in [top + 0.2 * rim, top + high - rim] { snip(rect(TROUGH.x + 200.0, TROUGH.y + 30.0, 2.0, 2.0), rect(x, y, wide, 0.8 * rim), glass(0x8a7a6a, open * clear)) }
+        }
+    }
+    inside
+}
+
+/// Health, and the soldiers left if they have room, over the wax of an open bar.
+fn numbers(hp: i32, u: rules.Stats, inside: raylib.Rectangle, count: bool, clear: f32) needs { raylib.RL, Lettering } {
+    let scale = Lettering.sheet().scale
+    let tall = std.f32.max(FIGURES.to_f32() * scale, 0.9 * inside.height)
+    let middle = inside.y + inside.height / 2.0
+    let end = inside.x + inside.width - 0.25 * tall
+    let digits = if u.size > 9 { 0.92 * tall } else { 0.46 * tall }
+    let people = if count { digits + 0.5 * tall } else { 0.0 }
+    if count { snip(icon_from(I_PERSON), around(point(end - digits - 0.24 * tall, middle), 0.36 * tall), glass(PAPER, clear)) }
+    etched("$hp/${u.hp}", inside.x + (inside.width - people) / 2.0, middle, tall, clear)
+    if count { etched("${living(hp, u)}", end - 0.5 * digits + 0.07 * tall, middle, tall, clear) }
+}
+
+/// Words around a place in points, with a dark edge, so that they can be read on wax, iron and grass alike.
+fn etched(s: str, x: f32, y: f32, tall: f32, clear: f32, hex: u32 = 0xfff6e0) needs { raylib.RL, Lettering } {
+    let thick = 1.4 * Lettering.sheet().scale
+    for (dx, dy) in RIM { label(s, x + dx * thick, y + dy * thick, tall, glass(INK, clear)) }
+    label(s, x, y, tall, glass(hex, clear))
+}
+
+/// The open bar once more, as wide as the panel.
+fn Battle.panel_bar(b: Battle, i: u64, x: i32, y: i32, w: i32) needs { raylib.RL, Lettering } {
+    // As the board shows it: during a blow the match is already ahead.
+    let a = b.stage.actors[i]
+    let u = b.m.stats[a.kind]
+    let room = place(Area { x, y, w, h: PANEL_SEAL })
+    let p = point(room.x + 0.55 * room.height, room.y + 0.5 * room.height)
+    let scale = Lettering.sheet().scale
+    let inside = b.draw_trough(a, i, p, room.height, room.x + room.width - p.x, 0.65 * room.height, 1.0, 1.0)
+    // Under the bar, because words lie on it.
+    shield_strip(a, u, rect(inside.x, p.y + 0.35 * room.height, inside.width, 4.0 * scale), 1.0)
+    b.draw_seal(a, i, p, room.height, 1.0)
+    let hp = std.num.max(a.hp, 0)
+    numbers(hp, u, inside, u.size > 1, 1.0)
+}
+
+/// What a shield can still take, as a strip of steel with a dark line below it.
+fn shield_strip(a: Actor, u: rules.Stats, to: raylib.Rectangle, clear: f32) needs { raylib.RL, Lettering } {
+    let share = std.num.min(a.shield, u.hp).to_f32() / u.hp.to_f32()
+    pour(POURED, rect(to.x, to.y, to.width, 1.3 * to.height), 0.0, share, glass(INK, clear))
+    pour(POURED, to, 0.0, share, glass(STEEL, clear))
+}
+
+/// The iron of the bars around words.
+fn iron_box(a: Area, clear: f32) needs { raylib.RL, Lettering } {
+    iron(place(a), 13.0 * Lettering.sheet().scale, clear)
+    if clear > 0.7 && Lettering.watched() { Lettering.see(SEE_COVER, place(a), "") }
+}
+
+/// How much two places share.
+fn shared(a: raylib.Rectangle, b: raylib.Rectangle) -> f32 {
+    std.f32.max(std.f32.min(a.x + a.width, b.x + b.width) - std.f32.max(a.x, b.x), 0.0) * std.f32.max(std.f32.min(a.y + a.height, b.y + b.height) - std.f32.max(a.y, b.y), 0.0)
+}
+
+/// Where a box of `w` by `h` covers the least, close to `by` and never over it or over `also` if there is any other
+/// place within `room`.
+fn beside(by: raylib.Rectangle, also: Vec<raylib.Rectangle>, others: Vec<raylib.Rectangle>, w: f32, h: f32, room: raylib.Rectangle) -> raylib.Rectangle {
+    let gap = 0.06 * by.width
+    // Of what the player has scrolled out of sight it is told at the edge.
+    let best = rect(std.f32.max(std.f32.min(by.x, room.x + room.width - w), room.x), std.f32.max(std.f32.min(by.y - h - gap, room.y + room.height - h), room.y), w, h)
+    let least: f32 = 1e30
+    for k in 0..7 {
+        let far = gap + k.to_f32() * 0.5 * by.width
+        for n in 0..9 {
+            // From one corner to the other, beyond both ends.
+            let s = n.to_f32() / 8.0
+            let (x, y) = (mix(by.x - w, by.x + by.width, s), mix(by.y - h, by.y + by.height, s))
+            for at in [rect(x, by.y - far - h, w, h), rect(by.x + by.width + far, y, w, h), rect(by.x - far - w, y, w, h), rect(x, by.y + by.height + far, w, h)] {
+                if at.x < room.x || at.y < room.y || at.x + w > room.x + room.width || at.y + h > room.y + room.height { continue }
+                let cost = (k.to_f32() * 0.35 + (s - 0.5).abs() * 0.4) * by.width * by.width
+                for o in also { cost += 20.0 * shared(at, o) }
+                for o in others { cost += shared(at, o) }
+                if cost < least {
+                    least = cost
+                    best = at
+                }
+            }
+        }
+    }
+    best
+}
+
+test "a box beside something out of sight stays on the screen" {
+    let room = rect(4.0, 40.0, 1272.0, 676.0)
+    for (x, y) in [(-900.0f32, 300.0f32), (2400.0, 300.0), (600.0, -700.0), (600.0, 1900.0), (3000.0, 3000.0)] {
+        let r = beside(rect(x, y, 80.0, 80.0), [rect(x, y, 80.0, 80.0)], [], 300.0, 90.0, room)
+        assert r.x >= room.x && r.y >= room.y && r.x + r.width <= room.x + room.width && r.y + r.height <= room.y + room.height
+    }
+}
+
+test "a box beside an enemy keeps off the buttons" {
+    let room = rect(4.0, 40.0, 1272.0, 676.0)
+    let buttons = [rect(806.0, 598.0 + 40.0 * n.to_f32(), 168.0, 34.0) for n in 0..3]
+    for y in 0..7 { for x in 0..9 {
+        // Enemies all around the column left of the red button, one of them where it stood when a robot saw this.
+        let by = rect(560.0 + 40.0 * x.to_f32(), 400.0 + 40.0 * y.to_f32(), 69.0, 77.0)
+        let r = beside(by, buttons, [], 400.0, 80.0, room)
+        assert !buttons.any({ b => shared(b, r) > 0.0 }) && shared(by, r) == 0.0
+    } }
+}
+
+/// A place for the forecast of a blow from one tile at another, off both and off as many other squads as possible.
+fn Battle.forecast_place(b: Battle, book: rules.Book, c: Camera, from: rules.Spot, at: rules.Spot, keep: Vec<rules.Spot>, w: i32, h: i32) -> raylib.Rectangle needs { raylib.RL, Lettering } {
+    let scale = Lettering.sheet().scale
+    // A squad reaches a little over its tile, and its name plate hangs below.
+    let by = c.box(at.x.to_f32(), at.y.to_f32() - 0.12, 1.0, 1.12)
+    by.height += 24.0 * scale
+    let others = [c.box(o.x - 0.5, o.y - 0.62, 1.0, 1.12) for o in b.stage.actors if o.clear > 0.3 && !o.fighters.is_empty()]
+    if b.small_map(c) is .Some(r) { others.push(r) }
+    if b.news_place(Lettering.sheet(), c) is .Some(r) { others.push(r) }
+    for s in b.fills { others.push(c.spot(s)) }
+    for o in b.omens { if o.to is .Some(s) { others.push(c.spot(s)) } }
+    for s in keep { others.push(c.spot(s)) }
+    // The arrow of a lesson stands above its place.
+    if b.hint is .Place(s) { others.push(c.box(s.x.to_f32(), s.y.to_f32() - 1.0, 1.0, 2.0)) }
+    // Not under the bar, nor under the words of a lesson.
+    let top = (b.band + TOP).to_f32() * scale
+    // Nor over the name of whoever is under the mouse. Plates and buttons are drawn after it and would lie on its words.
+    let also = b.covered.clone()
+    also.push(c.box(from.x.to_f32(), from.y.to_f32() - 0.12, 1.0, 1.12))
+    if b.label_place(book, c) is .Some(r) { also.push(r) }
+    // Nor under what a skill says of itself, below the bar.
+    if b.told is .Some(r) { also.push(r) }
+    beside(by, also, others, w.to_f32() * scale, h.to_f32() * scale, rect(4.0, top + 4.0, c.w - 8.0, c.h - top - 8.0))
+}
+
+/// The names of all squads while N is held, else only of the one under the mouse.
+fn Battle.draw_names(b: Battle, book: rules.Book, c: Camera) needs { raylib.RL, Lettering } {
+    let sheet = Lettering.sheet()
+    if !sheet.awake || b.telling || b.swearing { return }
+    // Which colour is the player's changes from map to map, so their own flag says it.
+    let home = b.m.board.starts[b.m.players[b.me].start].base
+    if b.m.players[b.me].playing && !(b.m.goal is .Waves) && b.seen_at(.Some(home)) is .None && c.shows(home.x.to_f32() + 0.5, home.y.to_f32() + 0.5) {
+        let _ = b.name_plate(c, "You", true, home.x.to_f32() + 0.5, home.y.to_f32() + 0.5, true)
+    }
+    let all = raylib.RL.IsKeyDown(NAMES_KEY)
+    let over = b.seen_at(b.spot_under(c))
+    if all && b.from_afar(c) { b.spread_names(book, c) } else if all { for i in 0..b.stage.actors.len() { if b.named(c, i) { let _ = b.squad_plate(book, c, i, true, true) } } }
+    else if over is .Some(i) && b.named(c, i) { let _ = b.squad_plate(book, c, i, false, true) }
+    for l in b.stage.lost {
+        let at = l.was.at
+        if !all || !c.shows(at.x.to_f32() + 0.5, at.y.to_f32() + 0.5) { continue }
+        let _ = b.name_plate(c, "${title(book.units[l.was.kind].id)} of ${b.stage.names[l.was.owner]}, last seen here", all, at.x.to_f32() + 0.5, at.y.to_f32() + 0.5, true)
+    }
+}
+
+/// Whether a squad can have its name below it now. The tags of an aimed skill have that place.
+fn Battle.named(b: Battle, c: Camera, i: u64) -> bool needs { raylib.RL, Lettering } {
+    let a = b.stage.actors[i]
+    // From far away the name of a target would lie under its neighbour. The forecast and the panel are there instead.
+    (b.foreseen is .None && (b.aimed is .None || !b.from_afar(c)) || raylib.RL.IsKeyDown(NAMES_KEY)) && a.clear >= 0.3 && !a.fighters.is_empty() && a.doing != WALK && b.shows(a.at) && c.shows(a.x, a.y)
+}
+
+/// Where the name of the squad under the mouse is, so that nothing else goes there.
+fn Battle.label_place(b: Battle, book: rules.Book, c: Camera) -> Option<raylib.Rectangle> needs { raylib.RL, Lettering } {
+    let i = b.seen_at(b.spot_under(c))?
+    if b.telling || b.swearing || raylib.RL.IsKeyDown(NAMES_KEY) || !b.named(c, i) { .None } else { .Some(b.squad_plate(book, c, i, false, false)) }
+}
+
+/// The name of a squad on its plate: alone if all have one, else with what its bar has no room for. Returns where it is.
+fn Battle.squad_plate(b: Battle, book: rules.Book, c: Camera, i: u64, all: bool, draw: bool) -> raylib.Rectangle needs { raylib.RL, Lettering } {
+    let a = b.stage.actors[i]
+    let u = b.m.stats[a.kind]
+    let words = title(book.units[a.kind].id)
+    if !all {
+        let told = c.room(u)
+        // From far away it is short: the dark seal and the panel tell the rest.
+        if !told.0 { words.push(" ${a.hp}/${u.hp}") } else if b.rests(i) { words.push(", done this round") }
+        if told.0 && !told.1 && u.size > 1 { words.push(" · ${living(a.hp, u)} standing") }
+    }
+    // Below a shield on the south side of the tile, not over it.
+    let low: f32 = if shields(b.m, a.at, u.class).side[1] > 0 { c.south() - 0.22 } else { 0.0 }
+    b.name_plate(c, words, all, a.x, a.y - a.lift + low, draw)
+}
+
+/// The key that shows all names.
+const NAMES_KEY: i32 = 78
+
+/// The first of some places that covers the least of what is `taken`, which has a weight each.
+fn clearest(places: Vec<raylib.Rectangle>, taken: Vec<(raylib.Rectangle, f32)>) -> raylib.Rectangle {
+    let best = places[0]
+    let least: f32 = 1e30
+    for at in places {
+        let cost: f32 = 0.0
+        for (r, weight) in taken { cost += weight * shared(at, r) }
+        // A hair less isn't worth a place farther away.
+        if cost < least - 0.05 * at.width * at.height {
+            least = cost
+            best = at
+        }
+    }
+    best
+}
+
+/// What no number and no name should cover: the seals, the shields, and from far away the flags. Those of the squad at
+/// (`x`, `y`) itself count less, so that what is said of it stays with it.
+fn Battle.taken_by_signs(b: Battle, c: Camera, x: f32, y: f32) -> Vec<(raylib.Rectangle, f32)> needs { raylib.RL, Lettering } {
+    let out: Vec<(raylib.Rectangle, f32)> = []
+    let far = b.from_afar(c)
+    for i in 0..b.stage.actors.len() {
+        let a = b.stage.actors[i]
+        if a.clear < 0.3 || a.fighters.is_empty() || !b.shows(a.at) || (a.x - x).abs() > 3.0 || (a.y - y).abs() > 2.0 { continue }
+        let weight: f32 = if (a.x - x).abs() < 0.5 && (a.y - y).abs() < 0.5 { 1.0 } else { 3.0 }
+        out.push((around(c.foot(a), 0.6 * c.seal()), weight))
+        if far { out.push((around(c.at(a.x, a.y - 0.06), 0.36 * c.tile), weight)) }
+        for (r, _) in b.shields_at(c, i) { out.push((r, weight)) }
+    }
+    out
+}
+
+/// Where a number about the squad at (`x`, `y`) is, `up` tiles above its middle and `right` of it: there, or close by if it
+/// would lie on a sign. Returns its middle.
+fn Battle.number_place(b: Battle, c: Camera, words: str, tall: f32, x: f32, y: f32, right: f32, up: f32, taken: Vec<(raylib.Rectangle, f32)>) -> raylib.Vector2 needs { raylib.RL, Lettering } {
+    let wide = span(words, 20) * tall / (20.0 * Lettering.sheet().scale)
+    let places: Vec<raylib.Rectangle> = []
+    // Close by it stays on its squad, or it would seem to be another's. From far away it goes above the flag.
+    let ways: Vec<(f32, f32)> = if b.from_afar(c) { [(0.0, 0.0), (-right, 0.7 - up), (-right, 0.9 - up)] } else { [(0.0, 0.0), (0.0, -0.12), (-0.2, 0.0), (-0.2, -0.12), (-0.4, 0.0), (0.0, 0.12)] }
+    for (dx, dy) in ways {
+        let p = c.at(x + right + dx, y - up - dy)
+        places.push(rect(p.x - wide / 2.0, p.y - 0.4 * tall, wide, 0.8 * tall))
+    }
+    let r = clearest(places, taken)
+    point(r.x + wide / 2.0, r.y + 0.4 * tall)
+}
+
+/// What the others did to the player's squads, for one go of the player's: each number with the height of its letters and
+/// its middle. While all names are shown they wait.
+fn Battle.wound_places(b: Battle, c: Camera) -> Vec<(u64, f32, raylib.Vector2)> needs { raylib.RL, Lettering } {
+    if !b.my_turn() || !b.stage.still() || b.foreseen is .Some(_) || raylib.RL.IsKeyDown(NAMES_KEY) { return [] }
+    let tall = 0.8 * c.number()
+    let out: Vec<(u64, f32, raylib.Vector2)> = []
+    for i in 0..b.wounds.len() {
+        let a = b.stage.actors[i]
+        if b.wounds[i] == 0 || a.hp <= 0 || !b.shows(a.at) { continue }
+        out.push((i, tall, b.number_place(c, "-${b.wounds[i]}", tall, a.x, a.y, 0.22, 0.36, b.taken_by_signs(c, a.x, a.y))))
+    }
+    out
+}
+
+/// How tall the numbers of damage are.
+fn Camera.number(c: Camera) -> f32 needs { Lettering } { std.f32.max(0.34 * c.tile, 17.0 * Lettering.sheet().scale) }
+
+/// Whether anybody in sight stands in a row of tiles, up to `reach` from a place.
+fn Battle.crowded(b: Battle, x: f32, y: f32, reach: f32) -> bool {
+    b.stage.actors.any { o => o.clear > 0.3 && !o.fighters.is_empty() && (o.y - y).abs() < 0.5 && (o.x - x).abs() < reach }
+}
+
+/// Some words in the iron of the bars, below a place on the field, or where they cover less of what stands around. They
+/// never lie over a badge. Narrow if there may be others beside it. Returns the place, and only that if not to `draw`.
+fn Battle.name_plate(b: Battle, c: Camera, words: str, narrow: bool, x: f32, y: f32, draw: bool) -> raylib.Rectangle needs { raylib.RL, Lettering } {
+    let scale = Lettering.sheet().scale
+    let lines = wrap(words, if narrow { std.num.max((1.05 * c.tile / scale).to_i32(), 90) } else { 400 }, 16)
+    let w: i32 = 0
+    for l in lines { w = std.num.max(w, width(l, 16)) }
+    let (wide, high) = ((w + 22).to_f32() * scale, (lines.len().to_i32() * 19 + 8).to_f32() * scale)
+    let p = c.at(x, y + 0.25)
+    let below = p.y + 0.5 * c.seal()
+    // In a row every second name hangs a line lower, or they would cut each other off.
+    let hangs = narrow && x.to_i32() % 2 == 1 && (b.crowded(x - 1.0, y, 0.5) || b.crowded(x + 1.0, y, 0.5))
+    let tops: Vec<f32> = [below + if hangs { high } else { 0.0 }]
+    if !narrow {
+        // The forecast of a blow is above its target.
+        if b.aimed is .None { for over in [p.y - 0.84 * c.tile, p.y - 1.1 * c.tile] { if over - high > (b.band + TOP).to_f32() * scale { tops.push(over - high) } } }
+        tops.push(below + 0.5 * high)
+        tops.push(below + high)
+    }
+    let places: Vec<raylib.Rectangle> = []
+    for top in tops { for aside in if narrow { [0.0f32, 0.0, 0.0] } else { [0.0f32, 0.4, -0.4] } { places.push(rect(std.f32.floor(p.x + aside * c.tile - wide / 2.0), std.f32.floor(std.f32.min(top, c.h - high - 4.0)), std.f32.round(wide), std.f32.round(high))) } }
+    let at = if narrow { places[0] } else { clearest(places, b.taken_by_others(c, x, y)) }
+    if draw { plate_of_names(at, lines) }
+    at
+}
+
+fn plate_of_names(at: raylib.Rectangle, lines: Vec<str>) needs { raylib.RL, Lettering } {
+    let scale = Lettering.sheet().scale
+    iron(at, 13.5 * scale, 1.0)
+    for n in 0..lines.len() { label(lines[n], at.x + at.width / 2.0, at.y + (13.5 + n.to_f32() * 19.0) * scale, 16.0 * scale, rgb(PAPER)) }
+}
+
+/// All names from far away, where a plate is wider than a tile: each where nothing else is, with a line to its flag.
+fn Battle.spread_names(b: Battle, book: rules.Book, c: Camera) needs { raylib.RL, Lettering } {
+    let scale = Lettering.sheet().scale
+    let who = [i for i in 0..b.stage.actors.len() if b.named(c, i)]
+    let flags = [around(c.at(b.stage.actors[i].x, b.stage.actors[i].y - 0.06), 0.42 * c.tile) for i in who]
+    let taken = flags.clone()
+    for r in b.covered { taken.push(r) }
+    let plates: Vec<(raylib.Rectangle, str)> = []
+    for k in 0..who.len() {
+        let a = b.stage.actors[who[k]]
+        let words = title(book.units[a.kind].id)
+        let (r, wide, high) = (flags[k], (width(words, 16) + 22).to_f32() * scale, 27.0 * scale)
+        let at = free_place(rect(r.x + (r.width - wide) / 2.0, r.y + r.height, wide, high), (0.0, 1.0), taken)
+        taken.push(at)
+        plates.push((at, words))
+        let (from, to) = (point(r.x + r.width / 2.0, r.y + r.height / 2.0), point(at.x + at.width / 2.0, at.y + at.height / 2.0))
+        raylib.RL.DrawLineEx(from, to, 4.0 * scale, glass(INK, 0.8))
+        raylib.RL.DrawLineEx(from, to, 2.0 * scale, rgb(b.hue(a.owner)))
+    }
+    for (at, words) in plates { plate_of_names(at, [words.clone()]) }
+}
+
+/// The same and the numbers and the squads themselves, for a name, and the words that refuse a click.
+fn Battle.taken_by_others(b: Battle, c: Camera, x: f32, y: f32) -> Vec<(raylib.Rectangle, f32)> needs { raylib.RL, Lettering } {
+    let out = b.taken_by_signs(c, x, y)
+    for (i, tall, p) in b.wound_places(c) {
+        let wide = span("-${b.wounds[i]}", 20) * tall / (20.0 * Lettering.sheet().scale)
+        out.push((rect(p.x - wide / 2.0, p.y - 0.4 * tall, wide, 0.8 * tall), 4.0))
+    }
+    for a in b.stage.actors { if a.clear > 0.3 && !a.fighters.is_empty() { out.push((c.box(a.x - 0.45, a.y - 0.6, 0.9, 0.9), 0.5)) } }
+    // The tile from which the picked squad could attack has a frame.
+    if b.approach(b.spot_under(c)) is .Some(q) { out.push((c.spot(q.2), 1.0)) }
+    if b.denied is .Some(d) && d.1 is .Some(s) {
+        let (r, half) = (c.spot(s), span(d.0, 20) / 2.0 + 14.0 * Lettering.sheet().scale)
+        out.push((rect(r.x + r.width / 2.0 - half, r.y - 44.0 * Lettering.sheet().scale, 2.0 * half, 40.0 * Lettering.sheet().scale), 4.0))
+    }
+    out
+}
+
+/// Wax in a bar, from one share of its length to another.
+fn pour(art: raylib.Rectangle, inside: raylib.Rectangle, from: f32, to: f32, color: raylib.Color) needs { raylib.RL, Lettering } {
+    if to <= from { return }
+    snip(rect(art.x + from * art.width, art.y, (to - from) * art.width, art.height), rect(inside.x + from * inside.width, inside.y, std.f32.max((to - from) * inside.width, 1.0), inside.height), color)
+}
+
+test "a bar is hidden, short or open" {
+    let a = Actor { hp: 40, filled: 40.0, pale: 40.0, clear: 1.0 }
+    assert a.bar(40, 10.0, 50.0) == 0.0
+    // Looked at, it is open after a tenth of a second, and shut again as quickly.
+    a.slide(true, 40.0, 5.0, 0.05)
+    assert a.bar(40, 10.0, 50.0) > 0.0 && a.bar(40, 10.0, 50.0) < 50.0
+    a.slide(true, 40.0, 5.05, 0.06)
+    assert a.bar(40, 10.0, 50.0) == 50.0
+    a.slide(false, 40.0, 5.2, 0.11)
+    assert a.bar(40, 10.0, 50.0) == 0.0
+    // A blow opens it by itself. What was lost stays pale at first and then drains.
+    a.hp = 10
+    a.hit = 6.0
+    a.slide(false, 40.0, 6.1, 0.1)
+    assert a.bar(40, 10.0, 50.0) == 50.0 && a.filled == 10.0 && a.pale == 40.0
+    a.slide(false, 40.0, 6.6, 0.1)
+    assert a.pale < 40.0 && a.pale > 10.0
+    a.slide(false, 40.0, 8.0, 1.0)
+    assert a.pale == 10.0 && a.bar(40, 10.0, 50.0) == 10.0
+    // Healing grows.
+    a.hp = 30
+    a.hit = 9.0
+    a.slide(false, 40.0, 9.1, 0.1)
+    assert a.filled > 10.0 && a.filled < 30.0
+}
+
+test "a squad that comes into sight tells nothing of what was" {
+    let a = Actor { hp: 12, filled: 40.0, pale: 40.0, clear: 0.0 }
+    a.slide(false, 40.0, 5.0, 0.01)
+    assert a.filled == 12.0 && a.pale == 12.0 && a.open == 0.0
+}
+
+test "the parts of a bar" {
+    // Unhurt, and the last soldier of four.
+    assert portions(40, 0, 40, (0, 0), false) == Portions { stays: 1.0, may_go: 0.0, goes: 0.0, shield: 0.0 }
+    assert portions(10, 0, 40, (0, 0), false) == Portions { stays: 0.25, may_go: 0.0, goes: 0.0, shield: 0.0 }
+    // A shield larger than all its health fills the bar and no more, and stops the whole blow.
+    assert portions(20, 60, 40, (30, 50), false) == Portions { stays: 0.5, may_go: 0.0, goes: 0.0, shield: 1.0 }
+    // A blow that kills for certain, and one that only may.
+    assert portions(20, 0, 40, (25, 30), false) == Portions { stays: 0.0, may_go: 0.0, goes: 0.5, shield: 0.0 }
+    assert portions(20, 0, 40, (10, 30), false) == Portions { stays: 0.0, may_go: 0.25, goes: 0.25, shield: 0.0 }
+    // The shield soaks up the first part, unless the squad is hexed.
+    assert portions(40, 10, 40, (20, 30), false) == Portions { stays: 0.5, may_go: 0.25, goes: 0.25, shield: 0.25 }
+    assert portions(40, 10, 40, (20, 30), true) == Portions { stays: 0.25, may_go: 0.25, goes: 0.5, shield: 0.25 }
+}
+
+test "the forecast keeps off the squads" {
+    let room = rect(0.0, 0.0, 1000.0, 600.0)
+    let (by, also) = (rect(500.0, 300.0, 100.0, 100.0), rect(400.0, 300.0, 100.0, 100.0))
+    let alone = beside(by, [also], [], 200.0, 60.0, room)
+    assert shared(alone, by) == 0.0 && shared(alone, also) == 0.0 && alone.y < 300.0
+    // Somebody above: it goes where nobody is.
+    let above = rect(300.0, 200.0, 400.0, 100.0)
+    let other = beside(by, [also], [above], 200.0, 60.0, room)
+    assert shared(other, by) == 0.0 && shared(other, also) == 0.0 && shared(other, above) == 0.0
+    // In a corner it stays on the board.
+    let low = beside(rect(0.0, 0.0, 100.0, 100.0), [rect(0.0, 100.0, 100.0, 100.0)], [], 200.0, 60.0, room)
+    assert low.x >= 0.0 && low.y >= 0.0 && shared(low, rect(0.0, 0.0, 100.0, 200.0)) == 0.0
+}
+
+test "a sign moves aside only for what it would cover" {
+    let (near, far) = (rect(0.0, 0.0, 40.0, 20.0), rect(0.0, -30.0, 40.0, 20.0))
+    let at: fn(Vec<(raylib.Rectangle, f32)>) -> f32 = { taken => clearest([rect(0.0, 0.0, 40.0, 20.0), rect(0.0, -30.0, 40.0, 20.0)], taken).y }
+    assert at([]) == near.y && at([(rect(10.0, 5.0, 20.0, 20.0), 1.0)]) == far.y
+    // Both taken: what weighs less is covered.
+    assert at([(near, 1.0), (far, 3.0)]) == near.y && at([(near, 3.0), (far, 1.0)]) == far.y
+    // A corner isn't worth the way.
+    assert at([(rect(38.0, 18.0, 20.0, 20.0), 1.0)]) == near.y
+}
+
+test "a name plate looks for squads in the rows beside it" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[0], [0]], teams: [0, 1], seed: 1 })
+        let b = Battle.new(m, 0, ["A", "B"], mut std.rand.seeded(1))
+        let (x, y) = (4.5f32, 4.5f32)
+        b.stage.actors[0] = Actor { x, y, clear: 1.0, fighters: formation(1, 1) }
+        assert b.crowded(x, y, 0.8) && b.crowded(x + 1.0, y, 1.3)
+        assert !b.crowded(x, y - 1.0, 0.8) && !b.crowded(x + 1.0, y, 0.8)
+        // One that is out of sight must not push it away, or the plate would tell where it is.
+        b.stage.actors[0].clear = 0.0
+        assert !b.crowded(x, y, 0.8)
+    }
+}

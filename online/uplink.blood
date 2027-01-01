@@ -1,0 +1,353 @@
+namespace online
+
+/// One address of the server has this long for its first word, and this long to finish saying hello: over a satellite
+/// that takes several seconds.
+const FIRST_WORD: u64 = 8 * SECOND
+const HELLO: u64 = 20 * SECOND
+/// A call that is turned down at once is made again for this long. A router may only be looking for its way.
+const AGAIN: u64 = 5 * SECOND
+
+/// What a player hears about a server that isn't the one in the address, and about an address that lacks its mark.
+const STRANGER: str = "Another server answers at this address. Ask the owner for a new line."
+const NO_MARK: str = "The end of the server's address is missing: a / with $MARK letters and digits. Ask the owner for the whole line."
+const SILENT: str = "The server isn't answering. Is it running? If so, this network may block it or want a login on a web page first. Try another, such as a phone's."
+const UNREACHED: str = "No answer from the server. It may be switched off."
+const LOGIN: str = "A web page answers in the server's place. Open a browser first: this network seems to want a login."
+const STILL: str = "The line to the server stands still. Try another network, such as a phone's."
+/// The ports of a tunnel and of a server with its own way in.
+const TUNNEL_PORT: u16 = 443
+pub const GATE_PORT: u16 = 47400
+/// What leaves in one go. The rest waits in the wire, which gives up on whoever doesn't listen.
+const LOAD: u64 = 64_000
+
+/// Where a server is and what it asks for: "name:port/MARK password". Without the mark, the certificate must be
+/// signed by someone this computer trusts, as a tunnel's is.
+@derive(Eq)
+struct Address { host: str, port: u16, mark: str, word: str }
+
+fn Address.of(relay: str) -> Address {
+    let line = relay.trim()
+    let end = line.find(" ") ?? line.len()
+    let place = "${line[..end]}"
+    let slash = place.find("/") ?? place.len()
+    let mark = std.text.upper(place[std.num.min(slash + 1, place.len())..])
+    let colon = place[..slash].find(":") ?? slash
+    let usual = if mark.is_empty() { TUNNEL_PORT } else { GATE_PORT }
+    let port = if colon == slash { usual.to_u64() } else { std.num.parse_u64(place[colon + 1..slash]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 } }
+    Address { host: std.text.lower(place[..colon]), port: if port > 65535 { 0 } else { port.to_u16() }, mark, word: "${line[end..].trim()}" }
+}
+
+/// What is wrong with a server's address, if something is. Nobody has to call it to find that out.
+pub fn address_problem(address: str) -> Option<str> {
+    let a = Address.of(address)
+    if a.host.is_empty() || a.port == 0 || !a.word.is_empty() { return .Some("This isn't a server's address.") }
+    if a.mark.is_empty() && (try std.sys.Ipv4Addr.parse(a.host)) is .Ok(_) { return .Some(NO_MARK) }
+    if !a.mark.is_empty() && (a.mark.len() != MARK || letters_of(a.mark) is .None) { return .Some(NO_MARK) }
+    .None
+}
+
+/// Why there is no line to the server, for the player. What is meant for them is a sentence. Everything else is a note
+/// for the diary.
+fn Wire.excuse(w: Wire) -> str { if w.why.is_empty() { SILENT } else if w.why.ends_with(".") { w.why.clone() } else { STILL } }
+
+/// What a host hears while the server gives no code. While the next call goes on, what the last one said.
+pub fn Table.trouble(t: Table) -> str { if !t.post.open && !t.post.why.is_empty() { t.post.excuse() } else if t.calls > 0 && t.code.is_empty() { t.said.clone() } else { "" } }
+
+/// The game's encrypted line to the relay. It carries the bytes of a `Wire` made with `Wire.uplink`, and it is
+/// kept apart from that wire because Blood doesn't allow a TLS session in a list.
+pub linear enum Uplink {
+    Idle { known: Known }
+    /// Waiting for the certificate of a server with a mark.
+    Asking { socket: i32, rx: std.bytes.Bytes, since: u64, known: Known }
+    Greeting { socket: i32, hs: tls.TlsHandshake, rx: std.bytes.Bytes, tx: std.bytes.Bytes, since: u64, known: Known }
+    Open { socket: i32, session: tls.Session, rx: std.bytes.Bytes, tx: std.bytes.Bytes, known: Known }
+}
+
+/// Where the relay is. Kept between calls, because looking up its name takes a while.
+struct Known {
+    /// The name that was looked up.
+    host: str = ""
+    found: Vec<std.sys.SocketAddr> = []
+    /// Which of them to call next.
+    at: u64 = 0
+    /// Someone is looking the name up.
+    asked: bool = false
+    /// The last call broke, so the name may lead elsewhere by now.
+    old: bool = false
+    /// How many addresses in a row didn't answer this call, when to try the next, and whether one has said anything.
+    failed: u64 = 0
+    next: u64 = 0
+    spoken: bool = false
+    /// The name turned out to lead elsewhere while a call was going on.
+    moved: bool = false
+}
+
+/// Looks up names on another thread, because an answer can take many seconds when the network is down.
+pub service Guide {
+    fn ask(host: str) -> ();
+    /// What came of it, once.
+    fn answer() -> Option<Place>;
+}
+
+/// The addresses of a computer, or why there are none.
+pub struct Place { pub host: str, pub hosts: Vec<str> = [], pub trouble: str = "" }
+
+/// Waits for the answer. Only for that other thread.
+pub fn look_up(host: str) -> Place needs { std.sys.Dns, std.sys.Net } {
+    let hosts = std.sys.Dns.resolve(host) catch { _ => return Place { host: host.clone(), trouble: "No server has this address. Check it, and your connection." } }
+    if (try std.sys.Ipv4Addr.parse(host)) is .Ok(ip) && my_addresses().find({ a => !hosts_others(a) }) is .None {
+        // With IPv6 alone, a translator in the network reaches IPv4 addresses. This name shows where it is.
+        for a in translations(ip, std.sys.Dns.resolve("ipv4only.arpa") catch { _ => [] }) { hosts.push(a.clone()) }
+    }
+    Place { host: host.clone(), hosts }
+}
+
+/// Where a translator that answered these for "ipv4only.arpa" takes an IPv4 address, each place once.
+fn translations(ip: std.sys.Ipv4Addr, samples: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for a in samples { if translated(ip, a) is .Some(there) && !out.contains(there) { out.push(there) } }
+    out
+}
+
+/// The IPv6 address that leads to an IPv4 one, from what a network with a translator (NAT64) answers for "ipv4only.arpa".
+/// shortcut: only for a translator that puts it at the end, as nearly all do. RFC 6052 has the other places.
+fn translated(ip: std.sys.Ipv4Addr, sample: str) -> Option<str> {
+    let there = std.sys.Ipv6Addr.parse(sample) catch { std.Malformed { .. } => return .None }
+    let bytes = there.octets()
+    if bytes[12] != 192 || bytes[13] != 0 || bytes[14] != 0 || bytes[15] != 170 && bytes[15] != 171 { return .None }
+    for i in 0..4u64 { bytes[12 + i] = ip.octets()[i] }
+    .Some(std.sys.Ipv6Addr.from_octets(bytes).text())
+}
+
+pub fn Uplink.new() -> Uplink { .Idle { known: Known {} } }
+
+/// Moves what it can for `w`, and calls the relay first if needed. `relay` is what `Address.of` reads.
+pub fn Uplink.pump(move u: Uplink, mut w: Wire, relay: str, now: u64) -> Uplink needs { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    if w.road != .Uplink || !w.open {
+        let known = u.hang_up()
+        let _ = known.learn(Address.of(relay))
+        // By the next call it may be out of date.
+        known.old = true
+        return .Idle { known }
+    }
+    match move u {
+        .Idle { known } => reach(mut w, relay, move known, now)
+        .Asking { socket, rx, since, known } => {
+            let _ = known.learn(Address.of(relay))
+            // Whoever answered and hung up doesn't want this caller. Whoever can't be reached may be there in a moment.
+            if rx.len() == 0 && turned_down(socket) { return call_again(socket, mut w, move known, SILENT, now) }
+            let nothing = std.bytes.Bytes.new()
+            let open = trade(socket, mut rx, mut nothing, GREETING.len() + 2 + LONGEST_CERTIFICATE)
+            let to = Address.of(relay)
+            known.listen(mut w, rx.len() > 0, now)
+            match greeted_by(rx, to.mark) {
+                .Yes(roots) => {
+                    let luck = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return give_up(socket, mut w, move known, SILENT) }
+                    let hs = tls.TlsHandshake.client(tls.ClientConfig { server_name: .Dns { name: CALLED.clone() }, roots }, tls.array32(luck.view_of()), std.sys.Clock.wall())
+                    .Greeting { socket, hs, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), since, known }
+                }
+                .No => give_up(socket, mut w, move known, if web_page(rx) { LOGIN } else { STRANGER })
+                .Wait => {
+                    if !open { return give_up(socket, mut w, move known, SILENT) }
+                    if now < since + known.patience() { return .Asking { socket, rx, since, known } }
+                    call_again(socket, mut w, move known, SILENT, now)
+                }
+            }
+        }
+        .Greeting { socket, hs, rx, tx, since, known } => {
+            let _ = known.learn(Address.of(relay))
+            if !known.spoken && turned_down(socket) {
+                let _ = hs.abort()
+                return call_again(socket, mut w, move known, SILENT, now)
+            }
+            let before = rx.len()
+            let open = trade(socket, mut rx, mut tx, LONGEST)
+            known.listen(mut w, rx.len() > before, now)
+            if web_page(rx) {
+                let _ = hs.abort()
+                return give_up(socket, mut w, move known, LOGIN)
+            }
+            if rx.len() >= GREETING.len() && rx.view_range(0, GREETING.len()) == std.bytes.of_str(GREETING).view_of() {
+                let _ = hs.abort()
+                return give_up(socket, mut w, move known, NO_MARK)
+            }
+            if !open || now >= since + known.patience() {
+                let _ = hs.abort()
+                return call_again(socket, mut w, move known, SILENT, now)
+            }
+            let next = hs.step(mut rx, mut tx) catch { _ => {
+                let _ = trade(socket, mut rx, mut tx, LONGEST)
+                return give_up(socket, mut w, move known, "No secure line to the server. Check this computer's clock, and whether this network wants a login on a web page first.")
+            } }
+            match move next {
+                .NeedMore { hs } => .Greeting { socket, hs, rx, tx, since, known }
+                .Established { session, .. } => {
+                    let _ = hurry(socket)
+                    .Open { socket, session, rx, tx, known }
+                }
+            }
+        }
+        .Open { socket, session, rx, tx, known } => {
+            let _ = known.learn(Address.of(relay))
+            let (open, why) = ferry(mut session, socket, mut rx, mut tx, mut w, now)
+            if open { return .Open { socket, session, rx, tx, known } }
+            session.abort()
+            give_up(socket, mut w, move known, why)
+        }
+    }
+}
+
+/// Moves what it can between an encrypted line and its wire. Whether the line is still open, and what broke it.
+fn ferry(mut session: tls.Session, socket: i32, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut w: Wire, now: u64) -> (bool, str) needs { std.sys.Net } {
+    while w.outbox.len() > 0 && tx.len() < LOAD {
+        let n = std.num.min(w.outbox.len(), LOAD)
+        tx.reserve(tls.sealed_len(n))
+        if session.seal(w.outbox.view_range(0, n), mut tx) is .Ok(_) { w.spoke = now }
+        w.outbox.consume(n)
+    }
+    let open = trade(socket, mut rx, mut tx, w.most + 4)
+    // Nobody gets to fill the memory, but the last words of a line that closed are heard.
+    while !open || w.inbox.len() < w.most + 4 {
+        match session.open(mut rx, mut w.inbox, mut tx) catch { e => return (false, "The line broke: $e") } {
+            .NeedMore => break
+            .Data => w.heard = now
+            .Handled => {}
+            .PeerClosed => return (false, "")
+        }
+    }
+    if w.waiting() { w.heard = now }
+    (open, "")
+}
+
+/// Notes that the server said something. From then on it has time to finish, however slow the line is.
+fn Known.listen(mut k: Known, mut w: Wire, heard: bool, now: u64) {
+    if !heard { return }
+    k.spoken = true
+    w.heard = now
+}
+
+/// Takes the answer about the name, if it has come, or says why there is none. A call that is going on isn't disturbed.
+fn Known.learn(mut k: Known, to: Address) -> str needs { Guide } {
+    if !k.asked { return "" }
+    let place = Guide.answer() ?? return ""
+    k.asked = false
+    // It may be the answer to an earlier question, from before the player typed another address.
+    if place.host != to.host || k.host != to.host { return "" }
+    let found = std.sys.SocketAddr.from_dns(place.hosts, to.port) catch { std.Malformed { .. } => [] }
+    if found.is_empty() { return if place.trouble.is_empty() { UNREACHED.clone() } else { place.trouble } }
+    let same: Option<u64> = if k.found.is_empty() { .None } else { found.find_index({ a => a == k.found[k.at % k.found.len()] }) }
+    k.moved = same is .None
+    k.at = same ?? 0
+    k.found = found
+    k.old = false
+    ""
+}
+
+fn Known.patience(k: Known) -> u64 { if k.spoken { HELLO } else { FIRST_WORD } }
+
+/// Whether what came is a web page. That is how networks answer that want a login first.
+fn web_page(rx: std.bytes.Bytes) -> bool { rx.len() >= 5 && rx.view_range(0, 5) == std.bytes.of_str("HTTP/").view_of() }
+
+enum Greeted { Yes(tls.TrustStore), No, Wait }
+
+/// Whether a server showed the certificate that belongs to this mark. Then it is the only one to trust.
+fn greeted_by(rx: std.bytes.Bytes, mark: str) -> Greeted {
+    let head = GREETING.len()
+    let start = std.num.min(rx.len(), head)
+    if rx.view_range(0, start) != std.bytes.of_str(GREETING[..start]).view_of() { return .No }
+    if rx.len() < head + 2 { return .Wait }
+    let size = rx.view_range(head, head + 2)
+    let end = head + 2 + (size[0].to_u64() << 8 | size[1].to_u64())
+    if end > head + 2 + LONGEST_CERTIFICATE { return .No }
+    if rx.len() < end { return .Wait }
+    // A server says nothing more until it is spoken to.
+    if rx.len() > end { return .No }
+    let der = rx.view_range(head + 2, end)
+    try {
+        if mark_of(der)? != mark { return .No }
+        let roots = tls.TrustStore.new()
+        roots.insert_der(der)?
+        .Yes(roots)
+    } catch { tls.CertRejected { .. } => .No }
+}
+
+/// Finds the relay and starts the greeting, without waiting for an answer.
+fn reach(mut w: Wire, relay: str, move known: Known, now: u64) -> Uplink needs { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+    let k = move known
+    let to = Address.of(relay)
+    let name = to.host.clone()
+    if k.host != name { k = Known { host: name.clone() } }
+    // After a call that broke, the address known so far is called while someone looks the name up again.
+    if (k.found.is_empty() || k.old) && !k.asked {
+        Guide.ask(name)
+        k.asked = true
+    }
+    let trouble = k.learn(to)
+    if k.found.is_empty() && !trouble.is_empty() { return give_up(-1, mut w, move k, trouble) }
+    if k.found.is_empty() || now < k.next { return .Idle { known: k } }
+    k.moved = false
+    k.spoken = false
+    if !to.mark.is_empty() {
+        let line = Wire.dial(k.found[k.at % k.found.len()], now) catch { std.sys.IoError { kind, .. } => return call_again(-1, mut w, move k, if nobody_listens(kind) { SILENT } else { UNREACHED }, now) }
+        return .Asking { socket: line.socket, rx: std.bytes.Bytes.new(), since: now, known: k }
+    }
+    let roots = tls.TrustStore.system() catch { _ => return give_up(-1, mut w, move k, "This computer has no list of trusted signers.") }
+    let luck = std.sys.Random.bytes(32) catch { std.os.Errno { .. } => return give_up(-1, mut w, move k, UNREACHED) }
+    let line = Wire.dial(k.found[k.at % k.found.len()], now) catch { std.sys.IoError { kind, .. } => return call_again(-1, mut w, move k, if nobody_listens(kind) { SILENT } else { UNREACHED }, now) }
+    let hs = tls.TlsHandshake.client(tls.ClientConfig { server_name: .Dns { name }, roots }, tls.array32(luck.view_of()), std.sys.Clock.wall())
+    .Greeting { socket: line.socket, hs, rx: std.bytes.Bytes.new(), tx: std.bytes.Bytes.new(), since: now, known: k }
+}
+
+/// This address didn't answer. Tries the others, and for a moment the same ones again, before it gives up.
+fn call_again(socket: i32, mut w: Wire, move known: Known, why: str, now: u64) -> Uplink needs { std.sys.Net } {
+    if known.moved {
+        // None of the new ones has been called yet.
+        known.moved = false
+        known.failed = 0
+        known.next = now
+        if socket >= 0 { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
+        w.heard = now
+        return .Idle { known }
+    }
+    known.at += 1
+    known.failed += 1
+    if known.failed >= known.found.len() && now >= w.born + AGAIN { return give_up(socket, mut w, move known, why) }
+    if socket >= 0 { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
+    if known.failed % known.found.len() == 0 { known.next = now + SECOND }
+    w.heard = now
+    .Idle { known }
+}
+
+fn give_up(socket: i32, mut w: Wire, move known: Known, why: str) -> Uplink needs { std.sys.Net } {
+    if socket >= 0 { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
+    w.open = false
+    w.why = why.clone()
+    .Idle { known: known.rested() }
+}
+
+/// Ready for the next call.
+fn Known.rested(move k: Known) -> Known { Known { old: true, failed: 0, next: 0, ..k } }
+
+pub fn Uplink.close(move u: Uplink) needs { std.sys.Net } { let _ = u.hang_up() }
+
+fn Uplink.hang_up(move u: Uplink) -> Known needs { std.sys.Net } {
+    let known = match move u {
+        .Idle { known } => known
+        .Asking { socket, known, .. } => {
+            std.sys.Net.close_quiet(std.os.from_raw(socket))
+            known
+        }
+        .Greeting { socket, hs, known, .. } => {
+            let _ = hs.abort()
+            std.sys.Net.close_quiet(std.os.from_raw(socket))
+            known
+        }
+        .Open { socket, session, rx, tx, known } => {
+            session.close_notify(mut tx)
+            let _ = trade(socket, mut rx, mut tx, LONGEST)
+            std.sys.Net.close_quiet(std.os.from_raw(socket))
+            known
+        }
+    }
+    known.rested()
+}

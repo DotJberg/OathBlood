@@ -1,0 +1,532 @@
+namespace rules
+
+// Blood oaths. The blood of a player's own fallen squads fills their bowl, and once in a match a full bowl pays for
+// the great deed of their people. It costs no squad its turn.
+
+pub struct Oath {
+    /// As in units.txt.
+    pub people: str
+    pub name: str
+    pub help: str
+    /// Where it can be called down: on a place in sight, on an own squad, or on the whole army.
+    pub aim: Aim
+    /// How strong it is, each in its own way. Percent, mostly.
+    power: i32
+}
+
+const HUMANS: u64 = 0
+const ORCS: u64 = 1
+const DWARVES: u64 = 2
+const WOOD_ELVES: u64 = 3
+const WATER_ELVES: u64 = 4
+const MOUNTAIN_ELVES: u64 = 5
+const RYOLE: u64 = 6
+const RYOLE_BEASTS: u64 = 7
+const TIDEFOLK: u64 = 8
+const GNAWERS: u64 = 9
+const SAURIANS: u64 = 10
+const HIVE: u64 = 11
+const UNDEAD: u64 = 12
+const VAMPIRES: u64 = 13
+const GIANTS: u64 = 14
+const SPORELINGS: u64 = 15
+const CLOCKMAKERS: u64 = 16
+const AVIANS: u64 = 17
+/// Belongs to no people.
+pub const NO_OATH: u64 = 18
+
+/// By the numbers above.
+pub const OATHS: [Oath; 18] = [
+    Oath { people: "humans", name: "The Last Muster", help: "Your fallen squads stand up again beside one of yours, the best first, until 7% of your army's points are back. The last one may have fewer soldiers. They still have their go this round.", aim: .Friend, power: 7 }
+    Oath { people: "orcs", name: "The Red Hour", help: "The squads nearest to a place that have had their go have another one this round, one for each 500 points of your army.", aim: .Ground, power: 0 }
+    Oath { people: "dwarves", name: "The Mountain Stands", help: "A stone wall rises across the way, and all your squads, wherever they stand, soak up the next 20 damage.", aim: .Ground, power: 20 }
+    Oath { people: "wood-elves", name: "The Old Wood Wakes", help: "Forest grows over open ground. Enemies there can't move in their next go, and your squads there get 35% of their health back.", aim: .Ground, power: 35 }
+    Oath { people: "water-elves", name: "The River Breaks Loose", help: "Water runs over open ground. Enemies there lose 24% of a full squad's health, and move at half speed in their next go.", aim: .Ground, power: 24 }
+    Oath { people: "mountain-elves", name: "The White Wind", help: "Enemies around a place lose 14% of a full squad's health, move at half speed and do 30% less damage until their next go ends.", aim: .Ground, power: 14 }
+    Oath { people: "ryole", name: "Starfall", help: "Light falls from the sky. Whoever stands there, friend or enemy, loses 33% of a full squad's health, and walls and houses crack.", aim: .Ground, power: 33 }
+    Oath { people: "ryole-beasts", name: "The Great Hunt", help: "Your squads around a place move 2 tiles farther and hit 25% harder in their next go, and you see every enemy until its next go.", aim: .Ground, power: 0 }
+    Oath { people: "tidefolk", name: "The Sea Remembers", help: "Shallow water rises over open ground. Your squads there have their shields back, and 45% of their health.", aim: .Ground, power: 45 }
+    Oath { people: "gnawers", name: "A Thousand Tunnels", help: "The squads nearest to a place that haven't acted yet come up around it, one for each 500 points of your army and one more, but not close to an enemy base. They still have their go, and hit 25% harder in it.", aim: .Ground, power: 0 }
+    Oath { people: "saurians", name: "The Old Blood", help: "All your squads get 20% of their health back, and shake off poison and everything else that weakens or slows them. Riders, flyers and great beasts also move 2 tiles farther and hit 25% harder in their next go.", aim: .Around, power: 20 }
+    Oath { people: "hive", name: "The Hatching", help: "Your fallen squads hatch again beside one of yours at half strength, the cheapest first, until 7% of your army's points are back. They still have their go this round.", aim: .Friend, power: 7 }
+    Oath { people: "undead", name: "Nobody Dies Twice", help: "Your squads around a place take half of every blow, and none of them can fall, each until its next go.", aim: .Ground, power: 0 }
+    Oath { people: "vampires", name: "The Red Tithe", help: "Enemies around a place lose 22% of a full squad's health, and your squads there share what they lose.", aim: .Ground, power: 22 }
+    Oath { people: "giants", name: "When Mountains Walk", help: "The ground shakes. Walls, houses, bridges and crates around a place fall with whoever stands on them, and enemies there lose 18% of a full squad's health and can't move in their next go.", aim: .Ground, power: 18 }
+    Oath { people: "sporelings", name: "The Great Ring", help: "Spores cover the ground around a place. Your squads there get 32% of their health back, and enemies there are poisoned.", aim: .Ground, power: 32 }
+    Oath { people: "clockmakers", name: "Every Spring at Once", help: "All your squads have their skills and shields ready again, and clockwork gets 25% of its health back. Your dearest clockwork squads that have had their go have another one this round, one for each 500 points of your army and one more.", aim: .Around, power: 25 }
+    Oath { people: "avians", name: "All the Wings at Once", help: "A storm of wings. Enemies around a place lose 22% of a full squad's health and are thrown back 2 tiles, except engines and single great creatures.", aim: .Ground, power: 22 }
+]
+
+/// The own blood that fills a bowl, in percent of what the player brought.
+pub const BOWL: i32 = 30
+/// Nobody digs a tunnel this close to an enemy base.
+const WATCHED_GROUND: i32 = 5
+/// Those who rise or come up look for a free tile this far around.
+const CROWD: i32 = 3
+/// Steps that the hunt adds.
+const HUNT_STEPS: i32 = 2
+/// What falls from the sky does this to a wall or a house.
+const STAR_WRECK: i32 = 60
+/// More than any house can take.
+const LEVELLED: i32 = 100_000
+
+/// The oath of an army: that of the people with the most points in it.
+pub fn oath_of(book: Book, army: Vec<u64>) -> u64 {
+    let best = NO_OATH
+    let most: i32 = 0
+    for o in 0..OATHS.len() {
+        let points: i32 = 0
+        for u in army { if book.units[u].faction == OATHS[o].people { points += book.units[u].stats.cost } }
+        if points > most {
+            most = points
+            best = o
+        }
+    }
+    best
+}
+
+/// An army may choose the oath of a faction with at least this much of its points, in percent.
+pub const OATH_SHARE: i32 = 25
+/// Whether the oath is chosen when the bowl is full, and not with the army. For trying out both.
+pub const LATE_OATHS: bool = false
+
+/// The oaths an army may choose among: its own first, see `oath_of`, then the others in their order.
+pub fn oaths_of(book: Book, army: Vec<u64>) -> Vec<u64> {
+    let own = oath_of(book, army)
+    if own == NO_OATH { return [] }
+    let all: i32 = 0
+    for u in army { all += book.units[u].stats.cost }
+    let out = [own]
+    for o in 0..OATHS.len() {
+        let points: i32 = 0
+        for u in army { if book.units[u].faction == OATHS[o].people { points += book.units[u].stats.cost } }
+        if o != own && points > 0 && points * 100 >= all * OATH_SHARE { out.push(o) }
+    }
+    out
+}
+
+/// Where the chosen oath stands in the extras of an army: 0 for none, then those of `OATHS`, counted from 1.
+const OATH_AT: u32 = 8
+/// Only for the simulator: this army chooses when its bowl is full, whatever `LATE_OATHS` says.
+pub const LATE: u32 = 31 << OATH_AT
+
+/// The extras of an army with this oath chosen, or none.
+pub fn chose(extras: u32, oath: Option<u64>) -> u32 { extras % (1 << OATH_AT) + if oath is .Some(o) { (o.to_u32() + 1) << OATH_AT } else { 0 } }
+
+/// The oath that stands in the extras of an army.
+pub fn chosen(extras: u32) -> Option<u64> {
+    let n = extras >> OATH_AT
+    if n > 0 && n <= OATHS.len().to_u32() { .Some(n.to_u64() - 1) } else { .None }
+}
+
+/// What a player starts with: the oath of their army, or those it can still become.
+fn vowed(book: Book, army: Vec<u64>, extras: u32) -> Player {
+    let vows: u32 = 0
+    if LATE_OATHS || extras >> OATH_AT == LATE >> OATH_AT { for o in oaths_of(book, army) { vows = vows | (1u32 << o.to_u32()) } }
+    Player { team: 0, start: 0, vows, people: if vows != 0 { oath_of(book, army) } else { chosen(extras) ?? oath_of(book, army) } }
+}
+
+/// The oaths a player can keep when the bowl is full, the one the match began with first.
+pub fn Match.vows(m: Match, player: u64) -> Vec<u64> {
+    let p = m.players[player]
+    if p.people >= NO_OATH { return [] }
+    let out = [p.people]
+    for o in 0..OATHS.len() { if o != p.people && (p.vows >> o.to_u32()) & 1 == 1 { out.push(o) } }
+    out
+}
+
+/// How much blood a player's bowl holds, in points.
+pub fn Match.bowl_size(m: Match, player: u64) -> i32 { std.num.max(m.players[player].brought * m.bowl / 100, 1) }
+
+/// Whether a player's oath can be kept now or on their next turn.
+pub fn Match.brims(m: Match, player: u64) -> bool {
+    let p = m.players[player]
+    p.playing && !p.sworn && p.people < NO_OATH && m.bowl > 0 && p.bowl >= m.bowl_size(player)
+}
+
+/// How many squads a deed moves: one for each 500 points of the army.
+fn Match.calls(m: Match, player: u64) -> u64 { std.num.clamp((m.players[player].brought + 250) / 500, 1, 6).to_u64() }
+
+/// How far around a place the deed of oath `who` works.
+pub fn Match.deed_reach(m: Match, player: u64, who: u64) -> i32 {
+    let wide = std.num.clamp((m.players[player].brought + 250) / 1000 + 1, 1, 3)
+    if who is MOUNTAIN_ELVES | RYOLE_BEASTS | SPORELINGS | TIDEFOLK | DWARVES | UNDEAD { wide + 1 } else { wide }
+}
+
+/// Whether this player could keep oath `who` here, going by what their team knows. Whether they may order now is
+/// another question, see `may_order`.
+pub fn Match.can_swear(m: Match, p: u64, who: u64, at: Spot, known: Vec<bool>) -> bool {
+    if m.over || !m.brims(p) || !m.vows(p).contains(who) || !m.board.holds(at) { return false }
+    match OATHS[who].aim {
+        .Around => true
+        .Way => false
+        .Friend => m.squad_at(at) is .Some(i) && m.squads[i].owner == p && !m.risers(p, who).is_empty()
+        .Enemy => false
+        .Ground => {
+            if at.floor > 0 || who != GNAWERS && !m.sees_tile(m.players[p].team, at.x, at.y) { return false }
+            match who {
+                GNAWERS => m.digs_at(m.players[p].team, at, known) && !m.called(p, who, at).is_empty()
+                ORCS => !m.called(p, who, at).is_empty()
+                DWARVES => {
+                    let wall = m.deed_tiles(p, who, at, known)
+                    !wall.is_empty() && !m.shuts_in(wall)
+                }
+                _ => true
+            }
+        }
+    }
+}
+
+fn Match.digs_at(m: Match, team: u64, at: Spot, known: Vec<bool>) -> bool {
+    if m.board.tile(at.x, at.y).ground is .Water | .Bridge | .Building | .Shrine | .Wall | .Rocks { return false }
+    if m.squad_at(at) is .Some(i) && known[i] { return false }
+    [q for q in 0..m.players.len() if m.players[q].playing && m.players[q].team != team && !m.horde(q) && m.board.starts[m.players[q].start].base.steps_to(at) < WATCHED_GROUND].is_empty()
+}
+
+/// The tiles this player's deed works on, for the screen: those around a place, or the line of a wall.
+pub fn Match.deed_tiles(m: Match, p: u64, who: u64, at: Spot, known: Vec<bool>) -> Vec<Spot> {
+    match who {
+        // Where a hidden enemy stands, the player only finds out afterwards.
+        DWARVES => [s for s in m.wall_at(p, at) if m.squad_at(s) is .None || m.squad_at(s) is .Some(i) && !known[i]]
+        HUMANS | HIVE | SAURIANS | ORCS | GNAWERS | CLOCKMAKERS | NO_OATH => []
+        _ => m.disc(at, m.deed_reach(p, who))
+    }
+}
+
+/// The squads a deed calls: those of the orcs that act again, and those of the gnawers that dig.
+pub fn Match.called(m: Match, player: u64, who: u64, at: Spot) -> Vec<u64> {
+    let again = who == ORCS
+    if !again && who != GNAWERS { return [] }
+    let near = [i for i in 0..m.squads.len() if m.squads[i].owner == player && m.squads[i].hp > 0 && m.squads[i].acted() == again]
+    near.sort_by { a, b => if m.squads[a].at.steps_to(at) == m.squads[b].at.steps_to(at) { a.cmp(b) } else { m.squads[a].at.steps_to(at).cmp(m.squads[b].at.steps_to(at)) } }
+    near.truncate(m.calls(player) + if again { 0 } else { 1 })
+    near
+}
+
+/// The fallen squads of a player in the order their oath raises them.
+fn Match.risers(m: Match, player: u64, who: u64) -> Vec<u64> { m.fallen(player, who == HIVE) }
+
+/// The fallen squads of a player, the cheapest or the dearest first.
+fn Match.fallen(m: Match, player: u64, up: bool) -> Vec<u64> {
+    let out = [i for i in 0..m.squads.len() if m.squads[i].owner == player && m.squads[i].hp == 0 && m.squads[i].lost >= 0]
+    out.sort_by { a, b => {
+        let x = m.stats[m.squads[a].kind].cost
+        let y = m.stats[m.squads[b].kind].cost
+        if x == y { a.cmp(b) } else if up { x.cmp(y) } else { y.cmp(x) }
+    } }
+    out
+}
+
+fn Match.disc(m: Match, at: Spot, reach: i32) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for y in at.y - reach..at.y + reach + 1 {
+        for x in at.x - reach..at.x + reach + 1 {
+            let s = Spot { x, y }
+            if m.board.has(x, y) && s.steps_to(Spot { floor: 0, ..at }) <= reach { out.push(s) }
+        }
+    }
+    out
+}
+
+/// Whether a shrine or a base could no longer be walked to if these tiles were a wall. Several walls can do that together.
+fn Match.shuts_in(m: Match, wall: Vec<Spot>) -> bool {
+    let goals = [z.base for z in m.board.starts]
+    for z in m.shrines { goals.push(z.at) }
+    let steps = [step_cost(t, FOOT, false) for t in m.board.tiles]
+    let was = m.board.flood([goals[0]], steps, m.board.corners(steps), true)
+    for s in wall { steps[m.board.tile_index(s.x, s.y)] = NO_WAY }
+    let far = m.board.flood([goals[0]], steps, m.board.corners(steps), true)
+    goals.find_index({ g => far[m.board.tile_index(g.x, g.y)] == FAR_AWAY && was[m.board.tile_index(g.x, g.y)] < FAR_AWAY }) is .Some(_)
+}
+
+/// Where a wall would rise: across the way from the player's nearest squad to `at`. Shrines and bases stay open on
+/// all sides.
+fn Match.wall_at(m: Match, player: u64, at: Spot) -> Vec<Spot> {
+    let from = at
+    let least = 1000
+    for s in m.squads {
+        if s.owner == player && s.hp > 0 && s.at.steps_to(at) < least {
+            least = s.at.steps_to(at)
+            from = s.at
+        }
+    }
+    let upright = (at.x - from.x).abs() >= (at.y - from.y).abs()
+    let half = m.deed_reach(player, DWARVES)
+    let line = [if upright { Spot { x: at.x, y: at.y + n } } else { Spot { x: at.x + n, y: at.y } } for n in -half..half + 1]
+    let open = [z.base for z in m.board.starts]
+    for z in m.shrines { open.push(z.at) }
+    [s for s in line if m.board.has(s.x, s.y) && m.bare(s) && open.find_index({ o => o.steps_to(s) <= 1 }) is .None]
+}
+
+/// Open ground that a deed may change: no base, no shrine, and nothing built.
+fn Match.bare(m: Match, s: Spot) -> bool {
+    let t = m.board.tile(s.x, s.y)
+    t.house < 0 && t.ground is .Plain | .Road | .Stumps | .Stubble | .Crops && m.board.starts.find_index({ z => z.base.x == s.x && z.base.y == s.y }) is .None
+}
+
+/// Turns open ground into something else.
+fn Match.lay(mut m: Match, places: Vec<Spot>, tile: Tile) {
+    for s in places { if m.bare(s) { m.board.turn(s.x, s.y, tile) } }
+    m.terrain += 1
+    for team in 0..m.score.len() { m.relook(team) }
+}
+
+/// The nearest free tile around a place that a unit can stand on.
+fn Match.room_near(m: Match, at: Spot, u: Stats) -> Option<Spot> {
+    let best: Option<Spot> = .None
+    for s in m.disc(at, CROWD) {
+        if m.squad_at(s) is .Some(_) || !m.stands(u, s) || m.board.tile(s.x, s.y).ground is .Shrine { continue }
+        if best is .None || best is .Some(b) && s.steps_to(at) < b.steps_to(at) { best = .Some(s) }
+    }
+    best
+}
+
+/// Keeps the oath of the player whose turn it is.
+fn Match.swear(mut m: Match, at: Spot, oath: Option<u64>) fails { Illegal } {
+    let p = m.turn
+    let team = m.players[p].team
+    let who = oath ?? m.players[p].people
+    if !m.can_swear(p, who, at, m.known_to(team)) { fail illegal("that oath can't be kept there now") }
+    m.orders.push(.Swear { at, oath })
+    m.back.clear()
+    m.players[p].people = who
+    let power = OATHS[who].power
+    let reach = m.deed_reach(p, who)
+    let called = m.called(p, who, at)
+    let wall = m.wall_at(p, at)
+    m.players[p].sworn = true
+    m.events.push(.Swore { player: p, at: if OATHS[who].aim is .Around { .None } else { .Some(at) } })
+    let around = m.disc(at, reach)
+    // Trees and water don't come into a house, but light, wind and the call to hunt do.
+    let near = [i for i in 0..m.squads.len() if m.squads[i].hp > 0 && m.squads[i].at.steps_to(at) <= reach && (!(who is WOOD_ELVES | WATER_ELVES | TIDEFOLK | SPORELINGS) || !(m.board.tile(m.squads[i].at.x, m.squads[i].at.y).ground is .Building))]
+    let mine = [i for i in near if m.squads[i].owner == p]
+    let foes = [i for i in near if m.team_of(i) != team]
+    // The dearest clockwork that has acted is wound up again.
+    let wound = [i for i in 0..m.squads.len() if m.squads[i].owner == p && m.squads[i].hp > 0 && m.squads[i].acted() && m.stats[m.squads[i].kind].has(CLOCKWORK)]
+    wound.sort_by { a, b => m.stats[m.squads[b].kind].cost.cmp(m.stats[m.squads[a].kind].cost) }
+    wound.truncate(m.calls(p) + 1)
+    // Whoever is hurt was hurt by this player.
+    let hand = m.squads.find_index({ s => s.owner == p && s.hp > 0 }) ?? return
+    match who {
+        HUMANS | HIVE => m.raise(p, at, m.players[p].brought * power / 100)
+        ORCS => for i in called { m.wake(i) }
+        DWARVES => {
+            m.lay([s for s in wall if m.squad_at(s) is .None], Tile { ground: .Wall, hp: WALL_HP })
+            for i in 0..m.squads.len() { if m.squads[i].owner == p && m.squads[i].hp > 0 { m.squads[i].barrier = std.num.max(m.squads[i].barrier, power) } }
+        }
+        WOOD_ELVES => {
+            m.lay(around, Tile { ground: .Forest })
+            for i in mine { m.heal(i, m.share(i, power)) }
+            // Whoever just got free of a snare can walk for a turn, as with every other snare.
+            for i in foes { if !m.squads[i].has(FREED) { m.squads[i].effects = m.squads[i].effects | SNARED } }
+        }
+        WATER_ELVES => {
+            m.lay(around, Tile { ground: .Ford })
+            for i in foes {
+                m.mark(i, SLOWED)
+                m.hurt(hand, i, m.share(i, power))
+            }
+        }
+        MOUNTAIN_ELVES => for i in foes {
+            m.mark(i, SLOWED | COWED)
+            m.hurt(hand, i, m.share(i, power))
+        }
+        RYOLE => {
+            for i in near { m.hurt(hand, i, m.share(i, power)) }
+            m.shatter(hand, around, STAR_WRECK)
+        }
+        RYOLE_BEASTS => {
+            for i in mine { m.squads[i].effects = m.squads[i].effects | ROUSED | HUNTING }
+            for i in 0..m.squads.len() { if m.squads[i].hp > 0 && m.team_of(i) != team { m.squads[i].hunted = m.squads[i].hunted | (1u32 << team.to_u32()) | m.side(i) } }
+        }
+        TIDEFOLK => {
+            m.lay(around, Tile { ground: .Ford })
+            for i in mine {
+                m.squads[i].shield = std.num.max(m.squads[i].shield, m.stats[m.squads[i].kind].soak())
+                m.heal(i, m.share(i, power))
+            }
+        }
+        GNAWERS => for i in called {
+            let .Some(to) = m.room_near(at, m.stats[m.squads[i].kind]) else { continue }
+            m.shift(i, to)
+            m.squads[i].effects = m.squads[i].effects | ROUSED
+        }
+        SAURIANS => for i in 0..m.squads.len() {
+            if m.squads[i].owner != p || m.squads[i].hp == 0 { continue }
+            m.squads[i].effects = m.squads[i].effects & ~(POISONED | LASTING | LASTING << DUE)
+            if m.stats[m.squads[i].kind].class is CAVALRY | MONSTER | FLYER { m.squads[i].effects = m.squads[i].effects | ROUSED | HUNTING }
+            m.heal(i, m.share(i, power))
+        }
+        UNDEAD => for i in mine { m.mark(i, DEATHLESS) }
+        VAMPIRES => {
+            let taken: i32 = 0
+            for i in foes {
+                let had = m.squads[i].hp
+                m.hurt(hand, i, m.share(i, power))
+                taken += had - m.squads[i].hp
+            }
+            // Whoever needs the least drinks first and leaves the rest to the others.
+            mine.sort_by { a, b => (m.stats[m.squads[a].kind].hp - m.squads[a].hp).cmp(m.stats[m.squads[b].kind].hp - m.squads[b].hp) }
+            for n in 0..mine.len() {
+                let had = m.squads[mine[n]].hp
+                m.heal(mine[n], (taken + (mine.len() - n).to_i32() - 1) / (mine.len() - n).to_i32())
+                taken -= m.squads[mine[n]].hp - had
+            }
+        }
+        GIANTS => {
+            for i in foes {
+                if !m.squads[i].has(FREED) { m.mark(i, SNARED) }
+                m.hurt(hand, i, m.share(i, power))
+            }
+            m.shatter(hand, around, LEVELLED)
+        }
+        SPORELINGS => {
+            m.sprout(m.players[p].team, around)
+            for i in mine { m.heal(i, m.share(i, power)) }
+            for i in foes { m.mark(i, POISONED) }
+        }
+        CLOCKMAKERS => for i in 0..m.squads.len() {
+            if m.squads[i].owner != p || m.squads[i].hp == 0 { continue }
+            let u = m.stats[m.squads[i].kind]
+            m.squads[i] = Squad { wait: 0, shield: std.num.max(m.squads[i].shield, u.soak()), ..m.squads[i] }
+            if u.has(CLOCKWORK) { m.heal(i, m.share(i, power)) }
+            if wound.contains(i) { m.wake(i) }
+        }
+        AVIANS => {
+            // The farthest go first and make room for the rest.
+            foes.sort_by { a, b => m.squads[b].at.steps_to(at).cmp(m.squads[a].at.steps_to(at)) }
+            for i in foes {
+                m.hurt(hand, i, m.share(i, power))
+                let v = m.stats[m.squads[i].kind]
+                if m.squads[i].hp > 0 && v.class != ENGINE && !v.is_huge() && m.squads[i].at.steps_to(at) > 0 { m.shove(hand, at, i) }
+            }
+        }
+        _ => {}
+    }
+    m.settle()
+    // The deed may have cost the squad of this go, or the last one.
+    if !m.over && (!m.players[m.turn].playing || m.chosen is .Some(c) && m.squads[c].hp == 0) { m.pass() }
+}
+
+/// Brings fallen squads back around a place until the purse is empty. The last one comes with fewer fighters.
+fn Match.raise(mut m: Match, player: u64, at: Spot, purse: i32) {
+    let half = m.players[player].people == HIVE
+    let left = purse
+    for i in m.risers(player, m.players[player].people) {
+        let u = m.stats[m.squads[i].kind]
+        let most = if half { (u.hp + 1) / 2 } else { u.hp }
+        let hp = std.num.min(most, left * u.hp / u.cost)
+        if hp * 5 < u.hp { return }
+        let .Some(to) = m.room_near(at, u) else { continue }
+        left -= u.cost * hp / u.hp
+        m.rise(i, to, hp, false)
+    }
+}
+
+/// A fallen squad stands up again. `done` says that it has to wait for the next round.
+fn Match.rise(mut m: Match, i: u64, to: Spot, hp: i32, done: bool) {
+    let s = m.squads[i]
+    m.squads[i] = Squad { kind: s.kind, owner: s.owner, at: to, hp, shield: m.stats[s.kind].soak(), done }
+    for t in 0..m.score.len() { m.mourned.remove((i, t)) }
+    m.set_at(to, i.to_i32())
+    m.look(i)
+    m.events.push(.Rose { squad: i, at: to, teams: m.watchers(i) })
+}
+
+// ---- For computer players ----
+
+/// They wait for a deed worth this much of their army, in percent. Once more than half of it is gone they take less.
+const WORTHY: i32 = 3
+const DESPERATE: i32 = 1
+/// So many places are looked at closely.
+const PLACES: u64 = 6
+
+/// Keeps the oath of the player whose turn it is, if it is worth it now. `walk` is how far each tile is from `goals`.
+fn Match.keep_oath(mut m: Match, known: Vec<bool>, goals: Vec<Spot>, walk: Vec<i32>) -> bool {
+    let p = m.turn
+    if !m.brims(p) { return false }
+    let brought = m.players[p].brought
+    // What the deed does to someone it can't see must not tell it anything.
+    let trial = m.clone()
+    trial.forget(m.players[p].team, known)
+    let before = trial.fortune(known, walk)
+    let best: Option<(Spot, u64)> = .None
+    let least = brought * if m.army_left(p) * 2 < brought { DESPERATE } else { WORTHY } / 100
+    for who in m.vows(p) { for at in m.oath_places(who, known, goals) {
+        let after = trial.clone()
+        if !(try { after.swear(at, .Some(who))?; true } catch { Illegal { .. } => false }) { continue }
+        let gain = after.fortune(known, walk) - before
+        if gain > least {
+            least = gain
+            best = .Some((at, who))
+        }
+    } }
+    let .Some((at, who)) = best else { return false }
+    try { m.swear(at, if who == m.players[p].people { .None } else { .Some(who) })?; true } catch { Illegal { .. } => false }
+}
+
+/// The places where the deed of oath `who` would touch the most squads, best first.
+fn Match.oath_places(m: Match, who: u64, known: Vec<bool>, goals: Vec<Spot>) -> Vec<Spot> {
+    let p = m.turn
+    let team = m.players[p].team
+    let mine = [Spot { floor: 0, ..m.squads[i].at } for i in 0..m.squads.len() if m.squads[i].owner == p && m.squads[i].hp > 0]
+    let foes = [Spot { floor: 0, ..m.squads[i].at } for i in 0..m.squads.len() if m.squads[i].hp > 0 && known[i] && m.team_of(i) != team]
+    let places = [s for s in mine]
+    for f in foes {
+        places.push(f)
+        // Halfway to the nearest of its own.
+        let near = f
+        for s in mine { if near == f || s.steps_to(f) < near.steps_to(f) { near = s } }
+        places.push(Spot { x: (near.x + f.x) / 2, y: (near.y + f.y) / 2 })
+    }
+    if who == GNAWERS {
+        places = []
+        for g in goals { for s in m.disc(g, WATCHED_GROUND) { if (s.x + s.y) % 2 == 0 { places.push(s) } } }
+    }
+    let reach = m.deed_reach(p, who)
+    let ranked: Vec<(i32, Spot)> = []
+    for s in places {
+        if ranked.find_index({ r => r.1 == s }) is .Some(_) || !m.can_swear(p, who, s, known) { continue }
+        let a = [c for c in mine if c.steps_to(s) <= reach].len().to_i32()
+        let b = [c for c in foes if c.steps_to(s) <= reach].len().to_i32()
+        ranked.push((match who {
+            WATER_ELVES | MOUNTAIN_ELVES | GIANTS | AVIANS => b
+            WOOD_ELVES | DWARVES | VAMPIRES | SPORELINGS => a + b
+            RYOLE => b - a
+            // Not into the thick of it.
+            GNAWERS => -b
+            _ => a
+        }, s))
+    }
+    ranked.sort_by { a, b => b.0.cmp(a.0) }
+    [ranked[n].1 for n in 0..std.num.min(ranked.len(), PLACES)]
+}
+
+/// Roughly how well the player whose turn it is stands, in points: what both sides have left, what can strike this
+/// turn, what the enemy can do in the next, and the way that is still to go.
+fn Match.fortune(m: Match, known: Vec<bool>, walk: Vec<i32>) -> i32 {
+    let team = m.players[m.turn].team
+    let foes = [i for i in 0..m.squads.len() if known[i] && m.squads[i].hp > 0 && m.team_of(i) != team]
+    let total: i32 = 0
+    for e in foes { total -= m.worth(e, std.num.max(m.squads[e].hp - if m.squads[e].has(POISONED) { m.share(e, POISON) } else { 0 }, 0)) }
+    for i in 0..m.squads.len() {
+        let s = m.squads[i]
+        if s.owner != m.turn || s.hp == 0 { continue }
+        let u = m.stats[s.kind]
+        let worth = m.worth(i, s.hp)
+        total += worth - 15 * std.num.min(walk[m.board.tile_index(s.at.x, s.at.y)], 100) / u.moves
+        if u.skill != NO_SKILL && s.wait == 0 { total += worth / 12 }
+        let reach = m.steps_left(i, known) + u.far
+        if !s.done && !s.struck && foes.find_index({ e => m.squads[e].at.steps_to(s.at) <= reach }) is .Some(_) { total += worth * (if s.has(ROUSED) { 38 } else { 30 }) / 100 }
+        let pain: i32 = 0
+        for e in foes {
+            let f = m.squads[e]
+            let v = m.stats[f.kind]
+            let moves = if f.has(SNARED) { 0 } else if f.has(SLOWED) { (v.moves + 1) / 2 } else { v.moves }
+            if f.at.steps_to(s.at) <= moves + v.far { pain += m.rough(f, s) * (if f.has(COWED) { 100 - WARCRY_PENALTY } else { 100 }) / 100 }
+        }
+        if s.has(DEATHLESS) { pain /= 2 }
+        total -= m.worth(i, std.num.max(pain - s.barrier - s.shield, 0)) / 2
+    }
+    total
+}

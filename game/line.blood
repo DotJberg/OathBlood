@@ -1,0 +1,83 @@
+namespace game
+
+/// The connection to other players. At most one of the two lists has an entry: `table` when hosting,
+/// `guest` when visiting. They are lists because Blood can't change a value inside an `Option`.
+pub struct Line {
+    pub table: Vec<online.Table> = []
+    pub guest: Vec<online.Guest> = []
+    /// Said goodbye. The line closes once that is on its way.
+    parting: bool = false
+    /// The others in the room were told that this player is away building an army.
+    building: bool = false
+}
+
+fn Line.alone(l: Line) -> bool { l.table.is_empty() && l.guest.is_empty() }
+
+/// Whether someone on another computer plays this player.
+fn Line.is_person(l: Line, player: u64) -> bool { !l.guest.is_empty() || !l.table.is_empty() && l.table[0].is_human(player) }
+
+/// Who else has lost the connection.
+fn Line.away(l: Line) -> Vec<online.Absence> { if !l.table.is_empty() { l.table[0].away() } else if !l.guest.is_empty() { l.guest[0].away() } else { [] } }
+
+/// Whether the screen is still behind on what the host said.
+fn Line.busy(l: Line) -> bool { !l.guest.is_empty() && (l.guest[0].waiting() || l.guest[0].behind()) }
+
+/// Why the match can't go on.
+fn Line.lost(l: Line) -> Option<str> {
+    if !l.table.is_empty() { return l.table[0].cut.clone() }
+    if l.guest.is_empty() || l.guest[0].behind() { .None } else { l.guest[0].cut() }
+}
+
+/// Whether the way from a match leads back to the room, while the line is still there. A host's match has to be
+/// finished for that, `over`, and one who plays alone has no room.
+fn Line.stays(l: Line, over: bool) -> bool {
+    for g in l.guest { return g.ended is .None }
+    !l.table.is_empty() && l.table[0].online() && l.table[0].cut is .None && over
+}
+
+/// A guest who goes before the match is `over` gives it up and waits for the others in the room.
+fn Line.sit_out(mut l: Line, over: bool) needs { std.sys.Net } { for g in mut l.guest { if !over && !g.over() { g.sit_out() } } }
+
+/// Tells the room once when this player goes to build an army or to recruit, and when they are back.
+fn Line.build(mut l: Line, on: bool) {
+    if on == l.building { return }
+    l.building = on
+    for t in mut l.table { t.build(on) }
+    for g in mut l.guest { g.build(on) }
+}
+
+fn Line.hang_up(mut l: Line) needs { std.sys.Net } {
+    for t in mut l.table { t.close() }
+    for g in mut l.guest { g.close() }
+    l.table.clear()
+    l.guest.clear()
+    l.parting = false
+    l.building = false
+}
+
+/// Leaves for good: a guest gives up their seat, a host ends the match.
+fn Line.leave(mut l: Line) needs { std.sys.Net } {
+    for t in mut l.table { t.leave() }
+    for g in mut l.guest { g.leave() }
+    l.parting = true
+}
+
+/// Back from the join screen. Only a place that is kept for a broken line stays kept. Everyone else says goodbye, also one
+/// who is still being let in: their place would stand empty in the room for minutes, and calling again would take another.
+fn Line.back_out(mut l: Line) needs { std.sys.Net } { if l.guest.any({ g => g.hope() is .Some(_) }) { l.hang_up() } else { l.leave() } }
+
+/// Lets the line to the relay carry this connection, if it goes that way. A guest's relay is the one in their invite.
+fn Line.carry(mut l: Line, move up: online.Uplink, relay: str) -> online.Uplink needs { std.sys.Net, online.Guide, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let up = move up
+    if !l.table.is_empty() {
+        up = up.pump(mut l.table[0].post, relay, now)
+    } else if !l.guest.is_empty() {
+        up = up.pump(mut l.guest[0].wire, l.guest[0].server(), now)
+    } else {
+        up.close()
+        return online.Uplink.new()
+    }
+    if l.parting { l.hang_up() }
+    up
+}

@@ -1,0 +1,194 @@
+namespace game
+
+// A small update: the new version made out of the old one and a patch, which `pack/patch` writes. A patch begins with
+// `patch` and the length of its list, 16 bytes in all. The list names every file of the new version, then where its bytes
+// come from, in their order. After the list lie the new bytes themselves:
+//     file x 5000 SHA-256 Contents/MacOS/Blood     `x` for a program, else `-`
+//     old 0 4000 Contents/MacOS/Blood              4000 bytes from the start of this file of the old version
+//     new 1000                                     the next 1000 new bytes
+// On Linux the game is a single file, called `.`. A patch comes from the internet, so nothing in it is believed: its own
+// SHA-256 was compared before, names stay inside the game's folder, and all numbers are checked before a byte is written.
+
+struct Made { path: str, runs: bool, size: u64, sum: str, pieces: Vec<Span> = [] }
+
+/// `from` is a file of the old version, or empty for the patch itself.
+struct Span { from: str, at: u64, len: u64 }
+
+const HEAD: u64 = 16
+
+/// Longer than any list of ours, which has about 10,000 files.
+const LONGEST_LIST: u64 = 16_000_000
+
+/// Whether a name leads to something inside the game's folder. `pack/patch` has the same rule.
+fn in_game(path: str) -> bool {
+    if path == "." { return true }
+    for part in path.split("/") { if part.ends_with(".") || !plain(part.replace("_", "")) { return false } }
+    true
+}
+
+fn count(word: str) -> Option<u64> { .Some(std.num.parse_u64(word) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }) }
+
+/// The files that a list names. `at` is where the new bytes begin in a patch of `size` bytes, and all the files together
+/// may have `most`. `.None` if anything in it isn't right.
+fn made_of(list: str, at: u64, size: u64, most: u64) -> Option<Vec<Made>> {
+    let out: Vec<Made> = []
+    // Where the next new bytes are, what the files may still have, and what the last one still needs.
+    let (next, left, open) = (at, most, 0u64)
+    for line in list.lines() {
+        let words = line.split(" ")
+        if words[0] == "file" && words.len() == 5 {
+            let n = count(words[2])?
+            if open != 0 || n > left || words[1] != "x" && words[1] != "-" || !in_game(words[4]) { return .None }
+            left -= n
+            open = n
+            out.push(Made { path: words[4].clone(), runs: words[1] == "x", size: n, sum: words[3].clone() })
+            continue
+        }
+        let piece = if words[0] == "old" && words.len() == 4 && in_game(words[3]) {
+            Span { from: words[3].clone(), at: count(words[1])?, len: count(words[2])? }
+        } else if words[0] == "new" && words.len() == 2 {
+            Span { from: "", at: next, len: count(words[1])? }
+        } else { return .None }
+        if out.is_empty() || piece.len == 0 || piece.len > open { return .None }
+        open -= piece.len
+        if piece.from.is_empty() {
+            if piece.len > size - next { return .None }
+            next += piece.len
+        }
+        out[out.len() - 1].pieces.push(piece)
+    }
+    if open != 0 || next != size || out.is_empty() { .None } else { .Some(out) }
+}
+
+fn words_at(fd: std.os.Fd, at: u64, len: u64) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read_exact_at(fd, at, len)?
+    .Some(std.text.from_utf8(bytes) catch { std.Malformed { .. } => return .None })
+}
+
+/// Reads the list of a patch.
+fn read_patch(file: str, most: u64) -> Option<Vec<Made>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let patch = std.sys.Fs.open(file, .Read)?
+    defer std.sys.Fs.close_quiet(move patch)
+    let size = std.sys.Fs.size(patch)?
+    if size < HEAD { return .None }
+    let head = (words_at(patch, 0, HEAD)?)?
+    if !head.starts_with("patch ") { return .None }
+    let long = count(head[6..].trim())?
+    if long > size - HEAD || long > LONGEST_LIST { return .None }
+    made_of((words_at(patch, HEAD, long)?)?, HEAD + long, size, most)
+}
+
+fn under(folder: str, path: str) -> str { if path == "." { folder.clone() } else { "$folder/$path" } }
+
+/// Makes the files at `new` out of those at `old`, where nothing may be yet. False if the patch doesn't fit, or if `halt`
+/// stopped it.
+fn assemble(files: Vec<Made>, patch: str, old: str, new: str, halt: std.sync.Atomic<bool>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for f in files {
+        for p in f.pieces {
+            if p.from.is_empty() { continue }
+            let there = std.sys.Fs.stat(under(old, p.from))?
+            if !(there.kind is .File) || p.at > there.len || p.len > there.len - p.at { return false }
+        }
+    }
+    let piece = std.bytes.Bytes.with_capacity(1 << 20)
+    for f in files {
+        let path = under(new, f.path)
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        // Fails if it is there, so a list can't name a file twice.
+        let to = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+        defer std.sys.Fs.close_quiet(move to)
+        let hash = std.crypto.Sha256.new()
+        for p in f.pieces {
+            let from = std.sys.Fs.open(if p.from.is_empty() { patch.clone() } else { under(old, p.from) }, .Read)?
+            defer std.sys.Fs.close_quiet(move from)
+            let done: u64 = 0
+            while done < p.len {
+                if halt.load(.Relaxed) { return false }
+                piece.clear()
+                let want = std.num.min(p.len - done, 1 << 20)
+                if std.sys.Fs.read_at(from, p.at + done, want, mut piece)? != want { return false }
+                hash.update(piece.view_of())
+                std.sys.Fs.write_all(to, piece.view_of())?
+                done += want
+            }
+        }
+        if std.enc.hex_32(hash.finish()) != f.sum { return false }
+        if std.os.target() is .Windows {} else { std.sys.set_file_mode(to, if f.runs { 0o755 } else { 0o644 })? }
+        std.sys.Fs.sync(to, .Stable)?
+    }
+    true
+}
+
+/// Makes the new version beside the old one out of the small package, which was found right. False if it doesn't fit.
+fn Home.patched(h: Home, o: Release, halt: std.sync.Atomic<bool>) -> bool needs { std.sys.Fs } {
+    let new = if std.os.target() is .Windows { "${h.game}/new" } else { "${h.game}.new" }
+    clear_away(new)
+    try {
+        let patch = o.package().file
+        // An installer keeps files that are the same only once, so it can be smaller than what it holds.
+        let files = (read_patch(patch, o.full.size * 2)?) ?? return false
+        // On Linux the new version is the whole package, byte for byte.
+        if std.os.target() is .Linux && (files.len() != 1 || files[0].path != "." || files[0].sum != o.full.sum) { return false }
+        assemble(files, patch, h.game, new, halt)? && [p.1.clone() for p in h.parts() if !exists(p.1)].is_empty()
+    } catch { std.sys.IoError { .. } => false }
+}
+
+test "a list that leads out of the game's folder, or whose numbers don't fit, is refused" {
+    // Three old bytes and two new ones. The patch has 102 bytes, of which the list ends at 100.
+    let good = "file x 5 $SUM Contents/MacOS/Blood\nold 0 3 Contents/_CodeSignature/x\nnew 2\n"
+    assert made_of(good, 100, 102, 5) is .Some(l) && l.len() == 1 && l[0].runs && l[0].pieces[1].at == 100
+    assert made_of("file - 5 $SUM .\nold 0 3 .\nnew 2\n", 100, 102, 5) is .Some(_)
+    for path in ["../x", "a/../../x", "/etc/x", "a//x", "", "a/.", "a/", "./x", "C:/x", "a\\..\\x", "a:x", "~/x", "a./x"] {
+        assert made_of(good.replace("Contents/MacOS/Blood", path), 100, 102, 5) is .None
+        assert made_of(good.replace("Contents/_CodeSignature/x", path), 100, 102, 5) is .None
+    }
+    // Larger than allowed, more or fewer new bytes than there are, files not filled or filled too far.
+    for (at, size, most) in [(100u64, 102u64, 4u64), (100, 101, 5), (100, 103, 5)] { assert made_of(good, at, size, most) is .None }
+    let max = "18446744073709551615"
+    for (was, now) in [("x 5", "x 6"), ("x 5", "x 4"), ("x 5", "x $max"), ("0 3", "0 $max"), ("new 2", "new $max"), ("new 2", "new 0"), ("new 2", "new -2"), ("new 2", "link 2"), ("file x", "file s")] {
+        assert made_of(good.replace(was, now), 100, 102, 5) is .None
+    }
+    for list in ["", "new 2\n", "old 0 3 a\n", "$good\n", "$good\n$good"] { assert made_of(list, 100, 102, 5) is .None }
+}
+
+/// Writes a patch as `pack/patch` does.
+fn put_patch(path: str, list: str, new: str) needs { std.sys.Fs } fails { std.sys.IoError } { put(path, "patch ${"0".repeat(9 - "${list.len()}".len())}${list.len()}\n$list$new")? }
+
+/// Whether the patch at `$dir/patch` makes `$dir/new` out of `$dir/old`.
+fn patches(dir: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let files = (read_patch("$dir/patch", 1000)?) ?? return false
+    clear_away("$dir/new")
+    assemble(files, "$dir/patch", "$dir/old", "$dir/new", std.sync.Atomic.new(false)) catch { std.sys.IoError { .. } => false }
+}
+
+fn hash_of(words: str) -> str { std.enc.hex_32(std.crypto.sha256(std.bytes.of_str(words).view_of())) }
+
+test "a folder is made out of old pieces and new bytes, and only if every sum is right" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("patch")?.keep()
+        std.sys.Fs.make_dir_all("$dir/old/data/maps")?
+        for (path, words) in [("Blood", "old program"), ("data/maps/one.txt", "a map"), ("data/gone.txt", "gone")] { put("$dir/old/$path", words)? }
+        let list = "file x 11 ${hash_of("new program")} Blood\nnew 3\nold 3 8 Blood\nfile - 5 ${hash_of("a map")} data/maps/two.txt\nold 0 5 data/maps/one.txt\nfile - 0 ${hash_of("")} data/empty.txt\n"
+        put_patch("$dir/patch", list, "new")?
+        assert patches(dir)? && read("$dir/new/Blood") == "new program" && read("$dir/new/data/maps/two.txt") == "a map"
+        assert exists("$dir/new/data/empty.txt") && !exists("$dir/new/data/gone.txt") && read("$dir/old/Blood") == "old program"
+        // New bytes that aren't the right ones, a file named twice, a piece beyond the end of the old file, or of none.
+        put_patch("$dir/patch", list, "now")?
+        assert !patches(dir)?
+        put_patch("$dir/patch", list.replace("data/maps/two.txt", "Blood"), "new")?
+        assert !patches(dir)?
+        for (was, now) in [("old 3 8 Blood", "old 4 8 Blood"), ("old 3 8 Blood", "old 18446744073709551615 8 Blood"), ("0 5 data/maps/one.txt", "0 5 data/maps/six.txt"), ("0 5 data/maps/one.txt", "0 5 data/maps")] {
+            put_patch("$dir/patch", list.replace(was, now), "new")?
+            // Seen before anything is written.
+            assert !patches(dir)? && !exists("$dir/new")
+        }
+        // An old file that somebody changed.
+        put_patch("$dir/patch", list, "new")?
+        put("$dir/old/data/maps/one.txt", "a nap")?
+        assert !patches(dir)?
+        for torn in ["", "patch", "patch 99999999\n", "patch 999999999\nx", "gz\n0123456789abcdef"] {
+            put("$dir/patch", torn)?
+            assert !patches(dir)?
+        }
+    }
+}

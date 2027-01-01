@@ -1,0 +1,162 @@
+namespace sim.armies
+
+// Plays armies that come from what a player owns. `sim/armies.py` asks the questions; this plays the matches.
+// To build: blood build sim.armies.main -o build/armies
+//
+// An army is HOW:WHAT. HOW is `pick`, chosen for the map as a sensible player would (rules/drafter.blood), or `any`,
+// by chance. WHAT is what the player owns: a faction's starting army, more boxes on top as in `orcs+5`, `all`, or a
+// list of units, to try another starting army.
+// `as:hard` is what a computer player of that level brings in the game.
+// Without a HOW it is a list of units, such as `raiders*3,troll`, played as it stands.
+
+@derive(cli.Command)
+pub struct ArmiesOptions {
+    @cli.Command(positional: true, help: "Map name")
+    map: str
+    @cli.Command(short: "a", help: "Armies, separated by semicolons. Each match shuffles them and seats as many as there are places")
+    armies: str
+    @cli.Command(short: "n", help: "Matches", default: "400")
+    games: u64
+    @cli.Command(short: "p", help: "Points per army", default: "1000")
+    points: i32
+    @cli.Command(short: "g", help: "rout, base, shrines or siege", default: "shrines")
+    goal: str
+    @cli.Command(short: "l", help: "How well the computer plays: easy, normal or hard", default: "normal")
+    level: str
+    @cli.Command(help: "Turns a hard player tries out before it plays one. 0 for as many as in the game", default: "0")
+    trials: i32
+    @cli.Command(help: "Write a line for every army to this file")
+    csv: str
+    @cli.Command(help: "Same seed, same matches", default: "1")
+    seed: u64
+}
+
+pub struct BadOption { pub why: str }
+
+struct ArmiesPlan { board: rules.Board, book: rules.Book, goal: rules.Goal, points: i32, specs: Vec<str>, level: rules.Level, trials: i32, seed: u64 }
+
+/// What a player owns after so many boxes of any unit, as the game opens them.
+fn owned(mut rng: std.rand.Rng, book: rules.Book, what: str) -> Vec<u64> fails { rules.Illegal } {
+    if what == "all" { return Vec.filled(book.units.len(), rules.MOST_ALIKE) }
+    if what.contains("*") {
+        let copies: Vec<u64> = Vec.filled(book.units.len(), 0)
+        for u in listed(book, what)? { copies[u] += 1 }
+        return copies
+    }
+    let parts = what.split("+")
+    if !rules.factions(book).contains(parts[0]) { fail rules.Illegal { why: "no faction ${parts[0]}" } }
+    let boxes = if parts.len() > 1 { std.num.parse_i64(parts[1]) catch { _ => fail rules.Illegal { why: "bad number of boxes in $what" } } } else { 0 }
+    let c = rules.Collection.begin(book, parts[0])
+    c.coins = boxes.to_i32() * rules.ANY_BOX
+    while c.open_box(mut rng, book, .None) is .Some(_) {}
+    c.copies(book)
+}
+
+fn army_of(mut rng: std.rand.Rng, plan: ArmiesPlan, spec: str) -> Vec<u64> fails { rules.Illegal } {
+    let parts = spec.split(":")
+    if parts[0] == "as" {
+        let level: rules.Level = match parts[1] { "easy" => .Easy, "normal" => .Normal, "hard" => .Hard, _ => fail rules.Illegal { why: "as easy, normal or hard, not ${parts[1]}" } }
+        return rules.rival_army(mut rng, plan.book, plan.board, plan.goal, plan.points, level)
+    }
+    if parts.len() == 2 {
+        let copies = owned(mut rng, plan.book, parts[1])?
+        return match parts[0] {
+            "pick" => rules.pick_army(mut rng, plan.book, copies, plan.board, plan.goal, plan.points, rules.LOOKED_AT)
+            "any" => rules.draft_from(mut rng, plan.book, copies, plan.points)
+            _ => fail rules.Illegal { why: "an army is picked by pick or any, not ${parts[0]}" }
+        }
+    }
+    listed(plan.book, spec)?
+}
+
+/// Units by id, such as `raiders*3,troll`.
+fn listed(book: rules.Book, spec: str) -> Vec<u64> fails { rules.Illegal } {
+    let army: Vec<u64> = []
+    for word in spec.split(",") {
+        let w = word.split("*")
+        let u = book.find(w[0]) ?? fail rules.Illegal { why: "no unit ${w[0]}" }
+        let n = if w.len() > 1 { std.num.parse_i64(w[1]) catch { _ => fail rules.Illegal { why: "bad count in $word" } } } else { 1 }
+        for _ in 0..n { army.push(u) }
+    }
+    army
+}
+
+/// What one army did: orders with a skill, damage from afar, from close by and with skills, and what it had left in percent.
+@derive(Copy)
+struct Deeds { skills: i32 = 0, afar: i32 = 0, close: i32 = 0, skilled: i32 = 0, left: i32 = 0 }
+
+/// One line per army: match, won, turn, start, which army of the list, rounds, orders of the match, the deeds, the squads.
+fn play(plan: ArmiesPlan, game: u64) -> str fails { rules.Illegal } {
+    let rng = std.rand.seeded(std.rand.splitmix_word(plan.seed, game))
+    let players = plan.board.starts.len()
+    let order = [i for i in 0..plan.specs.len()]
+    rng.shuffle(mut order)
+    let armies: Vec<Vec<u64>> = []
+    let extras: Vec<u32> = []
+    for p in 0..players {
+        // `@21` after an army gives it those extras, as bits of `rules.EXTRAS`, and `@fill` what a computer player buys. Nothing checks the points here, so one army can be tried with and without.
+        let spec = plan.specs[order[p % order.len()]].split("@")
+        armies.push(army_of(mut rng, plan, spec[0])?)
+        extras.push(if spec.len() < 2 { 0 } else if spec[1] == "fill" { rules.fill_up(plan.book, armies[p], plan.points) } else { (std.num.parse_i64(spec[1]) catch { _ => fail rules.Illegal { why: "bad extras in ${spec[1]}" } }).to_u32() })
+    }
+    // Whoever attacks a keep goes first.
+    let teams = [if plan.goal is .Siege { 1 - p % 2 } else if plan.board.paired(plan.goal) { p % 2 } else { p } for p in 0..players]
+    let m = rules.Match.new(plan.board, plan.book, rules.Setup { goal: plan.goal, armies: armies.clone(), extras, teams, seed: rng.next() })
+    let bots = [rules.Bot.new(m, rng.next(), plan.level) for _ in 0..players]
+    if plan.trials > 0 { for b in mut bots { if b.trials > 0 { b.trials = plan.trials } } }
+    let deeds: Vec<Deeds> = Vec.filled(players, Deeds {})
+    while !m.over {
+        let p = m.turn
+        bots[p].play(mut m)?
+        let skill = m.orders[m.orders.len() - 1] is .Act { target: .Some(.Skill(_)), .. }
+        if skill { deeds[p].skills += 1 }
+        for e in m.events {
+            if e is .Hit { by, squad, damage, .. } {
+                let q = m.squads[by].owner
+                if m.team_of(by) == m.team_of(squad) { continue }
+                if skill && q == p { deeds[q].skilled += damage }
+                if m.stats[m.squads[by].kind].far > 1 && m.squads[by].at.steps_to(m.squads[squad].at) > 1 { deeds[q].afar += damage } else { deeds[q].close += damage }
+            }
+        }
+        m.events.clear()
+    }
+    let out = ""
+    for p in 0..players {
+        let d = deeds[p]
+        let left = 100 * m.army_left(p) / std.num.max(m.players[p].brought, 1)
+        out.push("$game ${if m.winner == .Some(m.players[p].team) { "1" } else { "0" }} $p ${m.players[p].start} ${order[p % order.len()]} ${m.round} ${m.orders.len()} ${d.skills} ${d.afar} ${d.close} ${d.skilled} $left")
+        for u in armies[p] { out.push(" $u") }
+        out.push("\n")
+    }
+    out
+}
+
+fn plan_of(o: ArmiesOptions) -> ArmiesPlan needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rules.BadData, BadOption } {
+    let units = rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?
+    let matchups = rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)?
+    let board = rules.parse_board(o.map, std.sys.Fs.read_text("data/maps/${o.map}.txt")?)?
+    let goal = rules.goal_of(o.goal) ?? fail BadOption { why: "goal must be rout, base, shrines or siege" }
+    if goal is .Waves || goal is .Siege && board.mode(goal) is .None { fail BadOption { why: "this map isn't made for that goal" } }
+    let level: rules.Level = match o.level { "easy" => .Easy, "normal" => .Normal, "hard" => .Hard, _ => fail BadOption { why: "level must be easy, normal or hard" } }
+    ArmiesPlan { board, book: rules.Book { levels: rules.parse_levels(std.sys.Fs.read_text("data/levels.txt")?, units)?, units, matchups }, goal, points: o.points, specs: [s.clone() for s in o.armies.split(";")], level, trials: o.trials, seed: o.seed }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            let o = cli.parse<ArmiesOptions>(std.os.args())?
+            let plan = plan_of(o)?
+            let out = ""
+            for r in move std.tasks.par_map_dynamic([g for g in 0..o.games], 4, { g => try play(plan, g) }) { out.push((move r)?) }
+            std.sys.Fs.write(o.csv, std.bytes.of_str(out))?
+            0
+        } catch {
+            rules.BadData { file, line, why } => { std.sys.Stdio.eprintln("$file line $line: $why"); 1 }
+            rules.Illegal { why } => { std.sys.Stdio.eprintln("a computer player broke the rules: $why"); 1 }
+            BadOption { why } => { std.sys.Stdio.eprintln(why); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("can't read or write $path"); 1 }
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("a data file is not text"); 1 }
+            u => cli.report(u)
+        }
+    }
+}

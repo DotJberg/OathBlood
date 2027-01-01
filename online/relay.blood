@@ -1,0 +1,620 @@
+namespace online
+
+// Home routers stop strangers from calling in, so friends in different homes can't reach a host directly.
+// Everyone can call out, though. The relay is a program both sides call, and it passes their messages on.
+// The host's game is still the referee: the relay doesn't look at what it carries.
+//
+// To and from the host, a message starts with the guest's number: "3 {...}". An empty one, "3 ", means the
+// guest left, or that the relay should hang up on them. Number 0 is the relay itself: it gives the room's code,
+// and the host tells it lines for the match's log, whom its game refused (`TURNED_AWAY`), and that the room is
+// closed (`CLOSING`).
+//
+// A room outlives its matches and a broken line to its host. Only the server's password opens one. A guest comes in
+// with the room's own secret, which the invite holds, and never hears the password.
+
+/// The version of what callers and the relay tell each other.
+const TALK: u64 = 3
+
+/// The first thing anyone tells the relay. The word is the server's password, which only hosts have and need.
+@derive(std.Json)
+struct Hello { talk: u64, word: str, call: Call }
+
+/// The part of a `Hello` that every version has.
+@derive(std.Json)
+struct Talk { talk: u64 = 0 }
+
+@derive(std.Json)
+pub enum Call {
+    Host
+    /// A host who was cut off, or whose game was closed, wants their room back.
+    Back { code: str, key: str }
+    /// `pass` is the room's secret from the invite.
+    Join { code: str, pass: str }
+}
+
+/// A line to the relay that starts with what the caller wants. An `Uplink` carries it and encrypts it, except to a
+/// relay on this computer, such as "localhost:47400".
+pub fn Call.wire(c: Call, relay: str, now: u64) -> Wire needs { std.sys.Net } {
+    let w = Wire.uplink(now)
+    let to = Address.of(relay)
+    if to.host == HERE && to.mark.is_empty() { w = Wire.dial(std.sys.SocketAddr.localhost(to.port), now) catch { std.sys.IoError { .. } => Wire.unused() } }
+    w.put(std.json.encode(Hello { talk: TALK, word: to.word, call: c.clone() }))
+    w
+}
+
+/// Compares a word with the right one, in a time that doesn't tell how much of it was right.
+fn same(right: str, word: str) -> bool {
+    let wrong = right.len() ^ word.len()
+    for i in 0..std.num.min(right.len(), word.len()) { wrong = wrong | (right.byte(i) ^ word.byte(i)).to_u64() }
+    wrong == 0
+}
+
+/// What someone hears who has the wrong word, had it too often, or speaks like another version.
+/// The game knows them by their words: a new wording needs a new `TALK`. The last two are for other versions, so
+/// they never change once a version is out.
+const WRONG_WORD: str = "The server says the password is wrong. Ask its owner for the line again, and paste it under Play > Friends > Server."
+const TOO_OFTEN: str = "The server heard too many wrong passwords or invites from your network. Try again in ten minutes."
+const OLD_GAME: str = "Your game is older than the server. Get the new version of Blood."
+const OLD_SERVER: str = "The server is older than your game. Ask its owner to update it."
+
+/// Whether calling again with the same words is no use.
+pub fn pointless(why: str) -> bool { !fault(why).is_empty() }
+
+/// What a guest hears whose invite opens nothing. An unknown code and a wrong secret sound the same.
+const NO_ROOM: str = "No room on the server fits this invite. Ask your friend for a new one."
+const CLOSED: str = "This room has closed. Ask your friend for a new invite."
+const HOST_AWAY: str = "Your friend isn't in the room right now. The same invite works when they are back."
+const FULL: str = "The room is full: every place is taken or closed. Ask the host to open one."
+const STARTED: str = "A match is being played in this room. Join when it is over, with the same invite."
+/// What the guests of a host hear who leaves the room on purpose.
+const HOST_CLOSED: str = "The host has closed the room."
+const NOT_YOURS: str = "This room belongs to someone else."
+
+/// Whether this invite will never lead into a room again.
+pub fn no_match(why: str) -> bool { why == NO_ROOM || why == CLOSED || why == HOST_CLOSED }
+
+/// In two or three words what is wrong, if calling again is no use.
+pub fn fault(why: str) -> str {
+    if why == WRONG_WORD { "Wrong password" } else if why == TOO_OFTEN { "Too many tries" } else if why == OLD_GAME || why == OLD_SERVER { "Different versions" } else if why == NO_MARK { "Address incomplete" } else if why == CLOSED { "Room closed" } else { "" }
+}
+
+/// The secret of the room that has this key: letters of a hash, so a host who comes back with the key has the same
+/// invite again, even at a relay that has forgotten everything.
+fn pass_of(key: str) -> str {
+    let h = std.crypto.sha256(std.bytes.of_str("invite $key").view_of())
+    letters_for([five_bits(h, i) for i in 0..SECRET])
+}
+
+/// What a host keeps to open the same room again after their game was closed, with the same invite: the room's code
+/// and key, or nothing before the relay gave them. Whoever has it can take the room, so it is kept like a password.
+pub fn Table.kept_room(t: Table) -> str { if t.room_key.is_empty() { "" } else { "${t.room} ${t.room_key}" } }
+
+/// Asks the relay for the room that was kept, in place of a new one. If the relay no longer has it, a new one comes.
+pub fn Table.reopen(mut t: Table, kept: str) {
+    let words = kept.trim().split(" ")
+    if words.len() != 2 || room_of(words[0]) is .None || words[1].is_empty() || words[1].len() > 64 || !readable(words[1]) { return }
+    t.room = words[0].clone()
+    t.room_key = words[1].clone()
+}
+
+/// The invite to this host's room, once the relay has given it one.
+pub fn Table.invite(t: Table) -> str { if t.code.is_empty() { "" } else { invite(t.relay, t.code, pass_of(t.room_key)) } }
+
+const HERE: str = "localhost"
+
+/// The guest's number and the message itself.
+fn addressed(text: str) -> Option<(u64, str)> {
+    let at = text.find(" ") ?? return .None
+    let who = std.num.parse_u64(text[..at]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    .Some((who, "${text[at + 1..]}"))
+}
+
+/// The most callers at once. Then someone new takes the place of whoever has said nothing for the longest time.
+const CROWD: u64 = 150
+const GUESTS: u64 = 8
+/// Someone at a host's door has this long to say who they are, and has to answer a draw as fast.
+const MANNERS: u64 = 10 * SECOND
+/// A guest waits this long for the host's first word, which goes over two lines. It is the whole room with its map:
+/// from a host whose line is slow and loses packets that took 19 seconds in the lab.
+const ANSWERS: u64 = 40 * SECOND
+/// A caller has this long to tell the relay what they want. Over a satellite that loses some of it, a secure line
+/// takes ten seconds. Whoever says nothing makes room for others when it gets crowded.
+const HUSH: u64 = 15 * SECOND
+/// What a guest may send in one second. Players send a few short orders.
+const MOST_MESSAGES: u64 = 200
+const MOST_BYTES: u64 = 200_000
+/// An address with this many wrong words in this time isn't heard any more.
+const WRONGS: u64 = 10
+const WRONGS_FOR: u64 = 600 * SECOND
+/// The most wrong words remembered. Then the oldest are forgotten.
+const WRONGS_KEPT: u64 = 2000
+/// The news nobody has read yet.
+const NEWS: u64 = 100
+/// How the news begins about someone who didn't get in. The reason follows, and never a password, key or secret.
+pub const REFUSED_NEWS: str = "refused a caller"
+/// How a host's line to the relay begins that says whom its own game refused.
+const TURNED_AWAY: str = "refused "
+/// What a host tells the relay who closes the room on purpose.
+const CLOSING: str = "close"
+/// The line of a host's diary that ends a match's log: the room plays on, and the next match gets a file of its own.
+const NEXT: str = "NEXT the room stays open, and its next match has a log of its own"
+/// The code of someone who should go. No room can have it.
+const LEAVING: str = "-"
+/// After its start the relay believes hosts for this long who ask for a room it doesn't know. That is longer than
+/// guests wait for the host.
+const KEPT: u64 = GRACE + 60 * SECOND
+/// Rooms without their host, closed ones too. Past this many, the oldest are forgotten.
+const EMPTY_ROOMS: u64 = 100
+
+struct Caller {
+    wire: Wire
+    id: u64
+    /// The IPv4 address they call from, or 0 when a tunnel hides it.
+    from: u32
+    /// When they called, or joined a lobby.
+    came: u64
+    /// How long a word to them and its answer took while they came in. Both programs' own work is in it, about
+    /// 50 milliseconds, and whatever was lost on the way and sent again.
+    trip: u64 = 0
+    /// Their lobby, once they said which.
+    code: str = ""
+    host: bool = false
+    /// The log of the match says that this guest came in.
+    noted: bool = false
+    /// The host has said something to this guest.
+    answered: bool = false
+    /// What this guest sent in the second that began at `since`.
+    since: u64 = 0
+    messages: u64 = 0
+    bytes: u64 = 0
+}
+
+/// A room, which outlives its matches and a broken line to its host.
+struct Room {
+    code: str
+    /// Only its host knows this.
+    key: str
+    /// What a guest must show: `pass_of(key)`.
+    pass: str
+    /// When the line to the host broke.
+    gone: Option<u64> = .None
+    /// The host closed it. It is remembered so that its invite can say so.
+    closed: bool = false
+    /// The log of the match being played.
+    log: Log
+}
+
+fn Room.new(code: str, key: str) -> Room { Room { code: code.clone(), key: key.clone(), pass: pass_of(key), log: Log {} } }
+
+pub struct Relay {
+    pub port: u16
+    priv listener: i32
+    priv callers: Vec<Caller> = []
+    priv rooms: Vec<Room> = []
+    priv next: u64 = 1
+    /// When someone last opened a room, joined one, or sent anything to the others in it.
+    priv played: u64
+    priv shelf: Shelf
+    /// Until then, a host may ask for a code this relay doesn't know, because it has just started again.
+    priv lenient: u64
+    /// What callers have to know, or nothing.
+    priv word: str
+    /// The addresses with wrong words, and when, oldest first.
+    priv wrongs: Vec<(u32, u64)> = []
+    /// What the owner may want to hear about, until someone takes it.
+    pub news: Vec<str> = []
+}
+
+/// A relay that nobody can call, except through a `Gate`. Matches are logged in the folder `logs`, or nowhere if
+/// that is empty. Callers need to know `word`, unless that is empty.
+pub fn Relay.new(logs: str, word: str, now: u64) -> Relay needs { std.sys.Fs, std.sys.Clock } {
+    Relay { port: 0, listener: -1, played: now, shelf: Shelf.open(logs, now), lenient: now + KEPT, word: word.clone() }
+}
+
+/// Listens on this computer only: a tunnel such as Tailscale Funnel brings the callers in and encrypts their lines.
+pub fn Relay.open(port: u16, logs: str, word: str, now: u64) -> Relay needs { std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    let (bound, ready) = try { std.sys.Net.set_nonblocking(fd, true)?; (std.sys.Net.local_port(fd)?, true) } catch { std.sys.IoError { .. } => (port, false) }
+    if !ready {
+        std.sys.Net.close_quiet(move fd)
+        fail std.sys.IoError { path: "port $port", kind: .Invalid }
+    }
+    Relay { port: bound, listener: std.os.into_raw(move fd), ..Relay.new(logs, word, now) }
+}
+
+/// Whether nobody has played for so many minutes. A lobby where nothing happens doesn't count as playing.
+pub fn Relay.idle(r: Relay, now: u64, minutes: u64) -> bool { now > r.played + minutes * 60 * SECOND }
+
+/// Whether someone new can come in, perhaps in the place of someone who has said nothing yet.
+fn Relay.has_room(r: Relay) -> bool { !r.full() || r.silent() is .Some(_) }
+
+fn Relay.full(r: Relay) -> bool { [c.id for c in r.callers if c.wire.open].len() >= CROWD }
+
+fn Relay.silent(r: Relay) -> Option<u64> { r.callers.find_index({ c => c.wire.open && c.code.is_empty() }) }
+
+/// Takes in a new caller.
+fn Relay.let_in(mut r: Relay, move wire: Wire, from: u32, now: u64) {
+    if r.full() && r.silent() is .Some(k) { r.callers[k].wire.shut("others are waiting") }
+    // Until they have said the word, nobody may fill the memory.
+    wire.most = FEW
+    r.callers.push(Caller { wire, id: r.next, from, came: now })
+    r.next += 1
+}
+
+fn Relay.tell(mut r: Relay, what: str) { if r.news.len() < NEWS { r.news.push(what.clone()) } }
+
+/// Which caller hosts the lobby with this code.
+fn Relay.host_of(r: Relay, code: str) -> Option<u64> { r.callers.find_index({ c => c.host && c.code == code }) }
+
+fn Relay.room_of(r: Relay, code: str) -> Option<u64> { r.rooms.find_index({ room => room.code == code }) }
+
+/// Lets callers in, passes messages on, and hangs up on whoever is done.
+pub fn Relay.pump(mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    if r.listener >= 0 {
+        let fd = std.os.from_raw(r.listener)
+        for _ in 0..PASS {
+            if !r.has_room() { break }
+            let caller = std.sys.Net.accept_nonblocking(fd) catch { std.sys.IoError { .. } => break }
+            r.let_in(Wire.new(move caller, now), 0, now)
+        }
+        let _ = std.os.into_raw(move fd)
+    }
+    for i in 0..r.callers.len() {
+        r.callers[i].wire.pump(now)
+        for _ in 0..PASS {
+            // Whoever was hung up on isn't heard any more.
+            if !r.callers[i].wire.why.is_empty() { break }
+            let text = r.callers[i].wire.next() ?? break
+            r.pass(i, text, now)
+        }
+    }
+    for i in 0..r.callers.len() {
+        r.callers[i].wire.pump(now)
+        let c = r.callers[i].code.clone()
+        // A guest whose host is gone may still hear the last words.
+        let done = if c.is_empty() { now > r.callers[i].came + HUSH } else { r.host_of(c) is .None && r.callers[i].wire.outbox.len() == 0 }
+        if done { r.callers[i].wire.open = false }
+        if c != LEAVING && !c.is_empty() && !r.callers[i].host && !r.callers[i].answered && now > r.callers[i].came + ANSWERS { r.callers[i].wire.shut("the host didn't answer them") }
+        if now > r.callers[i].came + TURNED_BY { r.note_guest(i, now) }
+        if r.callers[i].stays() { continue }
+        r.hang_up(i, now)
+    }
+    let all = std.mem.take(mut r.callers)
+    for c in move all {
+        if c.stays() { r.callers.push(move c) }
+    }
+    // Rooms are in the order they were opened.
+    let extra = [room.code.len() for room in r.rooms if room.gone is .Some(_)].len()
+    let forgotten: Vec<str> = []
+    r.rooms.retain { room =>
+        let drop = extra > EMPTY_ROOMS && room.gone is .Some(_)
+        if drop {
+            extra -= 1
+            forgotten.push(if room.closed { "" } else { room.code.clone() })
+        }
+        !drop
+    }
+    for code in forgotten { if !code.is_empty() { r.tell("$code: room closed: it made room for newer rooms") } }
+    // From here on an unknown code may be one of those.
+    if !forgotten.is_empty() { r.lenient = 0 }
+    r.shelf.tidy(now)
+}
+
+/// A host who said goodbye is kept until all of their last words have been read.
+fn Caller.stays(c: Caller) -> bool { c.wire.open || c.host && c.wire.why.is_empty() && c.wire.waiting() }
+
+/// What the log says about how far away a caller is.
+fn Caller.distance(c: Caller) -> str { "about ${c.trip / 1_000_000} ms there and back" }
+
+fn Caller.role(c: Caller) -> str { if c.host { "the host" } else { "guest ${c.id}" } }
+
+/// How long a host takes at most to turn someone away. Whoever waits for the end of a match asks again and again, and
+/// only those who stay belong in its log.
+const TURNED_BY: u64 = 2 * SECOND
+
+/// Writes down once that a guest came in.
+fn Relay.note_guest(mut r: Relay, i: u64, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if r.callers[i].noted || r.callers[i].host { return }
+    let k = r.room_of(r.callers[i].code) ?? return
+    r.callers[i].noted = true
+    r.shelf.note(mut r.rooms[k].log, "SERVER let in ${r.callers[i].role()}, ${r.callers[i].distance()}", now)
+}
+
+/// Closes a caller's line and tells whoever needs to know.
+fn Relay.hang_up(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    r.callers[i].wire.close()
+    r.note_guest(i, now)
+    let c = r.callers[i].code.clone()
+    let host = r.callers[i].host
+    let who = r.callers[i].role()
+    r.callers[i].host = false
+    let why = if r.callers[i].wire.why.is_empty() { "it was closed" } else { r.callers[i].wire.why.clone() }
+    let room = r.room_of(c)
+    if room is .Some(k) { r.shelf.note(mut r.rooms[k].log, "SERVER lost the line to $who, last heard ${(now - r.callers[i].wire.heard) / SECOND} s ago: $why", now) }
+    if !host {
+        if r.host_of(c) is .Some(h) {
+            r.callers[h].wire.put("${r.callers[i].id} ")
+            r.tell("$c: a guest left")
+        }
+        return
+    }
+    if room is .Some(k) {
+        r.rooms[k].gone = .Some(now)
+        // What the line sent stays out of the news: it may hold a key.
+        if !r.rooms[k].closed { r.tell("$c: the line to the host broke (${why[..why.find(":") ?? why.len()]}). The room stays for them") }
+    }
+    for g in mut r.callers { if g.code == c { g.code = LEAVING } }
+}
+
+/// Handles one message from a caller.
+fn Relay.pass(mut r: Relay, i: u64, text: str, now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+    let mine = r.callers[i].code.clone()
+    if mine.is_empty() {
+        let talk = std.json.decode<Talk>(text) catch { std.json.Bad { .. } => Talk {} }
+        if talk.talk != TALK { return r.refuse(i, if talk.talk > TALK { OLD_SERVER } else { OLD_GAME }, "other version (theirs ${talk.talk}, ours $TALK)") }
+        let hello = std.json.decode<Hello>(text) catch { std.json.Bad { .. } => return r.refuse(i, OLD_GAME, "other version (not to be read)") }
+        let from = r.callers[i].from
+        // Too many to remember means that the oldest go first.
+        let extra = r.wrongs.len() / WRONGS_KEPT
+        r.wrongs.retain { w =>
+            let keep = extra == 0 && now < w.1 + WRONGS_FOR
+            extra = 0
+            keep
+        }
+        if from != 0 && [w.1 for w in r.wrongs if w.0 == from].len() >= WRONGS { return r.refuse(i, TOO_OFTEN, "too many wrong tries") }
+        let wrong: Option<(str, str)> = match hello.call {
+            .Join { code, pass } => {
+                // Compared in the same time whether there is such a room or not.
+                let known = r.room_of(code)
+                let fits = same(if known is .Some(k) { r.rooms[k].pass } else { pass_of("") }, pass) && known is .Some(_)
+                // Right after its start the relay knows no rooms, and guests of a match call for theirs every few seconds.
+                if fits || known is .None && now < r.lenient { .None } else { .Some((NO_ROOM.clone(), if known is .Some(_) { "wrong invite for $code" } else { "no room with this code" })) }
+            }
+            _ => if r.word.is_empty() || same(r.word, hello.word) { .None } else { .Some((WRONG_WORD.clone(), "wrong password")) }
+        }
+        if wrong is .Some((words, reason)) {
+            r.wrongs.push((from, now))
+            return r.refuse(i, words, reason)
+        }
+        r.callers[i].wire.most = LONGEST
+        // Behind a tunnel the greeting takes one trip there and back, at a `Gate` two.
+        r.callers[i].trip = (now - r.callers[i].came) / (if r.listener >= 0 { 1 } else { 2 })
+        match hello.call {
+            .Host => {
+                let luck = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => { r.callers[i].wire.open = false; return } }
+                let key = random_text() catch { std.os.Errno { .. } => { r.callers[i].wire.open = false; return } }
+                let code = spell([luck[n].to_u64() & 31 for n in 0..6u64])
+                if r.room_of(code) is .Some(_) { r.callers[i].wire.open = false; return }
+                r.rooms.push(Room.new(code, key))
+                r.seat_host(i, r.rooms.len() - 1, now)
+                r.tell("${r.callers[i].code}: room opened")
+            }
+            .Back { code, key } => {
+                // After the relay itself has started again it knows no rooms, so for a while the first to ask gets the code.
+                // Before anything says it: a host may send any text as its code.
+                if room_of(code) != .Some(code.clone()) { return r.refuse(i, NOT_YOURS, "what they asked to open again is no room") }
+                let known = r.room_of(code)
+                let right = if known is .Some(k) { same(r.rooms[k].key, key) && !r.rooms[k].closed } else { now < r.lenient && key.len() <= 64 && !key.is_empty() }
+                if !right { return r.refuse(i, NOT_YOURS, "the room $code isn't theirs to open again") }
+                if r.host_of(code) is .Some(old) {
+                    // The old line doesn't know yet that it is broken.
+                    r.callers[old].wire.shut("the host called again")
+                    r.hang_up(old, now)
+                }
+                if known is .None { r.rooms.push(Room.new(code, key)) }
+                r.seat_host(i, known ?? r.rooms.len() - 1, now)
+                r.tell("$code: the host is back")
+            }
+            .Join { code, .. } => {
+                let .Some(room) = r.room_of(code) else { return r.refuse(i, NO_ROOM, "no room with this code") }
+                if r.rooms[room].closed { return r.refuse(i, CLOSED, "invite of the closed room $code") }
+                if r.host_of(code) is .None { return r.refuse(i, HOST_AWAY, "the host of $code is away") }
+                let guests = [k for k in 0..r.callers.len() if r.callers[k].code == code && !r.callers[k].host && r.callers[k].wire.open]
+                if guests.len() >= GUESTS {
+                    // Someone who comes back shouldn't find the door blocked by people who say nothing.
+                    let k = guests.find({ k => !r.callers[k].answered }) ?? return r.refuse(i, FULL, "the room $code is full")
+                    r.callers[k].wire.shut("others are waiting")
+                }
+                r.tell("$code: a guest joined")
+                r.callers[i].code = code
+                r.callers[i].came = now
+                r.played = now
+            }
+        }
+    } else if r.callers[i].host {
+        let .Some((who, said)) = addressed(text) else { r.callers[i].wire.shut("the host sent something without an address: ${head_of(text)}"); return }
+        if who == 0 {
+            let k = r.room_of(mine) ?? return
+            if said == CLOSING {
+                r.rooms[k].closed = true
+                r.tell("$mine: room closed: the host closed it")
+                return
+            }
+            // Those came through this relay, and its owner should be able to tell a friend why they didn't get in.
+            if said.starts_with(TURNED_AWAY) { return r.tell("$REFUSED_NEWS at the door of $mine: ${head_of(said[TURNED_AWAY.len()..])}") }
+            let fresh = r.rooms[k].log.file.is_empty()
+            r.shelf.keep(mut r.rooms[k].log, mine, said, now)
+            if said.ends_with(" $NEXT") { r.rooms[k].log = Log { heard: r.rooms[k].log.heard } }
+            // Most came in before there was a log.
+            if fresh { for c in mut r.callers { if c.code == mine {
+                c.noted = true
+                r.shelf.note(mut r.rooms[k].log, "SERVER hears ${c.role()}, ${c.distance()}", now) } } }
+            return
+        }
+        for g in 0..r.callers.len() {
+            if r.callers[g].id != who || r.callers[g].code != mine || g == i { continue }
+            r.callers[g].answered = true
+            if said.is_empty() { r.callers[g].code = LEAVING } else { r.callers[g].wire.put(said); r.played = now }
+        }
+    } else if r.host_of(mine) is .Some(h) {
+        if now >= r.callers[i].since + SECOND {
+            r.callers[i].since = now
+            r.callers[i].messages = 0
+            r.callers[i].bytes = 0
+        }
+        r.callers[i].messages += 1
+        r.callers[i].bytes += text.len()
+        if r.callers[i].messages > MOST_MESSAGES || r.callers[i].bytes > MOST_BYTES { return r.callers[i].wire.shut("it sent too much at once") }
+        // The host's line would break if more piled up, and with it everyone's.
+        if r.callers[h].wire.outbox.len() > BACKLOG / 2 { return r.callers[i].wire.shut("it sent more than the host could read") }
+        r.callers[h].wire.put("${r.callers[i].id} $text")
+        r.played = now
+    }
+}
+
+/// Gives a caller the lobby they host: its code, its key, and how many lines of its log have arrived.
+fn Relay.seat_host(mut r: Relay, i: u64, k: u64, now: u64) needs { std.sys.Fs, std.sys.Clock } {
+    if r.rooms[k].gone is .Some(since) { r.shelf.note(mut r.rooms[k].log, "SERVER has the host back after ${(now - since) / SECOND} s, ${r.callers[i].distance()}", now) }
+    r.rooms[k].gone = .None
+    r.callers[i].host = true
+    r.callers[i].code = r.rooms[k].code.clone()
+    r.callers[i].wire.put("0 ${r.rooms[k].code} ${r.rooms[k].key} ${r.rooms[k].log.heard}")
+    r.played = now
+}
+
+/// Sends a caller away with words for them, and tells the owner the reason.
+fn Relay.refuse(mut r: Relay, i: u64, why: str, reason: str) {
+    r.callers[i].wire.put(std.json.encode(News.Refused { why: why.clone() }))
+    r.callers[i].code = LEAVING
+    r.tell("$REFUSED_NEWS: $reason")
+}
+
+/// The start of a message, to say in a log what was wrong with it.
+/// The beginning of what someone sent, fit for a log and the window.
+fn head_of(text: str) -> str { plain(text[..text.floor_char_boundary(std.num.min(text.len(), 80))]) }
+
+pub fn Relay.close(mut r: Relay) needs { std.sys.Net } {
+    if r.listener >= 0 { std.sys.Net.close_quiet(std.os.from_raw(r.listener)) }
+    r.listener = -1
+    for c in mut r.callers { c.wire.close() }
+}
+
+/// Whether the relay said something that only a player can change, so nobody calls it again.
+pub fn Table.given_up(t: Table) -> bool { !t.relay.is_empty() && t.refused == t.relay }
+
+/// How often the relay was called since it last answered, and the seconds until the next call.
+pub fn Table.calls(t: Table) -> (u64, u64) { (t.calls, if t.call_at > t.now { (t.call_at - t.now + SECOND - 1) / SECOND } else { 0 }) }
+
+/// Whether the relay gives no code and at least one call to it came to nothing, so the host may want to do without it.
+pub fn Table.unreached(t: Table) -> bool { !t.relay.is_empty() && t.code.is_empty() && (!t.trouble().is_empty() || t.calls > 1 || t.stopped || t.given_up()) }
+
+/// Whether the player stopped the calls to the relay.
+pub fn Table.stopped(t: Table) -> bool { t.stopped }
+
+/// The player stops the calls to the relay, the one under way too, or has it called again, at once.
+pub fn Table.stop_calls(mut t: Table, stop: bool) {
+    t.stopped = stop
+    // The line that carries it hangs up when it finds the call shut.
+    if stop { t.post.shut("") } else {
+        t.calls = 0
+        t.call_at = t.now
+    }
+}
+
+/// Calls the relay, and calls again when the line breaks.
+fn Table.call_relay(mut t: Table) needs { std.sys.Net } {
+    if t.relay.is_empty() || t.post.open || !t.online() || t.given_up() || t.stopped { return }
+    if t.post_gone is .None {
+        t.post_gone = .Some(t.now)
+        // The first call goes out at once. After a break, a moment lets the old line close.
+        t.call_at = if t.room_key.is_empty() { t.now } else { t.now + SECOND }
+    }
+    if t.now < t.call_at { return }
+    t.call_at = t.now + REDIAL
+    t.calls += 1
+    let call: Call = if t.room_key.is_empty() { .Host } else { .Back { code: t.room.clone(), key: t.room_key.clone() } }
+    t.post.close()
+    t.post = call.wire(t.relay, t.now)
+}
+
+/// Another relay for the open room, or none. It gives a new code, and guests from the home network stay.
+pub fn Table.use_relay(mut t: Table, relay: str) {
+    t.post.shut("")
+    t.relay = relay.clone()
+    t.refused = ""
+    t.said = ""
+    t.code = ""
+    // The key was the other one's.
+    t.room = ""
+    t.room_key = ""
+    t.stop_calls(false)
+}
+
+/// Seats and the door share the host's line to the relay. Hands out what came for each guest.
+fn Table.fetch(mut t: Table, now: u64) needs { std.sys.Net } {
+    t.post.pump(now)
+    while t.post.next() is .Some(text) {
+        let .Some((who, said)) = addressed(text) else { t.turned_away(text); break }
+        if who == 0 {
+            t.greeted(said)
+            continue
+        }
+        let known = false
+        for s in mut t.seats { known = s.wire.hear(who, said) || known }
+        for w in mut t.door { known = w.hear(who, said) || known }
+        if known || said.is_empty() { continue }
+        let w = Wire { road: .Shared, who, open: true, born: now, ..Wire.unused() }
+        let _ = w.hear(who, said)
+        if t.door.len() < 8 { t.door.push(move w) } else { w.close(); t.post.carry(mut w) }
+    }
+    if t.post.open { return }
+    if !t.post.why.is_empty() { t.said = t.post.excuse() }
+    if pointless(t.post.why) { t.refused = t.relay.clone() }
+    t.code = ""
+    for s in mut t.seats { if s.wire.road == .Shared { s.wire.open = false } }
+    for w in mut t.door { if w.road == .Shared { w.open = false } }
+}
+
+/// The relay doesn't want this host, or not with the code it asked for. Then the next call asks for a new one.
+fn Table.turned_away(mut t: Table, text: str) {
+    let why = match std.json.decode<News>(text) catch { std.json.Bad { .. } => News.Bye } { .Refused { why } => why, _ => "The server sent something strange: ${head_of(text)}" }
+    if !pointless(why) {
+        t.room = ""
+        t.room_key = ""
+    }
+    t.post.shut(why)
+}
+
+/// Puts a message where `next` finds it, if this line is for guest `who`. No message means the guest left.
+fn Wire.hear(mut w: Wire, who: u64, text: str) -> bool {
+    if w.road != .Shared || w.who != who { return false }
+    if text.is_empty() { w.open = false }
+    w.inbox.push_u32_le(text.len().to_u32())
+    w.inbox.push_str(text)
+    true
+}
+
+/// Takes over what a guest's shared line has to send.
+fn Wire.carry(mut post: Wire, mut from: Wire) {
+    if from.road != .Shared { return }
+    post.outbox.push_bytes(from.outbox.view_of())
+    from.outbox.clear()
+}
+
+/// Whether a text only has letters, digits and signs that every keyboard has. No spaces.
+pub fn readable(text: str) -> bool { [n for n in 0..text.len() if text.byte(n) < 33 || text.byte(n) > 126].is_empty() }
+
+/// The relay gave this lobby its code, or gave it back.
+fn Table.greeted(mut t: Table, said: str) {
+    let words = said.split(" ")
+    // The key is kept as a line of the saved match, so it may not bring lines of its own.
+    if words.len() != 3 || words[1].is_empty() || words[1].len() > 64 || !readable(words[1]) { return t.post.shut("The server answered: ${head_of(said)}") }
+    let heard = std.num.parse_u64(words[2]) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+    t.code = room_of(words[0]) ?? ""
+    let fresh = t.room != t.code
+    t.room = t.code.clone()
+    t.room_key = words[1].clone()
+    if fresh && !(t.phase is .Gathering) { t.save_line("$ROOM${t.room} ${t.room_key}") }
+    t.post_gone = .None
+    t.calls = 0
+    t.stopped = false
+    t.said = ""
+    t.diary.resume_from(heard)
+    // Guests couldn't come back while the host was away, so their time starts now.
+    for s in mut t.seats {
+        if s.wire.road != .Shared { continue }
+        // A relay that has started again gives the old numbers to new callers.
+        s.wire.who = 0
+        if s.gone is .Some(_) { s.gone = .Some(t.now); t.stale = true }
+    }
+}

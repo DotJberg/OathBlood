@@ -1,0 +1,1036 @@
+namespace game
+
+// Light over the finished pictures: the mood of a map, what shines on it, and soft shadows of one direction.
+//
+// `shed_light` fills two small pictures of the view before the board is drawn: `lamps`, what fires and windows add to
+// each place, and `shade`, where the sun doesn't come and, in its opacity, what the player doesn't see. Whatever the
+// board draws between `begin` and `end` goes through one shader that reads both. Marks, bars and the interface are drawn outside of it, so no night darkens them.
+//
+// The mood is a comment in the map's file, because the rules don't know it: `# mood: sky .4 .4 .6 sun .4 .3 .2 ...`,
+// with the names in `Mood.set`. Maps without one use the plain daylight in `Mood`.
+
+/// Nobody has chosen yet. It looks like `LOW` until the first match was timed, see `Gauge`.
+const UNSET: i32 = -1
+const LOW: i32 = 0
+const MEDIUM: i32 = 1
+const HIGH: i32 = 2
+
+const GREY: (f32, f32, f32) = (0.5, 0.5, 0.5)
+
+/// The parts of the light, red, green and blue, where 1 leaves a picture as it is.
+@derive(Copy, Eq)
+struct Mood {
+    /// What comes from everywhere, and what only comes where the sun does.
+    sky: (f32, f32, f32) = GREY
+    sun: (f32, f32, f32) = GREY
+    /// How long a shadow is for each tile of height.
+    long: f32 = 0.5
+    /// How much of the sun slow clouds take away.
+    clouds: f32 = 0.0
+    /// A colour in the air, and how thick it is.
+    haze: (f32, f32, f32) = GREY
+    thick: f32 = 0.0
+    /// How much shade lies around the feet of the orange side, for ground of nearly its colour.
+    foot: f32 = 0.0
+    /// How brightly windows, camps and shrines shine.
+    lamps: f32 = 0.0
+    /// How brightly the shrine in the middle of the board shines, where the others do at 1 or less.
+    shrine: f32 = 1.0
+    /// Whether it is leaves that take the sun away and not clouds, in spots of a few tiles.
+    leaves: f32 = 0.0
+    /// How hard it rains.
+    rain: f32 = 0.0
+    /// How much brighter water is, and how much of the low sun and of the lamps glitters on it.
+    water: f32 = 0.0
+    glitter: f32 = 0.0
+}
+
+/// Takes one word of a mood and its numbers. False if there is no such word, or not that many numbers.
+fn Mood.set(mut m: Mood, word: str, n: Vec<f32>) -> bool {
+    if n.len() != (if word is "sky" | "sun" | "haze" { 3u64 } else { 1 }) { return false }
+    match word {
+        "sky" => m.sky = (n[0], n[1], n[2])
+        "sun" => m.sun = (n[0], n[1], n[2])
+        "haze" => m.haze = (n[0], n[1], n[2])
+        "long" => m.long = n[0]
+        "clouds" => m.clouds = n[0]
+        "thick" => m.thick = n[0]
+        "water" => m.water = n[0]
+        "glitter" => m.glitter = n[0]
+        "lamps" => m.lamps = n[0]
+        "shrine" => m.shrine = n[0]
+        "leaves" => m.leaves = n[0]
+        "rain" => m.rain = n[0]
+        "foot" => m.foot = n[0]
+        _ => return false
+    }
+    true
+}
+
+/// Which mist drifts over what nobody sees: a pale haze by day, 1, or one as dark as the evening, 0.
+fn Mood.day(m: Mood) -> f32 { if m.sky.1 + m.sun.1 > 0.9 { 1.0 } else { 0.0 } }
+
+fn real(word: str) -> Option<f32> { try { .Some(std.num.parse_f32(word)?) } catch { std.Malformed { .. } => .None } }
+
+/// The mood in the text of a map, if there is one and all of it makes sense.
+fn mood_of(text: str) -> Option<Mood> {
+    for line in text.lines() {
+        if !line.starts_with("# mood:") { continue }
+        let m = Mood {}
+        let word = ""
+        let numbers: Vec<f32> = []
+        for w in line.replace("# mood:", "").split(" ") {
+            if w.trim().is_empty() { continue }
+            if real(w.trim()) is .Some(n) {
+                numbers.push(n)
+                continue
+            }
+            if !word.is_empty() && !m.set(word, numbers) { return .None }
+            word = "${w.trim()}"
+            numbers.clear()
+        }
+        return if m.set(word, numbers) { .Some(m) } else { .None }
+    }
+    .None
+}
+
+/// A window of a house: its middle from the ground point, right and up, and its size, all in tiles. In some a lamp
+/// burns in the picture itself. `art/panes.py` finds them.
+@derive(Copy)
+struct Pane { x: f32, y: f32, w: f32, h: f32, lit: bool, always: bool = false }
+
+/// Something that shines: its middle on the board, how far it reaches in tiles, its colour and how bright it is.
+/// Behind a `wall` that far above its middle, as a share of its reach, it shines on nothing; 0 is no wall.
+@derive(Copy)
+struct Lamp { x: f32, y: f32, r: f32, hue: u32, power: f32, wall: f32 = 0.0 }
+
+/// Whatever is drawn says by a whole number in its texture coordinates what it is. They repeat, so the picture stays the same.
+const A_FIGHTER_LIT: f32 = 2.0
+/// The pane of a window. In the first the glass is darker than the lead, in the second a lamp makes it brighter.
+const A_DARK_PANE: f32 = 4.0
+const A_LAMP_PANE: f32 = 6.0
+
+/// A house or a rock, which is seen as a whole or not at all.
+const A_WHOLE_LIT: f32 = 8.0
+/// A bridge, which lies flat, so that shadows fall on it.
+const A_FLAT_LIT: f32 = 10.0
+/// Trees, whose crowns are as misty as the ground they grow from, or the mist would cut them off in a straight line. Their
+/// colour has the sun in its red and how clear it is there in its green.
+const A_TREE_LIT: f32 = 12.0
+
+/// How much of an unseen tile the mist needs to end. A tile that is seen has none.
+const BRINK: f32 = 0.48
+
+const LAMP_SLOT: i32 = 5
+const SHADE_SLOT: i32 = 6
+const GRAIN_SLOT: i32 = 7
+/// Pixels of the window for one of each small picture.
+const LAMP_GRAIN: f32 = 4.0
+const SHADE_GRAIN: f32 = 2.0
+const CLOUD: i32 = 64
+
+/// `air` is how thick the clouds are, how much brighter water is, `Mood.day` and how much glitters on water. `size` is that of the window in pixels, `soft` that of one pixel of `shade` and an eighth of a tile there, `taps` how often a picture is read.
+const LIT: str = """
+    #version 330
+    in vec2 fragTexCoord;
+    in vec4 fragColor;
+    out vec4 finalColor;
+    uniform sampler2D texture0;
+    uniform sampler2D lamps;
+    uniform sampler2D shade;
+    uniform vec2 size;
+    uniform vec4 soft;
+    uniform vec3 sky;
+    uniform vec3 sun;
+    uniform vec4 haze;
+    uniform vec4 air;
+    uniform int ground;
+    uniform int taps;
+    uniform vec4 place;
+    uniform vec2 drift;
+    uniform sampler2D grain;
+    uniform vec2 board;
+
+    vec4 pick(vec2 at, vec2 x, vec2 y) {
+        // The land is kept as a picture as large as the window, and reading that more than once only blurs it.
+        if (ground == 1) return texture(texture0, at);
+        if (taps == 0) return textureGrad(texture0, at, x * 0.7, y * 0.7);
+        vec2 a = x * 0.125 + y * 0.375, b = x * 0.375 - y * 0.125;
+        x *= 0.5; y *= 0.5;
+        return 0.25 * (textureGrad(texture0, at + a, x, y) + textureGrad(texture0, at - a, x, y) + textureGrad(texture0, at + b, x, y) + textureGrad(texture0, at - b, x, y));
+    }
+
+    // Smooth noise from one read of a picture with a chance value in each pixel.
+    float noise(vec2 p) {
+        vec2 i = floor(p), f = p - i;
+        return textureLod(grain, (i + f * f * (3.0 - 2.0 * f) + 0.5) / 128.0, 0.0).r;
+    }
+
+    // The haze over what nobody sees, where `inside` is 0 at the border of the tiles and 1 in their middle, and `around` the same with round corners.
+    vec3 hazy(vec3 c, float solid, float inside, float around) {
+        vec2 at = place.xy + vec2(gl_FragCoord.x, size.y - gl_FragCoord.y) / size * place.zw;
+        // Past the edge of the map there is nothing to find: darker than the map and almost even, so the eye stays on that.
+        vec2 past = max(-at, at - board);
+        if (ground == 1 && max(past.x, past.y) > 0.0) {
+            // Turned a little each time, or the rows of the noise would show as lines along the edge.
+            vec2 q = mat2(0.8, 0.6, -0.6, 0.8) * at * 0.30 + vec2(drift.x * 0.02, 0.0);
+            float calm = 0.6 * noise(q) + 0.4 * noise(mat2(0.6, 0.8, -0.8, 0.6) * q * 2.1 + 17.0);
+            return (0.13 * sky + 0.05) * mix(0.82, 1.18, calm) * mix(1.0, 0.72, smoothstep(0.0, 4.0, length(max(past, 0.0))));
+        }
+        // Its edge wanders by up to a third of a tile, and only ever inwards.
+        float wander = 0.65 * noise(at * 1.7 + drift.x * 0.06) + 0.35 * noise(at * 4.3 - drift.x * 0.05);
+        float edge = 0.12 + 0.45 * smoothstep(0.2, 0.8, wander);
+        float hidden = max(smoothstep(edge, edge + 0.3, around) * smoothstep(0.0, 0.15, inside), 0.85 * smoothstep(0.4 * wander, 0.4 * wander + 0.4, inside));
+        // Banks that lie along each other and drift.
+        vec2 q = at * vec2(0.42, 0.75) + vec2(drift.x * 0.035, 0.0);
+        q += 0.45 * vec2(noise(q * 1.3 + 7.0), noise(q * 1.3 + 31.0 - drift.x * 0.02));
+        float bank = smoothstep(0.15, 0.85, 0.46 * noise(q) + 0.32 * noise(q * 2.3 + 11.0) + 0.22 * noise(q * 5.1 - 5.0));
+        // From afar the map must be read, so there it is calmer.
+        bank = mix(0.5, bank, mix(0.45, 1.0, drift.y));
+        float grey = dot(c, vec3(0.3, 0.6, 0.1));
+        vec3 dim = mix(c, vec3(grey), 0.7 * hidden) * (1.0 - 0.25 * hidden);
+        vec3 own = dim / max(grey, 0.02);
+        // What stands there stays a dark or a pale shape in it.
+        float shape = ground == 1 ? 1.0 : clamp(pow(grey / max(solid, 0.02) / (0.36 * dot(sky + sun, vec3(0.3, 0.6, 0.1))), 0.7), air.z < 0.5 ? 0.76 : 0.5, air.z < 0.5 ? 1.5 : 1.15);
+        // At night the ground that is seen is darker than this mist, so there the mist is darker too. At dusk it stays.
+        float seen = 0.36 * dot(sky + sun, vec3(0.3, 0.6, 0.1)) / (0.24 * dot(sky, vec3(0.3, 0.6, 0.1)) + 0.202);
+        vec3 mist = air.z < 0.5 ? min(1.0, 1.1 * seen) * (0.07 * own + 0.24 * sky + vec3(0.12, 0.132, 0.155)) * solid * mix(0.80, 1.2, bank)
+            : (0.35 * 0.55 * own + 0.65 * (0.2 * sky + vec3(0.47, 0.435, 0.36))) * solid * mix(0.70, 1.2, bank);
+        return mix(dim, mist * shape, hidden * mix(ground == 1 ? 0.52 : 0.70, ground == 1 ? 0.92 : 0.84, bank) * mix(0.6, 1.0, drift.y));
+    }
+
+    void main() {
+        vec2 x = dFdx(fragTexCoord), y = dFdy(fragTexCoord);
+        vec2 here = gl_FragCoord.xy / size;
+        vec4 lamp = textureLod(lamps, here, 0.0);
+        vec4 c = pick(fragTexCoord, x, y);
+        float bright = dot(c.rgb, vec3(0.3, 0.6, 0.1));
+        if (fragTexCoord.x >= 4.0 && fragTexCoord.x < 8.0) {
+            // Warm glass behind its lead.
+            float glass = fragTexCoord.x >= 6.0 ? smoothstep(0.13, 0.30, bright) : 1.0 - smoothstep(0.17, 0.27, bright);
+            finalColor = fragColor * glass;
+            return;
+        }
+        // Many flames together grow brighter ever more slowly, and keep their colour.
+        vec3 glow = lamp.rgb * 2.0;
+        glow *= 0.65 / (0.65 + max(glow.r, max(glow.g, glow.b)));
+        // Around this place, crosswise.
+        vec4 mid = textureLod(shade, here, 0.0);
+        vec4 a = textureLod(shade, here + soft.xy * vec2(1.3, 0.5), 0.0), b = textureLod(shade, here + soft.xy * vec2(-0.5, 1.3), 0.0);
+        vec4 d = textureLod(shade, here + soft.xy * vec2(-1.3, -0.5), 0.0), e = textureLod(shade, here + soft.xy * vec2(0.5, -1.3), 0.0);
+        float open = 1.0 - air.x * (1.0 - lamp.a);
+        vec3 shine = vec3(0.0);
+        bool whole = fragTexCoord.x >= 8.0 && fragTexCoord.x < 10.0;
+        bool tree = fragTexCoord.x >= 12.0;
+        if (ground == 1 || fragTexCoord.x >= 10.0 && !tree) {
+            float s = 0.4 * mid.r + 0.15 * (a.r + b.r + d.r + e.r);
+            // A fire near by outshines the sun, and so its shadows.
+            open *= 1.0 - s * (1.0 - mid.a) * (1.0 - clamp(1.5 * glow.r - 0.2, 0.0, 0.8));
+            if (ground == 1) {
+                float wet = smoothstep(0.0, 0.12, c.b - c.r);
+                c.rgb *= 1.0 + air.y * wet;
+                if (air.w > 0.0 && wet > 0.0) {
+                    // Short bright lines that come and go.
+                    vec2 at = place.xy + vec2(gl_FragCoord.x, size.y - gl_FragCoord.y) / size * place.zw;
+                    float line = noise(at * vec2(4.5, 34.0) + vec2(drift.x * 0.14, drift.x * 0.6)) * noise(at * vec2(2.3, 11.0) - vec2(drift.x * 0.12, 7.0));
+                    shine = air.w * wet * (1.0 - smoothstep(0.26, 0.40, c.r)) * (1.0 - mid.a) * smoothstep(0.44, 0.70, line) * (1.3 * sun * open + 0.8 * glow);
+                }
+            }
+        }
+        vec3 light = sky + sun * open + glow;
+        c *= tree ? fragColor.rrra : fragColor;
+        if (fragTexCoord.x >= 2.0 && fragTexCoord.x < 8.0) {
+            // Squads keep their own colours and are a little brighter than in the pictures, or they'd stand out less than
+            // in the full day. Only a hint of the mood is on them, the fire near them, and a thin rim towards the sun.
+            light = 1.12 * mix(vec3(1.0), light / dot(light, vec3(0.3, 0.6, 0.1)), 0.05) + 0.3 * glow;
+            float edge = c.a - textureGrad(texture0, fragTexCoord - 1.6 * x + 1.6 * y, x, y).a * fragColor.a;
+            c.rgb *= light;
+            // White cloth and bright steel keep their folds.
+            vec3 over = max(c.rgb - 0.78, 0.0);
+            c.rgb = min(c.rgb, 0.78) + 0.22 * (1.0 - exp(-over / 0.22));
+            c.rgb += clamp(edge, 0.0, 1.0) * (0.16 * sun + 0.05 + 0.4 * glow);
+        } else {
+            // Richer colours round them do the same for whoever wears grey, but not by a fire, which is as orange as a side.
+            c.rgb *= light;
+            c.rgb = max(mix(vec3(dot(c.rgb, vec3(0.3, 0.6, 0.1))), c.rgb, 1.22 - 0.5 * glow.r), 0.0) + shine;
+            // A whole house is as dark as `Battle.draw_squads` drew it, everything else as the ground under it.
+            float hidden = tree ? clamp(1.0 - fragColor.g / max(fragColor.a, 0.01), 0.0, 1.0) : !whole ? mid.a : clamp((1.0 - max(fragColor.r, max(fragColor.g, fragColor.b)) / max(fragColor.a, 0.01)) / 0.45, 0.0, 1.0);
+            // Over what nobody sees lies mist, pale and uneven. Shade only darkens, so the two never look alike.
+            if (hidden > 0.0) {
+                vec2 q = vec2(soft.z, -soft.w);
+                float around = 0.25 * (textureLod(shade, here + soft.zw, 0.0).a + textureLod(shade, here - soft.zw, 0.0).a + textureLod(shade, here + q, 0.0).a + textureLod(shade, here - q, 0.0).a);
+                if (whole) c.rgb /= 1.0 - 0.45 * hidden;
+                c.rgb = hazy(c.rgb, ground == 1 ? 1.0 : c.a, hidden, whole || tree ? hidden : 0.4 * hidden + 0.6 * around);
+            }
+        }
+        // Both kinds of blending take a haze that is as solid as what it lies on.
+        c.rgb = mix(c.rgb, haze.rgb * c.a, haze.a);
+        finalColor = c;
+    }
+    """
+
+/// How much of the sun something takes away. A picture's own faint shadow at its foot throws none.
+const SHADOW: str = """
+    #version 330
+    in vec2 fragTexCoord;
+    in vec4 fragColor;
+    out vec4 finalColor;
+    uniform sampler2D texture0;
+    void main() { finalColor = vec4(smoothstep(0.55, 0.85, texture(texture0, fragTexCoord).a) * fragColor.a, 0.0, 0.0, 0.0); }
+    """
+
+/// What the light needs on the graphics card.
+@derive(Copy)
+struct Tools {
+    lit: raylib.Shader
+    shadow: raylib.Shader
+    /// Where each uniform of `lit` is, in the order of `NAMES`.
+    at: [i32; 14]
+    /// A soft round spot, and clouds that repeat.
+    spot: raylib.Texture
+    cloud: raylib.Texture
+    grain: raylib.Texture
+}
+const NAMES: [str; 14] = ["size", "soft", "sky", "sun", "haze", "ground", "taps", "lamps", "shade", "air", "place", "drift", "grain", "board"]
+
+fn Tools.tell(t: Tools, n: u64, v: Vec<f32>, kind: i32) needs { raylib.RL } { raylib.RL.SetShaderFloats(t.lit, t.at[n], v, kind, 1) }
+
+struct Light {
+    moods: Vec<(str, Mood)> = []
+    panes: Vec<(str, Vec<Pane>)> = []
+    /// Nothing until a map needs it. `failed` if the graphics chip can't do it, and then everything looks as at `LOW`.
+    tools: Option<Tools> = .None
+    failed: bool = false
+    lamps: Option<raylib.RenderTexture> = .None
+    shade: Option<raylib.RenderTexture> = .None
+    /// The mood of the map in view, while there is one and the quality allows it.
+    mood: Mood = Mood {}
+    on: bool = false
+    fine: bool = false
+    /// The big things that throw a shadow a squad can stand in: its corner, how wide and deep they are, and its way.
+    casts: Vec<(f32, f32, f32, f32, f32)> = []
+    /// How much of the sun each tile gets at its four corners: upper left, upper right, and the lower two. `Art.lay` empties
+    /// it when a house falls. Then the same for each squad in view, in this frame.
+    corners: Vec<f32> = []
+    /// The tiles with something on them that throws a shadow of its own shape, and how long it is for one as high as a tile.
+    small: Vec<(i32, i32, f32)> = []
+    /// Lanterns and fires in the pictures of things: where each is, how far below it the ground, and the tile of its thing.
+    flames: Vec<(f32, f32, f32, i32, i32)> = []
+    /// The windows that burn and that no house in front hides: which of `Art.parts` and which of its panes. Both are
+    /// found again when the land changed or another picture came, of which there were `glow_came`.
+    glows: Vec<(u64, u64)> = []
+    glow_came: u32 = 0
+    suns: Vec<f32> = []
+}
+
+fn Light.new() -> Light needs { std.sys.Fs } {
+    let l = Light {}
+    for f in std.sys.Fs.list("data/maps") catch { std.sys.IoError { .. } => [] } {
+        let text = std.sys.Fs.read_text("data/maps/${f.name}") catch { std.sys.IoError { .. } | std.Malformed { .. } => continue }
+        let .Some(mood) = mood_of(text) else { continue }
+        for line in text.lines() { if line.starts_with("name:") { l.moods.push((line[5..].trim(), mood)) } }
+    }
+    let list = std.sys.Fs.read_text("data/art/terrain/panes.txt") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+    for line in list.lines() {
+        let w = line.split(" ")
+        if line.starts_with("#") || w.len() % 5 != 1 { continue }
+        let n = [real(w[i]) ?? 0.0 for i in 1..w.len()]
+        l.panes.push((w[0].clone(), [Pane { x: n[i * 5], y: n[i * 5 + 1], w: n[i * 5 + 2], h: n[i * 5 + 3], lit: n[i * 5 + 4] == 1.0, always: n[i * 5 + 4] > 1.5 } for i in 0..n.len() / 5]))
+    }
+    l
+}
+
+/// The windows in a picture of the landscape.
+fn Light.panes_of(l: Light, path: str) -> Vec<Pane> {
+    let from = "data/art/terrain/"
+    if !path.starts_with(from) || path.len() < from.len() + 4 { return [] }
+    let name = path[from.len()..path.len() - 4]
+    if l.panes.find_index({ q => q.0 == name }) is .Some(i) { l.panes[i].1.clone() } else { [] }
+}
+
+fn shader(text: str) -> raylib.Shader needs { raylib.RL } {
+    provide { std.mem.Arena } { raylib.RL.LoadShaderFromMemory(.None, std.ffi.CStr.from_str(text.trim()) catch { std.Malformed { .. } => c"" }) }
+}
+
+fn uniform_at(s: raylib.Shader, name: str) -> i32 needs { raylib.RL } {
+    provide { std.mem.Arena } { raylib.RL.GetShaderLocation(s, std.ffi.CStr.from_str(name) catch { std.Malformed { .. } => c"" }) }
+}
+
+fn grey(n: i32, f: (f32, f32) -> (f32, f32)) -> raylib.Texture needs { raylib.RL } {
+    let pixels: Vec<u8> = []
+    for y in 0..n {
+        for x in 0..n {
+            let (white, solid) = f((x.to_f32() + 0.5) / n.to_f32(), (y.to_f32() + 0.5) / n.to_f32())
+            let v = (std.f32.clamp(white, 0.0, 1.0) * 255.0).to_u8()
+            for part in [v, v, v, (std.f32.clamp(solid, 0.0, 1.0) * 255.0).to_u8()] { pixels.push(part) }
+        }
+    }
+    let t = raylib.Texture { id: raylib.RL.rlLoadTexture(pixels, n, n, raylib.R8G8B8A8, 1), width: n, height: n, mipmaps: 1, format: raylib.R8G8B8A8 }
+    raylib.RL.SetTextureFilter(t, raylib.TEXTURE_FILTER_BILINEAR)
+    t
+}
+
+fn knot(i: i32, j: i32, cells: i32) -> f32 { chance((j % cells * 31 + i % cells + cells * 1000).to_u32()) }
+
+/// How thick the clouds are at a place, which repeats after 1.
+fn cloud(x: f32, y: f32) -> f32 {
+    let sum: f32 = 0.0
+    for (cells, share) in [(3i32, 0.6f32), (7, 0.4)] {
+        let (u, v) = (x * cells.to_f32(), y * cells.to_f32())
+        let (i, j) = (u.to_i32(), v.to_i32())
+        let (p, q) = (u - i.to_f32(), v - j.to_f32())
+        let (p, q) = (p * p * (3.0 - 2.0 * p), q * q * (3.0 - 2.0 * q))
+        sum += share * mix(mix(knot(i, j, cells), knot(i + 1, j, cells), p), mix(knot(i, j + 1, cells), knot(i + 1, j + 1, cells), p), q)
+    }
+    std.f32.clamp((sum - 0.42) * 4.0, 0.0, 1.0)
+}
+
+fn Light.prepare(mut l: Light) needs { raylib.RL } {
+    if l.tools is .Some(_) || l.failed { return }
+    let (lit, shadow) = (shader(LIT), shader(SHADOW))
+    let at = [uniform_at(lit, n) for n in NAMES]
+    // Raylib puts its own shader in the place of one that can't be compiled.
+    if [lit.id, shadow.id].any({ n => n == 0 || n == raylib.RL.rlGetShaderIdDefault() }) || at.any({ n => n < 0 }) { return l.failed = true }
+    let spot = grey(128, { x, y =>
+        let d = std.f32.min(4.0 * ((x - 0.5) * (x - 0.5) + (y - 0.5) * (y - 0.5)), 1.0)
+        (1.0, (1.0 - d) * (1.0 - d) * (1.0 - 0.35 * std.f32.sqrt(d)))
+    })
+    l.tools = .Some(Tools { lit, shadow, at: [at[0], at[1], at[2], at[3], at[4], at[5], at[6], at[7], at[8], at[9], at[10], at[11], at[12], at[13]], spot, cloud: grey(CLOUD, { x, y => (0.0, 1.0 - cloud(x, y)) }), grain: grey(128, { x, y => (chance((y * 128.0).to_u32() * 128 + (x * 128.0).to_u32()), 1.0) }) })
+}
+
+/// A picture to draw into that is `grain` times smaller than the window, or nothing if the graphics chip has no room for it.
+fn canvas(old: Option<raylib.RenderTexture>, grain: f32) -> Option<raylib.RenderTexture> needs { raylib.RL } {
+    let (w, h) = (std.f32.ceil(raylib.RL.GetRenderWidth().to_f32() / grain).to_i32(), std.f32.ceil(raylib.RL.GetRenderHeight().to_f32() / grain).to_i32())
+    if old is .Some(p) {
+        if p.texture.width == w && p.texture.height == h { return old }
+        raylib.RL.UnloadRenderTexture(p)
+    }
+    let p = raylib.RL.LoadRenderTexture(w, h)
+    // Raylib only writes that down, and what is drawn into such a picture would land in the window.
+    if p.id == 0 || p.texture.id == 0 || !raylib.RL.rlFramebufferComplete(p.id) {
+        raylib.RL.UnloadRenderTexture(p)
+        return .None
+    }
+    raylib.RL.SetTextureFilter(p.texture, raylib.TEXTURE_FILTER_BILINEAR)
+    raylib.RL.SetTextureWrap(p.texture, raylib.TEXTURE_WRAP_CLAMP)
+    .Some(p)
+}
+
+/// Frees both pictures. They come back when they are needed.
+fn Light.drop(mut l: Light) needs { raylib.RL } {
+    for p in [std.mem.take(mut l.shade), std.mem.take(mut l.lamps)] { if p is .Some(q) { raylib.RL.UnloadRenderTexture(q) } }
+}
+
+/// The mood of a board, if the light shines on it at this quality.
+fn Light.mood_on(l: Light, board: rules.Board, quality: i32) -> Option<Mood> {
+    if quality <= LOW || l.failed { return .None }
+    let at = l.moods.find_index({ q => q.0 == board.name })
+    .Some(if at is .Some(i) { l.moods[i].1 } else { Mood {} })
+}
+
+fn Light.fits(l: Light, board: rules.Board, quality: i32) -> bool { l.mood_on(board, quality) is .Some(_) }
+
+/// The same view on such a picture.
+fn Camera.smaller(c: Camera, p: raylib.RenderTexture) -> Camera needs { raylib.RL } {
+    let k = p.texture.width.to_f32() / std.f32.max(raylib.RL.GetScreenWidth().to_f32(), 1.0)
+    let q = p.texture.height.to_f32() / std.f32.max(raylib.RL.GetScreenHeight().to_f32(), 1.0)
+    // Both are the same but for the rounding of the size.
+    Camera { x: c.x * k, y: c.y * q, tile: c.tile * k, w: c.w * k, h: c.h * q }
+}
+
+/// The quality for this battle. A new player takes the lessons before the first match has chosen one. Their field is
+/// small, so it has the light and the mist at once, and no hard squares where nobody sees.
+fn Battle.quality(b: Battle, chosen: i32) -> i32 { if chosen == UNSET && b.band > 0 { MEDIUM } else { chosen } }
+
+/// Works out the light of this frame. Called before the board is drawn.
+fn Battle.shed_light(b: Battle, mut art: Art, c: Camera, quality: i32) needs { raylib.RL, Lettering } {
+    art.light.on = false
+    // The first match may turn it on while it runs. What takes long is done behind the curtain.
+    if quality == UNSET && art.light.fits(b.m.board, MEDIUM) { art.light.prepare() }
+    let .Some(mood) = art.light.mood_on(b.m.board, quality) else { return art.light.drop() }
+    art.light.prepare()
+    let .Some(tools) = art.light.tools else { return }
+    art.light.mood = mood
+    art.light.fine = quality >= HIGH
+    art.light.shade = canvas(std.mem.take(mut art.light.shade), SHADE_GRAIN)
+    art.light.lamps = canvas(std.mem.take(mut art.light.lamps), LAMP_GRAIN)
+    let (.Some(shade), .Some(lamps)) = (art.light.shade, art.light.lamps) else {
+        art.light.failed = true
+        return art.light.drop()
+    }
+    if art.light.corners.is_empty() || art.light.glow_came != art.came {
+        art.light.glow_came = art.came
+        art.light.flames = if mood.lamps > 0.0 { b.flames(art) } else { [] }
+        art.light.glows = if mood.lamps > 0.0 { art.glows() } else { [] }
+    }
+    if art.light.corners.is_empty() {
+        art.light.casts = b.casts(art, mood)
+        art.light.corners = art.light.corners_of(b.m.board.w, b.m.board.h)
+        art.light.small = b.throwers(art)
+    }
+    art.light.suns = [if a.clear > 0.0 && c.shows(a.x, a.y) { art.light.open_at(a.x, a.y, (-9.0, -9.0)) } else { 1.0 } for a in b.stage.actors]
+    raylib.RL.BeginTextureMode(shade)
+    raylib.RL.ClearBackground(tint(0, 0))
+    // Where two shadows meet it isn't darker.
+    raylib.RL.rlSetBlendFactors(raylib.GL_ONE, raylib.GL_ONE, raylib.GL_MAX)
+    raylib.RL.BeginBlendMode(raylib.BLEND_CUSTOM)
+    let near = c.smaller(shade)
+    let ((x0, y0), (x1, y1)) = b.in_view(near)
+    for y in y0..y1 { for x in x0..x1 { b.draw_dark(near, x, y, 0, 1.0, BRINK, 0.0, true) } }
+    // Nobody sees beyond the edge of the board either. A little wider, so that rounding leaves no gap.
+    let (from, to) = (near.at(0.0, 0.0), near.at(b.m.board.w.to_f32(), b.m.board.h.to_f32()))
+    for r in [rect(0.0, 0.0, near.w, from.y + 1.0), rect(0.0, to.y - 1.0, near.w, near.h - to.y + 1.0), rect(0.0, 0.0, from.x + 1.0, near.h), rect(to.x - 1.0, 0.0, near.w - to.x + 1.0, near.h)] {
+        if r.width > 0.0 && r.height > 0.0 { paint(r, tint(0, 255)) }
+    }
+    // From afar the mist is thinner, so that the map can be read.
+    let close = std.f32.clamp((c.tile * 1080.0 / c.h - 40.0) / 60.0, 0.0, 1.0)
+    raylib.RL.BeginShaderMode(tools.shadow)
+    b.draw_shadows(art, near, mood, b.from_afar(c))
+    raylib.RL.EndShaderMode()
+    if mood.foot > 0.0 && !b.from_afar(c) {
+        for a in b.stage.actors {
+            // Only for a side as warm and bright as sand. The others stand out from it, and less from shade.
+            let hue = rgb(b.hue(a.owner))
+            if hue.r < 200 || hue.g < 110 || a.clear <= 0.0 || a.fighters.is_empty() || !c.shows(a.x, a.y) || !b.shows(a.at) { continue }
+            foot_shade(near.at(a.x, a.y), 0.95 * near.tile, mood.foot * a.clear)
+        }
+    }
+    raylib.RL.EndBlendMode()
+    raylib.RL.EndTextureMode()
+    raylib.RL.BeginTextureMode(lamps)
+    raylib.RL.ClearBackground(tint(0, 255))
+    let small = c.smaller(lamps)
+    if mood.clouds > 0.0 { b.draw_clouds(tools.cloud, small, if mood.leaves > 0.0 { (6.0, (0.002, 0.001)) } else { (26.0, (0.006, 0.002)) }) }
+    // Light adds up, and leaves what the clouds wrote into the opacity.
+    raylib.RL.rlSetBlendFactorsSeparate(raylib.GL_SRC_ALPHA, raylib.GL_ONE, raylib.GL_ZERO, raylib.GL_ONE, raylib.GL_ADD, raylib.GL_ADD)
+    raylib.RL.BeginBlendMode(raylib.BLEND_CUSTOM_SEPARATE)
+    for q in b.lamps(art, mood) {
+        let (at, r) = (small.at(q.x, q.y), q.r * small.tile)
+        if at.x + r < 0.0 || at.y + r < 0.0 || at.x - r > small.w || at.y - r > small.h { continue }
+        // The ground lies flat, so a round light on it is wider than high. Its colour is stored halved.
+        let cut = if q.wall > 0.0 { std.f32.max(1.0 - q.wall / 0.8, 0.0) } else { 0.0 }
+        raylib.RL.DrawTexturePro(tools.spot, rect(0.0, 64.0 * cut, 128.0, 128.0 - 64.0 * cut), rect(at.x - r, at.y - 0.8 * r * (1.0 - cut), 2.0 * r, 0.8 * r * (2.0 - cut)), point(0.0, 0.0), 0.0, glass(q.hue, 0.5 * q.power))
+    }
+    raylib.RL.EndBlendMode()
+    raylib.RL.EndTextureMode()
+    for (slot, id) in [(LAMP_SLOT, lamps.texture.id), (SHADE_SLOT, shade.texture.id), (GRAIN_SLOT, tools.grain.id)] {
+        raylib.RL.rlActiveTextureSlot(slot)
+        raylib.RL.rlEnableTexture(id)
+    }
+    raylib.RL.rlActiveTextureSlot(0)
+    tools.tell(0, [raylib.RL.GetRenderWidth().to_f32(), raylib.RL.GetRenderHeight().to_f32()], raylib.UNIFORM_VEC2)
+    let round: f32 = 0.30
+    tools.tell(1, [1.0 / shade.texture.width.to_f32(), 1.0 / shade.texture.height.to_f32(), round * near.tile / near.w, round * near.tile / near.h], raylib.UNIFORM_VEC4)
+    tools.tell(2, [mood.sky.0, mood.sky.1, mood.sky.2], raylib.UNIFORM_VEC3)
+    tools.tell(3, [mood.sun.0, mood.sun.1, mood.sun.2], raylib.UNIFORM_VEC3)
+    tools.tell(4, [mood.haze.0, mood.haze.1, mood.haze.2, mood.thick], raylib.UNIFORM_VEC4)
+    // Which place of the board the corner of the window shows, and how many tiles fit into it.
+    tools.tell(10, [-near.x / near.tile, -near.y / near.tile, shade.texture.width.to_f32() / near.tile, shade.texture.height.to_f32() / near.tile], raylib.UNIFORM_VEC4)
+    tools.tell(11, [b.stage.now, close], raylib.UNIFORM_VEC2)
+    tools.tell(13, [b.m.board.w.to_f32(), b.m.board.h.to_f32()], raylib.UNIFORM_VEC2)
+    tools.tell(9, [mood.clouds, mood.water, mood.day(), mood.glitter], raylib.UNIFORM_VEC4)
+    for (n, v) in [(6u64, if art.light.fine { 1i32 } else { 0 }), (7, LAMP_SLOT), (8, SHADE_SLOT), (12, GRAIN_SLOT)] { raylib.RL.SetShaderInts(tools.lit, tools.at[n], [v], raylib.UNIFORM_INT, 1) }
+    art.light.on = true
+}
+
+/// From here on what is drawn is lit, until `end`. Only the `ground` lies in the shade: who stands in it is darkened by `Battle.sunlit`.
+fn Light.begin(l: Light, ground: bool) needs { raylib.RL } {
+    if !l.on { return }
+    let .Some(t) = l.tools else { return }
+    raylib.RL.rlDrawRenderBatchActive()
+    raylib.RL.SetShaderInts(t.lit, t.at[5], [if ground { 1i32 } else { 0 }], raylib.UNIFORM_INT, 1)
+    raylib.RL.BeginShaderMode(t.lit)
+}
+
+fn Light.end(l: Light) needs { raylib.RL } { if l.on { raylib.RL.EndShaderMode() } }
+
+/// How a fighter's picture is marked, so that the shader keeps it clear.
+fn Light.fighter(l: Light) -> f32 { if l.on { A_FIGHTER_LIT } else { 0.0 } }
+
+// ---- Shadows ----
+
+/// How tall something big is, in tiles, or 0 if it throws no shadow of its own here.
+fn Part.tall(p: Part) -> f32 { if p.what < L_OPEN { 0.45 + 0.71 * (p.what + 1).to_f32() } else { match p.what { L_TREE => 1.7, L_FOREST => 1.2, L_ROCKS => 0.6, _ => 0.0 } } }
+
+/// Which way a shadow falls, right and up, for each tile of its length. The pictures of the landscape have theirs there.
+const FALLS: (f32, f32) = (1.0, -0.3)
+
+fn Battle.casts(b: Battle, art: Art, mood: Mood) -> Vec<(f32, f32, f32, f32, f32)> {
+    let out: Vec<(f32, f32, f32, f32, f32)> = []
+    for p in art.parts {
+        if p.tall() <= 0.0 { continue }
+        let inset: f32 = if p.what < L_OPEN { 0.06 } else { 0.15 }
+        out.push((p.x.to_f32() + inset, p.y.to_f32() + inset, p.w.to_f32() - 2.0 * inset, p.h.to_f32() - 2.0 * inset, p.tall() * mood.long))
+    }
+    out
+}
+
+/// How much of the sun one of `Light.casts` takes from a place on the ground, from 0 to 1, softly at the edge. What `own` lies in throws no shade there.
+fn dark_from(cast: (f32, f32, f32, f32, f32), x: f32, y: f32, own: (f32, f32)) -> f32 {
+    let (left, top, w, h, long) = cast
+    if x < left || x - left - w > long * FALLS.0 || own.0 > left && own.0 < left + w && own.1 > top && own.1 < top + h { return 0.0 }
+    // Back towards the sun: the nearest it comes to the thing on that way.
+    let (near, far) = (std.f32.clamp((x - left - w) / FALLS.0, 0.0, long), std.f32.clamp((x - left) / FALLS.0, 0.0, long))
+    let dark: f32 = 0.0
+    for s in [near, (near + far) / 2.0, far] {
+        let v = y - FALLS.1 * s
+        dark = std.f32.max(dark, std.f32.clamp(std.f32.min(v - top, top + h - v) / 0.15 + 0.5, 0.0, 1.0) * std.f32.clamp((long - near) / 0.2, 0.0, 1.0))
+    }
+    dark
+}
+
+fn Light.open_at(l: Light, x: f32, y: f32, own: (f32, f32)) -> f32 {
+    let dark: f32 = 0.0
+    for q in l.casts { dark = std.f32.max(dark, dark_from(q, x, y, own)) }
+    1.0 - dark
+}
+
+/// `Light.corners` for a board of this size. Each thing only looks at the tiles its shadow may reach.
+fn Light.corners_of(l: Light, w: i32, h: i32) -> Vec<f32> {
+    let out: Vec<f32> = Vec.filled((w * h * 4).to_u64(), 1.0)
+    for q in l.casts {
+        let (left, top, wide, deep, long) = q
+        for y in std.num.max((top + FALLS.1 * long).to_i32() - 2, 0)..std.num.min((top + deep).to_i32() + 2, h) {
+            for x in std.num.max(left.to_i32() - 1, 0)..std.num.min((left + wide + long * FALLS.0).to_i32() + 2, w) {
+                for n in 0..4i32 {
+                    let at = ((y * w + x) * 4 + n).to_u64()
+                    out[at] = std.f32.min(out[at], 1.0 - dark_from(q, (x + n % 2).to_f32(), (y + n / 2).to_f32(), (x.to_f32() + 0.5, y.to_f32() + 0.5)))
+                }
+            }
+        }
+    }
+    out
+}
+
+/// How bright a squad is drawn where it stands. Never much darker, or its colours couldn't be told.
+fn Light.sunlit(l: Light, actor: u64) -> f32 { if l.on { 0.97 + 0.03 * l.suns[actor] } else { 1.0 } }
+
+/// The same for a hedge or a crop, at one `corner` of a tile.
+fn Light.shaded(l: Light, tile: u64, corner: u64) -> f32 { if l.on { 0.7 + 0.3 * l.corners[tile * 4 + corner] } else { 1.0 } }
+
+/// Four corners, whichever way round they are.
+fn sheet_of(at: [raylib.Vector2; 4], from: raylib.Rectangle, solid: f32) needs { raylib.RL } {
+    let (u, v) = ([from.x, from.x, from.x + from.width, from.x + from.width], [from.y, from.y + from.height, from.y + from.height, from.y])
+    for i in [0u64, 1, 2, 3, 3, 2, 1, 0] {
+        raylib.RL.rlColor4ub(255, 255, 255, (std.f32.clamp(solid, 0.0, 1.0) * 255.0).to_u8())
+        raylib.RL.rlTexCoord2f(u[i], v[i])
+        raylib.RL.rlVertex2f(at[i].x, at[i].y)
+    }
+}
+
+/// The shadow of a picture that stands at `y`: its own shape laid over the ground. A picture is flat, so
+/// whoever is `deep` pixels from front to back throws it many times, from its front to its back.
+fn Look.draw_shadow(l: Look, cell: u64, x: f32, y: f32, size: f32, face: f32, long: f32, solid: f32, deep: f32 = 0.0) needs { raylib.RL } {
+    let n = if l.cells[cell].w == 0 { 0 } else { cell }
+    let (k, r) = (l.cells[n], l.place(n, x, y, size, face))
+    let (tw, th) = (l.texture.width.to_f32(), l.texture.height.to_f32())
+    let from = rect((if face < 0.0 { k.x + k.w } else { k.x }).to_f32() / tw, k.y.to_f32() / th, (if face < 0.0 { -k.w } else { k.w }).to_f32() / tw, k.h.to_f32() / th)
+    let (left, right, top, low) = (r.x, r.x + r.width, y - r.y, y - r.y - r.height)
+    raylib.RL.rlSetTexture(l.texture.id)
+    raylib.RL.rlBegin(QUADS)
+    let (x_top, x_low, y_top, y_low) = (FALLS.0 * long * top, FALLS.0 * long * low, y + FALLS.1 * long * top, y + FALLS.1 * long * low)
+    // So close to each other that a thin wing leaves no stripes, and shorter at the front and back, as a body is round.
+    let times = std.num.min((deep / 1.5).to_i32(), 60) + 1
+    let mid = (left + right) / 2.0
+    for i in 0..times {
+        let t = (i.to_f32() + 0.5) / times.to_f32()
+        let (up, k) = (deep * t, if times > 1 { std.f32.sqrt(1.0 - 0.7 * (2.0 * t - 1.0) * (2.0 * t - 1.0)) } else { 1.0 })
+        let (l, r) = (mid + (left - mid) * k, mid + (right - mid) * k)
+        sheet_of([point(l + k * x_top, y_top - up), point(l + k * x_low, y_low - up), point(r + k * x_low, y_low - up), point(r + k * x_top, y_top - up)], from, solid)
+    }
+    raylib.RL.rlEnd()
+    raylib.RL.rlSetTexture(0)
+}
+
+/// How dark the shadow of a big thing is. A squad's own is small, so it may be full.
+const BIG: f32 = 0.72
+/// How many shadows make a soft one.
+const FEATHER: u64 = 10
+
+/// Shadows of small things are fainter, so that squads stay the clearest.
+const SMALL: f32 = 0.8
+
+/// `Light.small` of this board. Tents and stones stand in the back of their picture, so theirs are shorter.
+fn Battle.throwers(b: Battle, art: Art) -> Vec<(i32, i32, f32)> {
+    let camps = [q.0 for q in b.bases()]
+    let out: Vec<(i32, i32, f32)> = []
+    for y in 0..b.m.board.h {
+        for x in 0..b.m.board.w {
+            let t = b.m.board.tile_index(x, y)
+            if art.part(t) is .Some(_) { continue }
+            let share: f32 = match b.stage.tiles[t].ground {
+                .Forest => 1.0
+                .Shrine => 0.75
+                .Rocks | .Crates | .Powder => 0.95
+                .Wall | .LowWall | .Hedge => 0.9
+                _ => if camps.contains(rules.Spot { x, y }) { 0.75 } else { continue }
+            }
+            out.push((x, y, share))
+        }
+    }
+    out
+}
+
+/// A soft round patch of shade, fading to nothing over `r`.
+fn foot_shade(at: raylib.Vector2, r: f32, dark: f32) needs { raylib.RL } {
+    let full = (std.f32.clamp(dark, 0.0, 1.0) * 255.0).to_u8()
+    raylib.RL.rlBegin(TRIANGLES)
+    for i in 0..24 {
+        raylib.RL.rlColor4ub(full, 0, 0, 0)
+        raylib.RL.rlVertex2f(at.x, at.y)
+        raylib.RL.rlColor4ub(0, 0, 0, 0)
+        for k in [i + 1, i] {
+            let turn = k.to_f32() * 6.2831853 / 24.0
+            raylib.RL.rlVertex2f(at.x + r * std.f32.cos(turn), at.y + r * std.f32.sin(turn))
+        }
+    }
+    raylib.RL.rlEnd()
+}
+
+/// The shadow of something with straight walls, from its four corners on the ground: upper left, lower left, lower right, upper right.
+fn sweep(c: Camera, corners: [(f32, f32); 4], long: f32, dark: f32) needs { raylib.RL } {
+    let foot = [c.at(q.0, q.1) for q in corners]
+    let white = rect(0.75, 0.5, 0.0, 0.0)
+    raylib.RL.rlSetTexture(raylib.RL.GetShapesTexture().id)
+    raylib.RL.rlBegin(QUADS)
+    // Sharp at the wall and the softer the farther from it: many shadows, each a little longer, wider and fainter.
+    for n in 0..FEATHER {
+        let k = n.to_f32() / FEATHER.to_f32()
+        let (reach, wide) = (long * (0.82 + 0.3 * k), 0.22 * (k - 0.5))
+        let end: Vec<raylib.Vector2> = []
+        for i in 0..4u64 { end.push(c.at(corners[i].0 + FALLS.0 * reach, corners[i].1 + FALLS.1 * reach + (if i == 0 || i == 3 { -wide } else { wide }))) }
+        sheet_of([foot[0], foot[1], foot[2], foot[3]], white, dark)
+        sheet_of([end[0], end[1], end[2], end[3]], white, dark * (1.0 - k))
+        for i in 0..4u64 { sheet_of([foot[i], foot[(i + 1) % 4], end[(i + 1) % 4], end[i]], white, dark * (1.0 - k)) }
+    }
+    raylib.RL.rlEnd()
+    raylib.RL.rlSetTexture(0)
+}
+
+/// `Light.glows` of this board.
+fn Art.glows(a: Art) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    for i in 0..a.parts.len() {
+        let p = a.parts[i]
+        if p.what >= L_OPEN { continue }
+        let .Some(l) = a.design(p, p.what) else { continue }
+        for n in 0..a.looks[l].panes.len() {
+            let w = a.looks[l].panes[n]
+            let (x, y) = p.foot()
+            if w.burns(p, n) && !a.behind(x + w.x, y - w.y, p.y + p.h) { out.push((i, n)) }
+        }
+    }
+    out
+}
+
+/// The ground point of its picture.
+fn Part.foot(p: Part) -> (f32, f32) { (p.x.to_f32() + p.w.to_f32() / 2.0, (p.y + p.h - 1).to_f32() + 0.56) }
+
+/// `Light.flames` of this board.
+fn Battle.flames(b: Battle, art: Art) -> Vec<(f32, f32, f32, i32, i32)> {
+    let out: Vec<(f32, f32, f32, i32, i32)> = []
+    for p in art.parts {
+        if p.what < L_OPEN { continue }
+        let .Some(l) = art.design(p, p.what) else { continue }
+        for w in art.looks[l].panes {
+            let (x, y) = (p.x.to_f32() + p.w.to_f32() / 2.0 + w.x, (p.y + p.h - 1).to_f32() + 0.56 - w.y)
+            if !art.behind(x, y, p.y + p.h) { out.push((x, y, w.y, p.x, p.y)) }
+        }
+    }
+    for y in 0..b.m.board.h {
+        for x in 0..b.m.board.w {
+            if !(b.stage.tiles[b.m.board.tile_index(x, y)].ground is .Crates) || art.part(b.m.board.tile_index(x, y)) is .Some(_) { continue }
+            let .Some(l) = b.picture(art, x, y) else { continue }
+            let side: f32 = if turns_round(.Crates, b.m.board.tile_index(x, y)) { -1.0 } else { 1.0 }
+            for w in art.looks[l].panes {
+                let (u, v) = (x.to_f32() + 0.5 + side * w.x, y.to_f32() + 0.56 - w.y)
+                // A wall stands in front of what burns near the ground.
+                let walled = w.y < 0.1 && b.m.board.has(x, y + 1) && b.stage.tiles[b.m.board.tile_index(x, y + 1)].ground is .Wall
+                if !walled && !art.behind(u, v, y + 1) { out.push((u, v, w.y, x, y)) }
+            }
+        }
+    }
+    out
+}
+
+/// Whether a house in front hides this place of a picture whose thing ends at the row `foot`.
+fn Art.behind(a: Art, x: f32, y: f32, foot: i32) -> bool {
+    a.parts.any({ q => q.what < L_OPEN && q.y + q.h > foot && x > q.x.to_f32() && x < (q.x + q.w).to_f32() && y > (q.y + 1).to_f32() - q.tall() })
+}
+
+fn Battle.draw_shadows(b: Battle, art: Art, c: Camera, mood: Mood, far: bool) needs { raylib.RL, Lettering } {
+    for p in art.parts {
+        let long = p.tall() * mood.long
+        if long <= 0.0 || !c.shows(p.x.to_f32() + 0.5 * long, p.y.to_f32() + 0.5) && !c.shows((p.x + p.w).to_f32() + 0.5 * long, (p.y + p.h).to_f32()) { continue }
+        if p.what < L_OPEN {
+            // The walls, swept along the ground.
+            let (left, right) = if art.design(p, p.what) is .Some(l) && art.looks[l].right > art.looks[l].left { (art.looks[l].left, art.looks[l].right) } else { (-0.5 * p.w.to_f32(), 0.5 * p.w.to_f32()) }
+            let mid = p.x.to_f32() + p.w.to_f32() / 2.0
+            let corners = [(mid + left, p.y.to_f32() + 0.12), (mid + left, (p.y + p.h).to_f32() - 0.02), (mid + right, (p.y + p.h).to_f32() - 0.02), (mid + right, p.y.to_f32() + 0.12)]
+            sweep(c, corners, long, BIG)
+        } else if art.design(p, p.what) is .Some(l) {
+            // A crown is as deep as it is high, so it moves over the ground as a whole.
+            let look = art.looks[l]
+            for n in 0..4 {
+                let s = n.to_f32() / 3.0 * long
+                let at = c.at(p.x.to_f32() + p.w.to_f32() / 2.0 + FALLS.0 * s, (p.y + p.h - 1).to_f32() + 0.56 + FALLS.1 * s)
+                look.draw(0, at.x, at.y, c.tile / TILE_PIXELS * LANDSCAPE, 1.0, glass(0xffffff, BIG))
+            }
+        }
+    }
+    for (x, y, share) in art.light.small {
+        if !c.shows(x.to_f32() + 0.5, y.to_f32() + 0.5) && !c.shows(x.to_f32() + 0.5 + share * mood.long, y.to_f32() + 0.5) { continue }
+        let t = b.m.board.tile_index(x, y)
+        let (size, u, v) = art.footing(t, x, y)
+        let at = c.at(u, v)
+        if b.stage.tiles[t].ground is .Wall {
+            // Its picture is that of its top where it goes on, so its shadow comes from its place on the ground.
+            let goes_on = [b.m.board.has(x + d, y) && b.stage.tiles[b.m.board.tile_index(x + d, y)].ground is .Wall for d in [-1i32, 1]]
+            let (left, right) = (x.to_f32() + (if goes_on[0] { 0.0 } else { 0.17 }), x.to_f32() + (if goes_on[1] { 1.0 } else { 0.83 }))
+            sweep(c, [(left, y.to_f32()), (left, y.to_f32() + 1.0), (right, y.to_f32() + 1.0), (right, y.to_f32())], share * mood.long, SMALL * BIG)
+            continue
+        }
+        if b.picture(art, x, y) is .Some(l) { art.looks[l].draw_shadow(0, at.x, at.y, size * c.tile / TILE_PIXELS * LANDSCAPE, if turns_round(b.stage.tiles[t].ground, t) { -1.0 } else { 1.0 }, share * mood.long, if share == 1.0 || share == 0.75 { 1.0 } else { SMALL }) }
+    }
+    // From far away squads are signs, and signs throw none. Who can't be seen throws none either.
+    if far { return }
+    for i in 0..b.stage.actors.len() {
+        let a = b.stage.actors[i]
+        if a.clear <= 0.0 || a.fighters.is_empty() || !c.shows(a.x, a.y) || !b.shows(a.at) || b.m.board.tile(a.at.x, a.at.y).ground is .Building { continue }
+        for f in 0..a.fighters.len() {
+            let .Some((l, cell, p, clear)) = b.stance(art, c, i, f) else { continue }
+            let foot = p.y + a.lift * c.tile
+            // A beast taller than a man on a horse is deep as well.
+            let tall = art.looks[l].place(0, 0.0, 0.0, PEOPLE / TILE_PIXELS, 1.0).height
+            let deep = std.f32.max(tall - 1.0, 0.0) * 0.45 * c.tile
+            // In the shade of a house nobody throws one of their own.
+            let own = BIG + (1.0 - BIG) * art.light.suns[i]
+            art.looks[l].draw_shadow(cell, p.x, foot, c.tile / TILE_PIXELS * PEOPLE, a.face, mood.long, own * clear, deep)
+        }
+    }
+}
+
+/// Covers `r` with a picture that repeats every `span` tiles and moves by `pace` of itself in a second.
+fn Battle.drift(b: Battle, t: raylib.Texture, c: Camera, r: raylib.Rectangle, span: f32, pace: (f32, f32), ink: u32) needs { raylib.RL } {
+    let k = 1.0 / (span * c.tile)
+    let (x, y) = (b.stage.now * pace.0 - c.x * k, b.stage.now * pace.1 - c.y * k)
+    let i = rgb(ink)
+    raylib.RL.rlSetTexture(t.id)
+    raylib.RL.rlBegin(QUADS)
+    raylib.RL.rlColor4ub(i.r, i.g, i.b, 255)
+    for (u, v) in [(r.x, r.y), (r.x, r.y + r.height), (r.x + r.width, r.y + r.height), (r.x + r.width, r.y)] {
+        raylib.RL.rlTexCoord2f(x + u * k, y + v * k)
+        raylib.RL.rlVertex2f(u, v)
+    }
+    raylib.RL.rlEnd()
+    raylib.RL.rlSetTexture(0)
+}
+
+/// Clouds drift over the board, or the shade of leaves: how many tiles its picture covers, and its pace.
+fn Battle.draw_clouds(b: Battle, cloud: raylib.Texture, c: Camera, way: (f32, (f32, f32))) needs { raylib.RL } {
+    // Only into the opacity: 1 where the sun comes through.
+    raylib.RL.rlSetBlendFactorsSeparate(raylib.GL_ZERO, raylib.GL_ONE, raylib.GL_ONE, raylib.GL_ZERO, raylib.GL_ADD, raylib.GL_ADD)
+    raylib.RL.BeginBlendMode(raylib.BLEND_CUSTOM_SEPARATE)
+    b.drift(cloud, c, rect(0.0, 0.0, c.w + 1.0, c.h + 1.0), way.0, way.1, 0xffffff)
+    raylib.RL.EndBlendMode()
+}
+
+// ---- What shines ----
+
+const WARM: u32 = 0xffa04c
+const EMBER: u32 = 0xff7a2a
+
+/// A flame is never quite still.
+fn flicker(now: f32, seed: u32) -> f32 {
+    let s = chance(seed) * 9.0
+    1.0 + 0.07 * std.f32.sin(now * 11.0 + s) + 0.05 * std.f32.sin(now * 17.3 + 2.0 * s) + 0.04 * std.f32.sin(now * 5.1 + 3.0 * s)
+}
+
+/// Whether someone is at home behind a window. It says nothing about squads: it is the same in every match.
+fn Pane.burns(w: Pane, p: Part, n: u64) -> bool { w.lit || w.always || chance(p.seed() * 16 + n.to_u32() + 5) < 0.5 }
+
+/// How much of a light shows that shines at a place: nothing where the player doesn't see. No glow may tell of anything hidden.
+fn Battle.seen_glow(b: Battle, x: f32, y: f32) -> f32 {
+    if !b.m.board.has(x.to_i32(), y.to_i32()) { return 0.0 }
+    1.0 - b.fog[b.m.board.tile_index(x.to_i32(), y.to_i32())]
+}
+
+/// How brightly a shrine shines. The one in the middle of the board is the one the stories are about.
+fn Battle.shining(b: Battle, at: rules.Spot, mood: Mood) -> f32 { if (at.x, at.y) == (b.m.board.w / 2, b.m.board.h / 2) { mood.shrine } else { std.f32.min(mood.shrine, 1.0) } }
+
+/// Everything that shines now. Houses, camps and shrines are on everybody's map, so they do so in the fog as well, but fainter.
+fn Battle.lamps(b: Battle, art: Art, mood: Mood) -> Vec<Lamp> {
+    let out: Vec<Lamp> = []
+    let now = b.stage.now
+    if mood.lamps > 0.0 {
+        for (i, n) in art.light.glows {
+            let p = art.parts[i]
+            let .Some(l) = art.design(p, p.what) else { continue }
+            let w = art.looks[l].panes[n]
+            let (x, y) = p.foot()
+            let shows = 0.35 + 0.65 * b.seen_glow(x, (p.y + p.h - 1).to_f32())
+            let power = mood.lamps * shows * flicker(now * 0.4, p.seed() + n.to_u32())
+            // On the wall around it, and on the ground before the house. The higher it is, the farther and the fainter.
+            out.push(Lamp { x: x + w.x, y: y - w.y, r: 0.42, hue: WARM, power: 0.55 * power })
+            let (down, r) = (0.6 + 0.2 * w.y, 1.25 + 0.3 * w.y)
+            out.push(Lamp { x: x + w.x, y: y + down, r, wall: down / r, hue: WARM, power: 0.6 * power / (1.0 + 0.8 * std.f32.max(w.y, 0.0)) })
+        }
+        for (base, p, _) in b.bases() {
+            if !b.m.players[p].playing { continue }
+            let (x, y) = (base.x.to_f32(), base.y.to_f32())
+            let shows = if p == b.me { 1.0 } else { 0.5 + 0.5 * b.seen_glow(x, y) }
+            out.push(Lamp { x: x + CAMPFIRE.0, y: y + CAMPFIRE.1, r: 2.3, hue: EMBER, power: 0.85 * mood.lamps * shows * flicker(now, base.x.to_u32()) })
+        }
+        for (x, y, high, i, j) in art.light.flames {
+            // Everybody's map shows them, as it does the houses.
+            let power = mood.lamps * (0.35 + 0.65 * b.seen_glow(i.to_f32(), j.to_f32())) * flicker(now * 0.7, (j * 131 + i).to_u32())
+            out.push(Lamp { x, y, r: 0.45, hue: WARM, power: 0.5 * power })
+            out.push(Lamp { x, y: y + high, r: 1.9, hue: WARM, power: 1.0 * power })
+        }
+        for s in b.m.shrines {
+            let (x, y) = (s.at.x.to_f32(), s.at.y.to_f32())
+            let strong = b.shining(s.at, mood)
+            out.push(Lamp { x: x + 0.5, y: y + 0.45, r: 1.2 * std.f32.max(strong, 1.0), hue: 0xffd070, power: 0.4 * std.f32.min(strong, 3.5) * mood.lamps * (0.6 + 0.4 * b.seen_glow(x, y)) })
+        }
+    }
+    for p in b.stage.puffs {
+        let t = (now - p.born) / p.time
+        let (hue, r, power): (u32, f32, f32) = match p.cloud { .Fire => (EMBER, 2.0, 0.24), .Sparks => (0xffc060, 1.5, 0.6), .Light => (0xd8ffb0, 1.5, 0.5), .Curse => (0xa060ff, 1.5, 0.6), .Portal => (0x8a5cff, 1.7, 0.7), _ => continue }
+        if t < 0.0 { continue }
+        out.push(Lamp { x: p.x, y: p.y, r: r * std.f32.sqrt(p.size), hue, power: power * std.f32.min(8.0 * t, 1.0) * (1.0 - t) * flicker(now, p.seed) * b.seen_glow(p.x, p.y) })
+    }
+    for s in b.stage.shots {
+        let (hue, r, power): (u32, f32, f32) = match s.missile { .Flame => (EMBER, 1.6, 0.14), .Orb => (s.hue, 1.3, 0.6), .Ray | .Lightning => (s.hue, 1.6, 0.5), .Bullet => (0xffd890, 0.9, 0.5), _ => continue }
+        let (x, y) = s.ground(now)
+        if now < s.born { continue }
+        out.push(Lamp { x, y, r, hue, power: power * b.seen_glow(x, y) })
+    }
+    out
+}
+
+/// Where the fire of a camp burns in its tile.
+const CAMPFIRE: (f32, f32) = (0.57, 0.6)
+
+/// Lights the windows of a house, over its picture.
+fn Battle.draw_panes(b: Battle, art: Art, l: Look, p: Part, at: raylib.Vector2, c: Camera, solid: f32) needs { raylib.RL } {
+    if !art.light.on || art.light.mood.lamps <= 0.0 || l.panes.is_empty() { return }
+    let shows = 0.55 + 0.45 * b.seen_glow(p.x.to_f32(), (p.y + p.h - 1).to_f32())
+    let (cell, grain) = (l.cells[0], TILE_PIXELS / LANDSCAPE / l.grain)
+    for n in 0..l.panes.len() {
+        let w = l.panes[n]
+        if !w.burns(p, n) { continue }
+        let from = rect(cell.x.to_f32() + (w.x - 0.5 * w.w) * grain - cell.dx.to_f32(), cell.y.to_f32() - (w.y + 0.5 * w.h) * grain - cell.dy.to_f32(), w.w * grain, w.h * grain)
+        let to = rect(at.x + (w.x - 0.5 * w.w) * c.tile, at.y - (w.y + 0.5 * w.h) * c.tile, w.w * c.tile, w.h * c.tile)
+        let hue = [0xffb45au32, 0xffc46e, 0xf79a44][(chance(p.seed() * 7 + n.to_u32()) * 2.99).to_u64()]
+        let mark = if w.lit { A_LAMP_PANE } else { A_DARK_PANE }
+        raylib.RL.DrawTexturePro(l.texture, rect(from.x + mark * l.texture.width.to_f32(), from.y, from.width, from.height), to, point(0.0, 0.0), 0.0, faint(hue, solid * shows))
+    }
+}
+
+fn Tools.halo(t: Tools, c: Camera, x: f32, y: f32, r: f32, hue: u32, power: f32) needs { raylib.RL } {
+    let (at, k) = (c.at(x, y), r * c.tile)
+    raylib.RL.DrawTexturePro(t.spot, rect(0.0, 0.0, 128.0, 128.0), rect(at.x - k, at.y - k, 2.0 * k, 2.0 * k), point(0.0, 0.0), 0.0, glass(hue, power))
+}
+
+/// A soft glow round what is truly bright, at `HIGH` only.
+fn Battle.draw_halos(b: Battle, art: Art, c: Camera) needs { raylib.RL } {
+    if !art.light.on || !art.light.fine { return }
+    let .Some(tools) = art.light.tools else { return }
+    raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+    let lamps = art.light.mood.lamps
+    if lamps > 0.0 {
+        for (i, n) in art.light.glows {
+            let p = art.parts[i]
+            let .Some(l) = art.design(p, p.what) else { continue }
+            let w = art.looks[l].panes[n]
+            let (x, y) = p.foot()
+            let open = if p.house >= 0 && p.house.to_u64() < b.inside.len() { b.inside[p.house.to_u64()].open } else { 0.0 }
+            let shows = (0.5 + 0.5 * b.seen_glow(p.x.to_f32(), (p.y + p.h - 1).to_f32())) * (1.0 - open) * b.veil(p)
+            tools.halo(c, x + w.x, y - w.y, 0.26, WARM, 0.30 * lamps * shows)
+        }
+        for (x, y, _, i, j) in art.light.flames { tools.halo(c, x, y, 0.24, WARM, 0.25 * lamps * (0.4 + 0.6 * b.seen_glow(i.to_f32(), j.to_f32())) * flicker(b.stage.now * 0.7, (j * 131 + i).to_u32())) }
+        for s in b.m.shrines {
+            let strong = b.shining(s.at, art.light.mood)
+            if strong > 1.0 { tools.halo(c, s.at.x.to_f32() + 0.5, s.at.y.to_f32() + 0.3, 1.1, 0xffe0a0, 0.13 * (strong - 1.0) * lamps * (0.4 + 0.6 * b.seen_glow(s.at.x.to_f32(), s.at.y.to_f32()))) }
+        }
+        for (base, p, _) in b.bases() {
+            if b.m.players[p].playing { tools.halo(c, base.x.to_f32() + CAMPFIRE.0, base.y.to_f32() + CAMPFIRE.1, 0.38, EMBER, 0.35 * lamps * (if p == b.me { 1.0 } else { 0.4 + 0.6 * b.seen_glow(base.x.to_f32(), base.y.to_f32()) }) * flicker(b.stage.now, base.x.to_u32())) }
+        }
+    }
+    raylib.RL.EndBlendMode()
+}
+
+/// Rain moves with the board, and what leaves the window comes in on the other side.
+fn round_and_round(v: f32, most: f32) -> f32 { v - std.f32.floor(v / most) * most }
+
+/// Rain falls over all of the window alike, so it tells nothing. It is faint, and lies under all signs.
+fn Battle.draw_rain(b: Battle, art: Art, c: Camera) needs { raylib.RL } {
+    if !art.light.on || art.light.mood.rain <= 0.0 { return }
+    let (off, now) = (c.at(0.0, 0.0), b.stage.now)
+    let long = std.f32.clamp(0.4 * c.tile, 0.012 * c.h, 0.045 * c.h)
+    for i in 0..(420.0 * art.light.mood.rain).to_u32() {
+        let fast = 1.0 + 0.5 * chance(i * 3 + 1)
+        let y = round_and_round(chance(i * 3 + 2) * c.h + off.y + now * 0.95 * fast * c.h, c.h + long) - long
+        let x = round_and_round(chance(i * 3 + 3) * c.w + off.x - now * 0.16 * fast * c.h, c.w)
+        raylib.RL.DrawLineEx(point(x, y), point(x - 0.17 * long * fast, y + long * fast), std.f32.max(c.h / 1080.0, 1.0), glass(0xd4dde6, 0.10 + 0.14 * chance(i * 3 + 4)))
+    }
+}
+
+test "a mood is read from a map's file, and one that makes no sense is none" {
+    assert mood_of("# a map\n# mood: sky .4 .5 .6 lamps 1\nname: X") is .Some(m) && m.sky == (0.4, 0.5, 0.6) && m.lamps == 1.0 && m.clouds == 0.0
+    for bad in ["name: X", "# mood: sky .4 .5", "# mood: moon 1", "# mood: long 1 2", "# mood:"] { assert mood_of(bad) is .None }
+    provide { std.sys.Host } {
+        let marked = 0u64
+        for f in std.sys.Fs.list("data/maps")? { for line in std.sys.Fs.read_text("data/maps/${f.name}")?.lines() { if line.starts_with("# mood:") { marked += 1 } } }
+        let l = Light.new()
+        assert marked > 0 && l.moods.len() == marked
+        // Squads must stand out from the ground, so it is never much brighter than in its picture.
+        for (_, m) in l.moods { assert m.sky.0 + m.sun.0 <= 1.1 && m.sky.1 + m.sun.1 <= 1.1 && m.sky.1 >= 0.3 }
+        assert !l.panes.is_empty()
+        for (_, windows) in l.panes { for w in windows { assert w.w > 0.0 && w.h > 0.0 && w.y > -0.4 } }
+    }
+}
+
+test "nothing shines out of the fog" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let b = Battle.new(rules.Match.new(board, test_book()?, rules.Setup { armies: [[0], [0]], teams: [0, 1], seed: 4 }), 0, ["A", "B"], mut std.rand.seeded(1))
+        let art = Art.new()?
+        b.stage.now = 10.0
+        for i in 0..b.fog.len() { b.fog[i] = 1.0 }
+        b.fog[b.m.board.tile_index(3, 3)] = 0.0
+        for (x, y) in [(3.5f32, 3.5f32), (5.5, 3.5)] { b.stage.puffs.push(Puff { cloud: .Fire, x, y, size: 1.0, born: 9.5, time: 1.0, seed: 1 }) }
+        let shining = [q for q in b.lamps(art, Mood {}) if q.power > 0.0]
+        assert shining.len() == 1 && shining[0].x == 3.5
+        // The mist spares the player's own base and no other.
+        let (own, other) = (b.m.board.starts[b.m.players[0].start].base, b.m.board.starts[b.m.players[1].start].base)
+        assert b.unseen(own.x, own.y, true) == 0.0 && b.unseen(own.x, own.y, false) == 1.0 && b.unseen(other.x, other.y, true) == 1.0
+    }
+}
+
+test "the shade of a house lies on the side away from the sun" {
+    let l = Light { casts: [(2.0, 2.0, 2.0, 2.0, 1.5)] }
+    for (x, y, open) in [(4.5f32, 2.8f32, 0.0f32), (1.8, 3.0, 1.0), (6.0, 2.5, 1.0), (4.5, 5.0, 1.0)] { assert l.open_at(x, y, (-9.0, -9.0)) == open }
+    // A house doesn't shade its own picture.
+    assert l.open_at(3.0, 3.0, (3.0, 3.0)) == 1.0 && l.open_at(3.0, 3.0, (-9.0, -9.0)) == 0.0
+}
+
+test "the corners kept for each tile are what each place would say" {
+    let l = Light { casts: [(4.06, 5.06, 1.88, 2.88, 2.4), (1.15, 1.15, 2.7, 0.7, 0.9), (9.06, 0.06, 0.88, 0.88, 1.2)] }
+    let kept = l.corners_of(10, 9)
+    for y in 0..9i32 { for x in 0..10i32 { for n in 0..4i32 {
+        assert kept[((y * 10 + x) * 4 + n).to_u64()] == l.open_at((x + n % 2).to_f32(), (y + n / 2).to_f32(), (x.to_f32() + 0.5, y.to_f32() + 0.5))
+    } } }
+    assert kept.any({ v => v < 0.5 })
+}
+
+test "quality lights every map, and a failed chip falls back" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("long-peace", std.sys.Fs.read_text("data/maps/long-peace.txt")?)?
+        let l = Light.new()
+        assert l.fits(board, MEDIUM) && l.fits(board, HIGH) && !l.fits(board, LOW) && !l.fits(board, UNSET)
+        l.failed = true
+        assert !l.fits(board, HIGH)
+        assert Light {}.fits(board, HIGH)
+    }
+}

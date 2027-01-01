@@ -1,0 +1,638 @@
+namespace game
+
+// Takes the same pictures of the same moments again and again, to compare one look of the game with another. It plays
+// with a clock of its own, so a slow computer makes the same film as a fast one. `BLOOD_GAME_TRIAL` names the folder for
+// them and `BLOOD_GAME_SHOTS` which: names out of `moments()`, `film` or `drift`. `BLOOD_GAME_MAP` and
+// `BLOOD_GAME_AT` ("x y") show the same fight on another map. With `BLOOD_GAME_BARE` nobody stands on the
+// board, which shows by comparison which pixels are a squad. `tour` walks over the whole map without fog, a screen at a time, and
+// `sites` stops at every camp and shrine.
+
+/// Someone on the board: the unit, whose it is, where, and how many hundredths of its health are left.
+struct Posed { unit: str, owner: u64, x: i32, y: i32, floor: i32 = 0, health: i32 = 100 }
+
+/// `bowl` is how full in hundredths the bowl of a player of `people` is, or -1 for no oath. `event` puts the footmen where the
+/// map changes, on a `map` of its own. `recruit` is a unit whose card came `after` seconds ago.
+/// `skill` is the one that is aimed, at the squad in the middle, where the mouse has to be, or at nothing if the view is `away`.
+/// `picked` is a position in `VILLAGE`, or -1. The dragon breathes at the start if `breath`, and the picture is taken `after` that many seconds.
+/// `turn` is the player whose turn it is, and `played` how many squads of each player have had theirs. The player has given one
+/// squad a step if `begun`, and clicked "Skip the round" once if `asked`. `crowd` is a fight of nine for one shrine, with blows on all of them.
+/// In a `siege` the player attacks the keep, and holds it for the last round it takes if the name says that it falls. `whole` is a
+/// whole match of waves as a player starts it, with as many friends as the map has places.
+struct Moment { name: str, x: f32 = 15.6, y: f32 = 5.6, zoom: f32 = 0.0, picked: i32 = -1, breath: bool = false, after: f32 = 1.0, beasts: i32 = 0, map: str = "The Long Peace", round: i32 = 1, bowl: i32 = -1, people: u64 = 4, swear: bool = false, sworn: bool = false, event: i32 = -1, banner: bool = false, waves: bool = false, recruit: str = "", placing: bool = false, skill: u64 = 0, away: bool = false, turn: u64 = 0, played: u64 = 0, begun: bool = false, asked: bool = false, crowd: bool = false, siege: bool = false, whole: bool = false }
+
+fn moments() -> Vec<Moment> {
+    let aims: Vec<Moment> = []
+    for k in 1..rules.SKILLS.len() { for away in [false, true] { aims.push(Moment { name: "${if away { "choose" } else { "aim" }}-${rules.SKILLS[k].name}", skill: k, away, zoom: 1.3 }) } }
+    // The skill is only looked at: the mouse has to be on its button.
+    aims.push(Moment { name: "peek-warcry", skill: rules.WARCRY, zoom: 1.3 })
+    let all: Vec<Moment> = [
+        Moment { name: "whole", zoom: 1.0 }
+        Moment { name: "near" }
+        Moment { name: "close", x: 15.2, y: 5.0, zoom: 99.0 }
+        // Only the land at BLOOD_GAME_AT, as close as it gets: how the grounds meet.
+        Moment { name: "ground", zoom: 99.0 }
+        // A whole map without its mist.
+        Moment { name: "board", zoom: 1.0 }
+        Moment { name: "picked", picked: 1 }
+        // How far they shoot and walk now that a diagonal counts as one: in the open, and beside a house.
+        Moment { name: "picked-archers", picked: 2 }
+        Moment { name: "picked-crossbows", picked: 12, x: 18.6, y: 5.0 }
+        // Whose turn it is: the player's own, with a squad under way, somebody else's, the end of a round and the start of the next.
+        Moment { name: "turn-mine", banner: true, after: 0.5, played: 1 }
+        Moment { name: "turn-begun", begun: true, played: 1, after: 2.0 }
+        Moment { name: "turn-theirs", turn: 1, picked: 1, played: 1, after: 0.9 }
+        Moment { name: "turn-asked", played: 2, asked: true }
+        Moment { name: "turn-round", turn: 1, round: 2, banner: true, after: 0.6 }
+        Moment { name: "breath", breath: true, after: 0.78 }
+        Moment { name: "breath-close", x: 14.0, y: 5.6, zoom: 99.0, breath: true, after: 0.78 }
+        Moment { name: "breath-whole", zoom: 1.0, breath: true, after: 0.78 }
+        Moment { name: "shade", x: 18.6, y: 5.0, zoom: 99.0 }
+        Moment { name: "beasts", y: 5.8, beasts: 1 }
+        Moment { name: "beasts-more", y: 5.8, beasts: 2 }
+        Moment { name: "crowd-whole", x: 14.5, y: 14.5, zoom: 1.0, crowd: true, after: 0.4 }
+        Moment { name: "crowd-near", x: 14.5, y: 14.5, crowd: true, after: 0.4 }
+        Moment { name: "crowd-close", x: 14.5, y: 14.5, zoom: 99.0, crowd: true, after: 0.4 }
+        // The button that counts who can attack was clicked, far from the fight. The view goes where the game takes it.
+        Moment { name: "prey", x: 3.0, y: 12.0, zoom: 99.0, after: 2.5 }
+        // Somebody is picked, and the mouse has to be on an enemy.
+        Moment { name: "crowd-aim", x: 14.5, y: 14.5, crowd: true, picked: 2, after: 0.4 }
+        Moment { name: "crowd-aim-whole", x: 14.5, y: 14.5, zoom: 1.0, crowd: true, picked: 2, after: 0.4 }
+        Moment { name: "camp", x: 24.0, y: 4.0 }
+        Moment { name: "house-1", x: 11.0, y: 5.0, zoom: 1.12, after: 0.4, round: 2 }
+        Moment { name: "house-2", x: 5.0, y: 4.6, zoom: 2.2, after: 0.4, round: 2 }
+        Moment { name: "house-3", x: 7.5, y: 3.9, zoom: 2.2, after: 0.4, round: 2 }
+        Moment { name: "house-4", x: 7.5, y: 3.9, zoom: 2.2, after: 0.4, round: 2 }
+        Moment { name: "house-5", x: 7.5, y: 3.9, zoom: 2.2, after: 0.4, round: 2 }
+        Moment { name: "house-6", x: 15.5, y: 4.6, zoom: 2.2, after: 0.4, round: 2 }
+        // A way across corners in the open: two steps slanting and one straight.
+        Moment { name: "house-path", x: 17.5, y: 8.4, zoom: 2.2, after: 0.4, round: 2 }
+        // Somebody on overwatch shoots at it. The mouse has to be on the enemy at its end.
+        Moment { name: "house-watched", x: 19.5, y: 9.4, zoom: 2.2, after: 0.4, round: 2 }
+        // The same from far away, where the signs have least room.
+        Moment { name: "house-2-far", x: 5.0, y: 4.6, zoom: 1.0, after: 0.4, round: 2 }
+        Moment { name: "house-3-far", x: 7.5, y: 3.9, zoom: 1.0, after: 0.4, round: 2 }
+        Moment { name: "house-5-far", x: 7.5, y: 3.9, zoom: 1.0, after: 0.4, round: 2 }
+        Moment { name: "house-broken", x: 5.0, y: 4.6, zoom: 2.2, after: 4.0, round: 2 }
+        Moment { name: "bowl-empty", bowl: 0, people: 16 }
+        Moment { name: "bowl-splash", bowl: 50, after: 0.22 }
+        Moment { name: "bowl-full", bowl: 100 }
+        Moment { name: "oath-choosing", bowl: 100, swear: true }
+        // The same where the oath is chosen only now, see `rules.LATE_OATHS`.
+        Moment { name: "vow-full", bowl: 100 }
+        Moment { name: "vow-choosing", bowl: 100, swear: true }
+        Moment { name: "oath-kept", bowl: 100, sworn: true }
+        Moment { name: "tide-next-round", map: "First Landing", round: 5, x: 7.7, y: 8.5, zoom: 2.0, bowl: 50, event: 0 }
+        Moment { name: "tide-banner", map: "First Landing", round: 5, x: 7.7, y: 8.5, zoom: 2.0, bowl: 50, event: 0, banner: true }
+        Moment { name: "drowning-danger", map: "The Drowning", round: 7, x: 12.0, y: 8.0, zoom: 2.0, bowl: 50, event: 8 }
+        // An oath and a warning at the same moment: first the one, then the other, then the tip.
+        Moment { name: "news-1", map: "First Landing", round: 5, x: 7.7, y: 8.5, zoom: 2.0, bowl: 100, event: 0, banner: true, after: 1.2 }
+        Moment { name: "news-2", map: "First Landing", round: 5, x: 7.7, y: 8.5, zoom: 2.0, bowl: 100, event: 0, banner: true, after: 4.5 }
+        Moment { name: "news-3", map: "First Landing", round: 5, x: 7.7, y: 8.5, zoom: 2.0, bowl: 100, event: 0, banner: true, after: 7.5 }
+        Moment { name: "clock-in-two", map: "The Stopped Clock", round: 2, x: 15.0, y: 9.0, zoom: 2.0, bowl: 100, people: 11, event: 0 }
+        Moment { name: "clock-banner", map: "The Stopped Clock", round: 3, x: 15.0, y: 9.0, zoom: 2.0, bowl: 100, people: 11, event: 0, banner: true }
+        Moment { name: "last-wave", map: "The Thirteenth Night", round: 7, x: 15.0, y: 13.0, zoom: 2.0, bowl: 50, people: 7, waves: true }
+        Moment { name: "siege-last", map: "Border Fort", round: 13, siege: true, x: 12.0, y: 9.0, after: 0.3 }
+        Moment { name: "siege-over", map: "Border Fort", round: 14, siege: true, x: 12.0, y: 9.0, after: 0.3 }
+        Moment { name: "siege-falls", map: "Border Fort", round: 6, siege: true, x: 12.0, y: 9.0, after: 0.3 }
+        Moment { name: "waves-before", map: "The Thirteenth Night", round: 1, whole: true, after: 0.3 }
+        Moment { name: "waves-later", map: "The Thirteenth Night", round: 3, whole: true, after: 0.3 }
+        // Before the first round. In the second one a squad has just been refused a place outside.
+        Moment { name: "placing-whole", zoom: 1.0, placing: true }
+        Moment { name: "placing-refused", placing: true, after: 0.5 }
+        Moment { name: "rare-lands", recruit: "captain", after: 0.28 }
+        Moment { name: "rare-after-02", recruit: "captain", after: 0.47 }
+        Moment { name: "rare-after-05", recruit: "captain", after: 0.77 }
+        Moment { name: "rare-after-10", recruit: "captain", after: 1.27 }
+        Moment { name: "legendary-lands", recruit: "chained-dragon", after: 0.28 }
+        Moment { name: "legendary-after-02", recruit: "chained-dragon", after: 0.47 }
+        Moment { name: "legendary-after-05", recruit: "chained-dragon", after: 0.77 }
+        Moment { name: "legendary-after-10", recruit: "chained-dragon", after: 1.27 }
+        // The corners of the map, from near, from far, and from closest.
+        Moment { name: "corner-nw", x: -99.0, y: -99.0 }
+        Moment { name: "corner-se", x: 999.0, y: 999.0 }
+        Moment { name: "corner-whole", zoom: 1.0 }
+        Moment { name: "corner-far-se", x: 999.0, y: 999.0, zoom: 1.0 }
+        Moment { name: "corner-close-sw", x: -99.0, y: 999.0, zoom: 99.0 }
+        Moment { name: "legendary-climax", recruit: "chained-dragon", after: 1.67 }
+        // The end of a match, and the menus where something is said or asked.
+        Moment { name: "finish-won", after: 0.5 }
+        Moment { name: "finish-lost", after: 0.5 }
+        Moment { name: "page-title" }
+        Moment { name: "page-left-out" }
+        Moment { name: "page-save" }
+        Moment { name: "page-small" }
+        Moment { name: "page-enlist" }
+        Moment { name: "page-oath" }
+    ]
+    for m in aims { all.push(m.clone()) }
+    all
+}
+
+/// Someone with this skill between friends and enemies, and the place that it is aimed at.
+fn aiming(book: rules.Book, skill: u64) -> (str, Vec<Posed>, (i32, i32)) {
+    let caster = book.units[book.units.find_index({ u => u.stats.skill == skill }) ?? 0].id
+    let at: (i32, i32) = match skill { rules.RALLY | rules.WARCRY | rules.SMOKE | rules.RAISE => (11i32, 7i32), rules.SURGE | rules.BARRIER => (9, 7), rules.GATE => (7, 7), rules.WIND => (10, 8), rules.FORTIFY => (11, 6), rules.TUNNEL => (14, 9), rules.BLOOM => (13, 8), _ => if book.units[book.units.find_index({ u => u.stats.skill == skill }) ?? 0].stats.near > 1 { (13, 7) } else { (12, 7) } }
+    let near: i32 = if skill is rules.GATE { 7 } else { 9 }
+    (caster.clone(), [Posed { unit: caster.clone(), owner: 0, x: 11, y: 7 }, Posed { unit: "greatblades", owner: 0, x: near, y: 7, health: 50 }, Posed { unit: "crossbows", owner: 0, x: 12, y: 8 }, Posed { unit: "tin-soldiers", owner: 0, x: 10, y: 8 }, Posed { unit: "militia", owner: 0, x: 1, y: 11 }, Posed { unit: "axe-guard", owner: 0, x: 13, y: 6 }, Posed { unit: "spearmen", owner: 1, x: 12, y: 7 }, Posed { unit: "raiders", owner: 1, x: 13, y: 7, health: 55 }, Posed { unit: "footmen", owner: 1, x: 13, y: 8 }, Posed { unit: "knights", owner: 1, x: 16, y: 7 }], at)
+}
+
+/// A fight in the village at the upper edge of The Long Peace. The first is the dragon.
+fn village() -> Vec<Posed> {
+    [
+        Posed { unit: "chained-dragon", owner: 0, x: 11, y: 5 }
+        Posed { unit: "footmen", owner: 0, x: 12, y: 4, health: 70 }
+        Posed { unit: "archers", owner: 0, x: 11, y: 7 }
+        Posed { unit: "captain", owner: 0, x: 13, y: 7, health: 45 }
+        Posed { unit: "spearmen", owner: 1, x: 14, y: 5 }
+        Posed { unit: "raiders", owner: 1, x: 14, y: 6, health: 55 }
+        Posed { unit: "knights", owner: 1, x: 16, y: 4 }
+        Posed { unit: "shortbows", owner: 2, x: 15, y: 8, health: 80 }
+        Posed { unit: "greatblades", owner: 2, x: 20, y: 4 }
+        Posed { unit: "axe-guard", owner: 3, x: 17, y: 6 }
+        Posed { unit: "militia", owner: 3, x: 16, y: 7, health: 30 }
+        Posed { unit: "longbows", owner: 3, x: 19, y: 3 }
+        // In the shade of the house, with one of each other side close to it.
+        Posed { unit: "crossbows", owner: 0, x: 19, y: 5, health: 60 }
+    ]
+}
+
+/// Nine squads on and around the shrine in the middle of The Long Peace, between its low walls.
+fn crowd() -> Vec<Posed> {
+    [
+        Posed { unit: "footmen", owner: 0, x: 14, y: 14, health: 70 }
+        Posed { unit: "captain", owner: 0, x: 13, y: 15, health: 45 }
+        Posed { unit: "archers", owner: 0, x: 12, y: 14 }
+        Posed { unit: "spearmen", owner: 1, x: 15, y: 15, health: 60 }
+        Posed { unit: "knights", owner: 1, x: 16, y: 14 }
+        Posed { unit: "raiders", owner: 2, x: 15, y: 13, health: 55 }
+        Posed { unit: "shortbows", owner: 2, x: 14, y: 12, health: 80 }
+        Posed { unit: "axe-guard", owner: 3, x: 13, y: 13 }
+        Posed { unit: "militia", owner: 3, x: 12, y: 13, health: 30 }
+    ]
+}
+
+/// Where the middle of the village is on The Long Peace.
+const MIDDLE: (i32, i32) = (15, 6)
+
+/// The same fight on another map: each squad on the nearest free ground to where it would be around `at`.
+fn moved(board: rules.Board, all: Vec<Posed>, at: (i32, i32)) -> Vec<Posed> {
+    let out: Vec<Posed> = []
+    let sides = board.starts.len()
+    for q in all {
+        let (x, y) = (q.x + at.0 - MIDDLE.0, q.y + at.1 - MIDDLE.1)
+        let best: Option<(i32, i32)> = .None
+        let far = 99999
+        for v in 0..board.h { for u in 0..board.w {
+            let way = (u - x) * (u - x) + (v - y) * (v - y)
+            if way >= far || !(board.tile(u, v).ground is .Plain | .Road | .Ford | .Hill | .Bridge) || out.any({ o => o.x == u && o.y == v }) { continue }
+            far = way
+            best = .Some((u, v))
+        } }
+        let .Some(b) = best else { continue }
+        out.push(Posed { unit: q.unit.clone(), owner: q.owner % sides, x: b.0, y: b.1, health: q.health })
+    }
+    out
+}
+
+/// The largest of all there are, in two rows, to look at their shadows.
+fn beasts(half: i32) -> Vec<Posed> {
+    let all: Vec<str> = if half == 1 { ["frost-dragon", "bone-dragon", "great-roc", "chained-dragon", "giant", "stone-giant", "bone-colossus", "mountain-king"] } else { ["mammoth-riders", "cliff-giant", "two-heads", "storm-giant", "hill-giant", "gate-crasher", "one-eye", "hill-sleeper"] }
+    let at: [(i32, i32); 8] = [(9, 5), (11, 5), (14, 5), (16, 5), (11, 7), (13, 7), (16, 7), (18, 7)]
+    let out = [Posed { unit: "${all[i]}", owner: 0, x: at[i].0, y: at[i].1 } for i in 0..8u64]
+    for p in 1..4u64 { out.push(Posed { unit: "footmen", owner: p, x: 18 + p.to_i32(), y: 5 }) }
+    out
+}
+
+/// A quiet open field with four equal houses of two floors: two whole ones, then two that are broken open.
+fn building_board(fallback: rules.Board) -> rules.Board {
+    let rows: Vec<str> = [
+        "......................"
+        "......................"
+        "......................"
+        "..222..222..222..222.."
+        "..222..222..222..222.."
+        "......................"
+        "......................"
+        "......................"
+        "......................"
+        "......................"
+        "......................"
+        "......................"
+    ]
+    let head: Vec<str> = ["name: Building study", "points: 1000", "mode: rout", "land: humans", "start: 0 0 1 1 0 0", "start: 21 11 1 1 21 11", "hole: 12 4 west", "hole: 19 4 east", "map:"]
+    let text = std.text.join([std.text.join(head, "\n"), std.text.join(rows, "\n")], "\n")
+    let board = rules.parse_board("Building study", text) catch { rules.BadData { .. } => return fallback.clone() }
+    // The rules break every third house. Here the second one stays whole.
+    for y in 3..5i32 { board.openings[board.tile_index(7, y) * 4 + 3] = .Wall }
+    board
+}
+
+/// Where your footmen stand in each of these pictures, where they are about to go, and who else is there.
+fn building_pose(name: str) -> (rules.Spot, Option<rules.Spot>, Vec<Posed>) {
+    match name.replace("-far", "") {
+        "house-2" => (rules.Spot { x: 3, y: 6 }, .Some(rules.Spot { x: 3, y: 4 }), [])
+        "house-3" => (rules.Spot { x: 7, y: 2 }, .Some(rules.Spot { x: 7, y: 3, floor: 1 }), [])
+        "house-4" => (rules.Spot { x: 7, y: 3 }, .None, [])
+        "house-5" => (rules.Spot { x: 7, y: 3, floor: 1 }, .Some(rules.Spot { x: 8, y: 4 }), [])
+        "house-path" => (rules.Spot { x: 16, y: 7 }, .Some(rules.Spot { x: 19, y: 9 }), [])
+        "house-watched" => (rules.Spot { x: 16, y: 7 }, .Some(rules.Spot { x: 19, y: 9 }), [Posed { unit: "sun-javelins", owner: 1, x: 20, y: 7 }])
+        "house-6" => (rules.Spot { x: 18, y: 4 }, .Some(rules.Spot { x: 20, y: 5 }), [Posed { unit: "archers", owner: 0, x: 14, y: 6 }])
+        _ => (rules.Spot { x: 8, y: 4 }, .None, [Posed { unit: "spearmen", owner: 0, x: 18, y: 4 }, Posed { unit: "archers", owner: 0, x: 4, y: 7 }, Posed { unit: "shortbows", owner: 0, x: 13, y: 7 }])
+    }
+}
+
+/// The step of the clock, in seconds.
+const TICK: f32 = 0.0333333
+
+struct Trial {
+    folder: str
+    left: Vec<Moment> = []
+    film: bool = false
+    /// Another map than The Long Peace, and the tile in the middle of the fight there.
+    map: str = "The Long Peace"
+    at: (i32, i32) = MIDDLE
+    /// A film of the mist alone.
+    drift: bool = false
+    bare: bool = false
+    /// The pictures are there, and this many steps were made since.
+    ready: bool = false
+    steps: i32 = 0
+    open: bool = false
+}
+
+/// One, or none in an ordinary game. A list, because Blood can't change a value inside an `Option`.
+fn Trial.new() -> Vec<Trial> needs { std.sys.Env } {
+    let folder = std.sys.Env.var_non_empty("BLOOD_GAME_TRIAL") ?? return []
+    let names = std.sys.Env.var_non_empty("BLOOD_GAME_SHOTS") ?? ""
+    let film = names == "film" || names == "drift"
+    let left = [m.clone() for m in moments() if if film { m.name == "near" } else if names == "buildings" { m.name.starts_with("house-") } else { names.is_empty() || names.split(",").contains(m.name) }]
+    // Far more places than any map has: those beyond its edge are left out when the map is known.
+    if names == "tour" { left = [Moment { name: "tour-${k / 4}-${k % 4}", x: 9.5 + 19.0 * (k % 4).to_f32(), y: 5.0 + 10.0 * (k / 4).to_f32(), zoom: -96.0, after: 0.1 } for k in 0..20i32] }
+    if names == "sites" { left = [Moment { name: "tour-sites", zoom: -120.0 }] }
+    let map = std.sys.Env.var_non_empty("BLOOD_GAME_MAP") ?? "The Long Peace"
+    let at = [(real(w) ?? 0.0).to_i32() for w in (std.sys.Env.var_non_empty("BLOOD_GAME_AT") ?? "${MIDDLE.0} ${MIDDLE.1}").split(" ")]
+    [Trial { folder, left, map, at: (at[0], at[1]), film, drift: names == "drift", bare: std.sys.Env.var_non_empty("BLOOD_GAME_BARE") is .Some(_) }]
+}
+
+fn posed(book: rules.Book, board: rules.Board, move all: Vec<Posed>, siege: bool) -> rules.Match {
+    let armies: Vec<Vec<u64>> = [[book.find(q.unit) ?? 0 for q in all if q.owner == p] for p in 0..board.starts.len()]
+    let teams: Vec<u64> = if siege { [1, 0] } else { [p for p in 0..board.starts.len()] }
+    let m = rules.Match.new(board, book, rules.Setup { goal: if siege { .Siege } else { .Rout }, armies, teams, seed: 3, people: [0] })
+    for q in m.squads { m.set_at(q.at, -1) }
+    for i in 0..m.squads.len() {
+        // Armies are put in order by the rules, so each finds its place by its kind.
+        let .Some(q) = all.find({ q => q.owner == m.squads[i].owner && book.units[m.squads[i].kind].id == q.unit }) else { continue }
+        let at = rules.Spot { x: q.x, y: q.y, floor: q.floor }
+        m.squads[i].at = at
+        m.squads[i].hp = m.squads[i].hp * q.health / 100
+        m.set_at(at, i.to_i32())
+    }
+    for t in 0..m.players.len() { m.relook(t) }
+    // The player begins, so that a picture doesn't wait for the others.
+    m.order = [p for p in 0..m.players.len()]
+    m.turn = 0
+    m
+}
+
+/// The squad of the player that `unit` is.
+fn Battle.posed_as(b: Battle, book: rules.Book, unit: str) -> u64 { b.m.squads.find_index({ q => q.owner == b.me && book.units[q.kind].id == unit }) ?? 0 }
+
+/// The first thing in a frame.
+fn Trial.step(mut t: Trial, mut a: App, mut battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, raylib.Pixels, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    kit.tick = TICK
+    kit.settings.vsync = false
+    if t.left.is_empty() { return a.quit = true }
+    let s = t.left[0].clone()
+    if !t.open {
+        t.open = true
+        t.ready = false
+        t.steps = 0
+        a.line.hang_up()
+        if !s.recruit.is_empty() {
+            let u = a.book.find(s.recruit) ?? 0
+            a.fresh()
+            let _ = a.mine.owned.insert(s.recruit.clone(), 1)
+            a.opened = .Some(u)
+            a.haul = [u]
+            a.no_scene(mut kit)
+            if Entrance.open(a.book, u, rules.levels(a.book)[u]) is .Some(e) { a.entrance.push(e) }
+            return a.go(.Boxes)
+        }
+        if s.name.starts_with("page-") { return a.show_page(s.name) }
+        let source = a.boards[a.boards.find_index({ b => b.name == if s.map != "The Long Peace" { s.map } else { t.map } }) ?? 0].clone()
+        let tour = s.name.starts_with("tour-")
+        if s.name == "tour-sites" {
+            let sites: Vec<(i32, i32)> = [(q.base.x, q.base.y) for q in source.starts]
+            for y in 0..source.h { for x in 0..source.w { if source.tile(x, y).ground is .Shrine { sites.push((x, y)) } } }
+            t.left = [Moment { name: "tour-${q.0}-${q.1}", x: q.0.to_f32() + 0.5, y: q.1.to_f32() + 0.5, zoom: -120.0, after: 0.1 } for q in sites]
+        } else if tour { t.left = [q.clone() for q in t.left if q.x - 9.5 < source.w.to_f32() - 0.5 && q.y - 5.0 < source.h.to_f32() - 0.5] }
+        let building = s.name.starts_with("house-") || s.skill > 0
+        let board = if building { building_board(source) } else { source }
+        let all: Vec<Posed> = if s.skill > 0 { aiming(a.book, s.skill).1 } else if building {
+            let (at, _, others) = building_pose(s.name)
+            others.push(Posed { unit: "footmen", owner: 0, x: at.x, y: at.y, floor: at.floor })
+            others.push(Posed { unit: "footmen", owner: 1, x: 20, y: 10 })
+            others
+        } else if s.beasts > 0 { beasts(s.beasts) } else if s.crowd { crowd() } else { village() }
+        if !building && s.name != "ground" && t.map != "The Long Peace" { all = moved(board, all, t.at) }
+        if s.event >= 0 { all = moved(board, all, (s.x.to_i32(), s.y.to_i32())) }
+        if s.whole {
+            a.choose_map(a.boards.find_index({ b => b.name == s.map }) ?? 0)
+            a.goal = .Waves
+            a.points = 1000
+            a.random_army()
+            a.start_alone()
+            let .Some(b) = std.mem.take(mut a.resumed) else { return }
+            b.telling = false
+            b.placing = false
+            b.m.round = s.round
+            b.m.turn = b.me
+            b.take_stock()
+            battle = .Some(move b)
+            a.go(.Battle)
+            return
+        }
+        let names: Vec<str> = if board.starts.len() == 2 { ["You", "Red"] } else { ["You", "Orange", "Teal", "Red"] }
+        let teams = [p for p in 0..board.starts.len()]
+        let m = if s.placing { rules.Match.new(board, a.book, rules.Setup { armies: [[a.book.find(u) ?? 0 for u in ["footmen", "archers", "knights", "spearmen", "crossbows", "captain"]] for _ in teams], teams, seed: 3, people: [0] }) } else { posed(a.book, board, all, s.siege) }
+        let b = Battle.new(m, 0, names.slice(0, board.starts.len()), mut std.rand.seeded(5))
+        b.placing = s.placing
+        // A scout's report shows the whole map in the first round.
+        if tour || s.name == "ground" || s.name == "board" {
+            b.m.players[0].extras = rules.EXTRA_SCOUT
+            b.folded = true
+            b.m.relook(0)
+        }
+        b.telling = false
+        if s.bowl >= 0 {
+            b.m.players[0].people = s.people
+            // Three of them: the river, the hour of the orcs, the old blood.
+            if s.name.starts_with("vow-") { b.m.players[0].vows = 0b10000010010 }
+            b.m.players[0].sworn = s.sworn
+            b.m.players[0].bowl = b.m.bowl_size(0) * s.bowl / 100
+        }
+        b.m.round = s.round
+        if !s.placing { b.m.turn = s.turn }
+        for p in 0..b.m.players.len() {
+            // The last ones in the list, because the pictures are about the first.
+            let own = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == p]
+            for k in 0..std.num.min(s.played, own.len()) { b.m.squads[own[own.len() - 1 - k]].done = true }
+        }
+        b.take_stock()
+        if s.waves { b.m.goal = .Waves }
+        if s.name == "siege-falls" {
+            let i = b.posed_as(a.book, "footmen")
+            b.m.set_at(b.m.squads[i].at, -1)
+            b.m.squads[i].at = b.m.keep()
+            b.m.squads[i].held = 1
+            b.m.set_at(b.m.keep(), i.to_i32())
+            b.stage.actors[i].x = b.m.keep().x.to_f32() + 0.5
+            b.stage.actors[i].y = b.m.keep().y.to_f32() + 0.5
+            b.m.relook(b.team())
+        }
+        if s.swear { b.reach_for_bowl() }
+        if s.event >= 0 {
+            let event = b.m.board.happenings[s.event.to_u64()]
+            let at = rules.Spot { x: event.x, y: event.y }
+            let .Some(i) = b.m.squads.find_index({ q => q.owner == 0 && a.book.units[q.kind].id == "footmen" }) else { return }
+            let was = b.m.squads[i].at
+            b.m.set_at(was, -1)
+            b.m.squads[i].at = at
+            b.m.set_at(at, i.to_i32())
+            b.stage.actors[i].x = at.x.to_f32() + 0.5
+            b.stage.actors[i].y = at.y.to_f32() + 0.5
+            b.picked = .Some(i)
+        }
+        if s.skill > 0 {
+            let (unit, _, _) = aiming(a.book, s.skill)
+            for q in mut b.m.squads {
+                let id = a.book.units[q.kind].id
+                if q.owner == 0 && id == "tin-soldiers" { q.struck = true }
+            }
+            // Somebody to stand up again.
+            let fallen = b.posed_as(a.book, "militia")
+            b.m.set_at(b.m.squads[fallen].at, -1)
+            b.m.squads[fallen].hp = 0
+            b.stage.actors[fallen].hp = 0
+            b.stage.actors[fallen].fighters = []
+            b.take_up(b.posed_as(a.book, unit))
+        }
+        battle = .Some(move b)
+        a.go(.Battle)
+        return
+    }
+    if !s.recruit.is_empty() {
+        // The scene goes by the real clock, so it is held at its moment until the pictures are there.
+        a.unsealed = a.now - a.entrance[0].card - s.after
+        a.entrance[0].skip()
+        t.steps += 1
+        t.ready = t.steps > 60 && kit.art.all_here()
+        return
+    }
+    if s.name.starts_with("page-") {
+        t.steps += 1
+        t.ready = t.steps > 90 && kit.art.all_here()
+        return
+    }
+    let .Some(b) = std.mem.take(mut battle) else { return }
+    if s.name.starts_with("finish-") && t.ready {
+        b.m.over = true
+        b.m.winner = .Some(if s.name == "finish-won" { b.team() } else { b.team() + 1 })
+    }
+    if !t.ready {
+        kit.tick = 0.02
+        // The others wait for the picture, too.
+        b.thinking = true
+        if kit.art.first > 0 && kit.art.ready() && kit.art.came >= kit.art.sent && b.shroud <= 0.0 && b.stage.still() {
+            t.ready = true
+            b.thinking = false
+            // Everybody breathes in time with the last time.
+            b.stage.now = 40.0
+            b.stage.log.clear()
+            b.banner = -9.0
+            if s.banner {
+                b.announced = .None
+                b.told_round = if s.round > 1 { 0 } else { 1 }
+            }
+            if s.name.starts_with("news-") {
+                b.m.players[1].people = 5
+                b.stage.decree = .Some((1, b.stage.now))
+            }
+            // As if all of that blood had just run into it.
+            if s.name == "bowl-splash" { b.bowl_seen = 0 }
+            for q in mut b.stage.actors { q.since = 0.0 }
+            if s.crowd {
+                b.wounds = Vec.filled(b.m.squads.len(), 0)
+                for i in 0..b.m.squads.len() {
+                    if b.m.squads[i].owner == 0 { b.wounds[i] = 17 } else { b.stage.pop(b.stage.actors[i].clone(), "-24", 0xffe2a8, .Plain) }
+                }
+            }
+            if s.zoom > 0.0 { b.zoom = s.zoom }
+            // So many pixels a tile, on a screen of 1920 by 1080.
+            if s.zoom < 0.0 { b.zoom = -s.zoom / std.f32.min(1920.0 / (b.m.board.w.to_f32() + 0.4), 1024.0 / (b.m.board.h.to_f32() + 0.9)) }
+        }
+    } else { t.steps += 1 }
+    if t.bare { for q in mut b.stage.actors { for f in mut q.fighters {
+        f.x = 500.0
+        f.to_x = 500.0
+    } } }
+    let loose = s.name == "prey" && t.ready && t.steps > 0
+    if loose && t.steps == 1 { b.show_prey(a.book, b.posed_as(a.book, "crossbows")) }
+    if !loose { b.glide = .None }
+    b.stage.focus = .None
+    if !loose && (!t.film || !t.ready) {
+        if s.placing { let home = b.m.board.starts[b.m.players[b.me].start].base; b.x = home.x.to_f32(); b.y = home.y.to_f32() }
+        else if s.skill > 0 {
+            let at = if s.away { (15i32, 3i32) } else { aiming(a.book, s.skill).2 }
+            b.x = at.0.to_f32() + 0.5
+            b.y = at.1.to_f32() + 0.5
+        } else if s.name.starts_with("house-") || s.name.starts_with("tour-") { b.x = s.x; b.y = s.y } else if s.name == "ground" { b.x = t.at.0.to_f32() + 0.5; b.y = t.at.1.to_f32() + 0.5 } else {
+            // The game itself says where a whole map stands.
+            if s.name == "corner-whole" || s.name == "board" { return battle = .Some(move b) }
+            b.x = s.x + (t.at.0 - MIDDLE.0).to_f32()
+            b.y = s.y + (t.at.1 - MIDDLE.1).to_f32()
+        }
+    }
+    if t.ready && t.steps == 1 && s.name == "placing-refused" {
+        b.take_up(b.posed_as(a.book, "footmen"))
+        // The nearest ground outside, on the side of the middle.
+        let z = b.m.board.starts[b.m.players[b.me].start]
+        let x = if z.x > b.m.board.w / 2 { z.x - 2 } else { z.x + z.w + 1 }
+        b.rearrange(a.book, mut a.line, rules.Spot { x, y: z.y + z.h / 2 })
+    }
+    if t.ready && t.steps == 1 && s.skill > 0 && !s.name.starts_with("peek-") { b.aim_at(b.picked ?? 0, .Skill) }
+    let dragon = b.posed_as(a.book, "chained-dragon")
+    if t.ready && t.steps == 1 && s.name.starts_with("house-") {
+        if s.name != "house-1" { b.take_up(b.posed_as(a.book, "footmen")) }
+        b.to = building_pose(s.name).1
+        // The first house has lost its upper floor.
+        if s.name == "house-broken" { for y in 3..5i32 { for x in 2..5i32 {
+            let t = b.m.board.tile_index(x, y)
+            b.m.board.tiles[t] = rules.Tile { floors: 1, hp: 1, ..b.m.board.tiles[t] }
+            b.stage.tiles[t] = b.m.board.tiles[t]
+        } } }
+    }
+    else if t.ready && t.steps == 1 && s.picked >= 0 { b.take_up(b.posed_as(a.book, village()[s.picked.to_u64()].unit)) }
+    if t.ready && t.steps == 1 && s.begun {
+        let i = b.posed_as(a.book, "footmen")
+        b.take_up(i)
+        let here = b.m.squads[i].at
+        let near: Vec<rules.Spot> = [rules.Spot { x: here.x, y: here.y - 1 }, rules.Spot { x: here.x - 1, y: here.y }, rules.Spot { x: here.x, y: here.y + 1 }]
+        if near.find({ q => b.can_go(i, q) }) is .Some(to) { b.give(a.book, mut a.line, .Act { squad: i, to, target: .None, way: 0 }) }
+        b.onward = .Some(i)
+    }
+    if t.ready && t.steps == 2 && s.asked {
+        b.drop_choice()
+        b.ending = true
+    }
+    if t.ready && t.steps == 1 && s.breath { b.give(a.book, mut a.line, .Act { squad: dragon, to: b.m.squads[dragon].at, target: .Some(.Skill(rules.Spot { x: 12, y: 5 })), way: 0 }) }
+    if t.film && t.ready { t.direct(a.book, mut b, mut a.line) }
+    battle = .Some(move b)
+}
+
+/// Opens one of the menus as a player finds it. All of it goes to the folder of the trial, see `BLOOD_GAME_SAVE`.
+fn App.show_page(mut a: App, name: str) needs { raylib.RL, std.sys.Env, std.sys.Fs } {
+    for u in a.book.units { let _ = a.mine.owned.insert(u.id.clone(), 9) }
+    a.mine.name = "Ada"
+    a.popup = .None
+    a.notice = ""
+    a.points = 1000
+    a.armies = [
+        Army { name: "Ünïcode Ñame", points: 1000, squads: [Stack { id: "footmen", n: 3 }, Stack { id: "archers", n: 2 }, Stack { id: "moon-walkers", n: 2 }] }
+        // Ten points are left, too few for the banner.
+        Army { name: "Two dragons", points: 1000, squads: [Stack { id: "chained-dragon", n: 1 }, Stack { id: "knights", n: 1 }, Stack { id: "engineers", n: 2 }, Stack { id: "powder-runners", n: 1 }], extras: rules.EXTRA_BANNER }
+    ]
+    // The menus read both again.
+    a.notice = store(a.mine)
+    a.keep_armies()
+    a.take_army(0)
+    match name {
+        "page-title" => {
+            a.notice = "The saved match is from another version of the game."
+            a.go(.Menu)
+        }
+        "page-small" => {
+            a.choose_map(a.boards.find_index({ b => b.name == "The Long Wall" }) ?? 0)
+            a.points = 2000
+            a.go(.Play)
+        }
+        "page-enlist" => {
+            a.haul = [a.book.find("archers") ?? 0, a.book.find("spearmen") ?? 0]
+            a.popup = .Enlist
+            a.go(.Boxes)
+            a.popup = .Enlist
+        }
+        "page-oath" => {
+            a.lesson = MATCH_LESSON
+            a.anew = true
+            a.go(.Lesson)
+        }
+        _ => {
+            a.desk = 1000
+            a.go(.Armies)
+            if name == "page-left-out" { a.take_army(1) }
+            if name == "page-save" {
+                a.mark()
+                a.count(a.book.find("knights") ?? 0, true)
+                a.popup = .Discard
+            }
+        }
+    }
+}
+
+/// The film: over the village, close by, the breath, a blow and a volley, and then the others' turns.
+fn Trial.direct(t: Trial, book: rules.Book, mut b: Battle, mut line: Line) needs { std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let s = t.steps.to_f32() * TICK
+    if t.drift {
+        // Half of it stands still, then the view moves over the mist and a little out.
+        let k = std.f32.clamp((s - 7.0) / 7.0, 0.0, 1.0)
+        b.x = mix(19.0, 13.0, k)
+        b.y = mix(5.0, 9.0, k)
+        b.zoom = 3.55 * mix(1.0, 0.75, k)
+        return
+    }
+    // When, where the view is by then, and how close: 0 is the whole board, 1 the usual view, 2 the closest.
+    let way: [(f32, f32, f32, f32); 9] = [(0.0, 24.0, 5.0, 1.0), (3.0, 19.0, 5.0, 1.0), (5.0, 15.0, 5.4, 1.45), (8.5, 13.8, 5.6, 1.5), (10.0, 14.2, 5.6, 1.0), (13.0, 14.5, 5.6, 1.0), (16.0, 15.0, 6.5, 0.95), (18.5, 14.5, 14.5, 0.35), (21.0, 14.5, 14.5, 0.33)]
+    for i in 1..way.len() {
+        let (p, q) = (way[i - 1], way[i])
+        if s < p.0 || s > q.0 { continue }
+        let k = (s - p.0) / (q.0 - p.0)
+        let k = k * k * (3.0 - 2.0 * k)
+        b.x = mix(p.1, q.1, k)
+        b.y = mix(p.2, q.2, k)
+        // 3.6 is about how much closer a match starts than the whole of this board.
+        b.zoom = 3.55 * mix(p.3, q.3, k)
+    }
+    let orders: [(i32, str, i32, i32, i32, i32); 3] = [(180, "chained-dragon", 11, 5, 12, 5), (270, "footmen", 13, 5, 14, 5), (320, "archers", 12, 7, 14, 6)]
+    for (when, unit, x, y, u, v) in orders {
+        if t.steps != when { continue }
+        let i = b.posed_as(book, unit)
+        let to = rules.Spot { x, y }
+        let target = if unit == "chained-dragon" { rules.Target.Skill(rules.Spot { x: u, y: v }) } else { rules.Target.Squad(b.m.squad_at(rules.Spot { x: u, y: v }) ?? 0) }
+        b.give(book, mut line, .Act { squad: i, to: if b.m.squad_at(to) is .None { to } else { b.m.squads[i].at }, target: .Some(target), way: 0 })
+    }
+    if t.steps == 380 { b.give(book, mut line, .EndTurn) }
+}
+
+/// The last thing in a frame: takes the picture.
+fn Trial.note(mut t: Trial) needs { raylib.RL, raylib.Pixels } {
+    if !t.ready || t.left.is_empty() || t.steps < 1 { return }
+    let s = t.left[0].clone()
+    let due = t.steps.to_f32() * TICK >= s.after
+    if t.film {
+        t.shoot("${t.folder}/film-${10000 + t.steps}.jpg")
+        due = t.steps >= if t.drift { 420 } else { 630 }
+    } else if due { t.shoot("${t.folder}/${s.name}.png") }
+    if !due { return }
+    t.left = t.left.slice(1, t.left.len())
+    // The next stop of a tour is on the same board, and its pictures are there.
+    if s.name.starts_with("tour-") && !t.left.is_empty() { return t.steps = 0 }
+    t.open = false
+}
+
+fn Trial.shoot(t: Trial, path: str) needs { raylib.RL, raylib.Pixels } {
+    raylib.RL.rlDrawRenderBatchActive()
+    let image = raylib.RL.LoadImageFromScreen()
+    provide { std.mem.Arena } { let _ = raylib.RL.ExportImage(image, std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => c"trial.png" }) }
+    raylib.Pixels.UnloadImage(image)
+}

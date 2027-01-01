@@ -1,0 +1,42 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .53 .55 .62 sun .46 .40 .27 long .55 clouds .12 haze 1.0 .85 .60 thick .02 lamps .8 shrine 2.5 foot .35
+name: The Palm Stone
+points: 750 1000
+mode: shrines
+mode: base
+land: dwarves
+start: 0 0 6 6 2 2
+start: 23 0 6 6 26 2
+start: 23 23 6 6 26 26
+start: 0 23 6 6 2 26
+story: The rulers of all the factions cut their palms over one stone here and swore that no faction would stand on a shrine alone. The stone still shows the hands. One of them has six fingers.
+map:
+.......f......~f^^...TT......
+......fTT...w.-.^^.p.TTf.....
+..==...TT^^...=...w.......=..
+...==....^^.p.111...hh...==..
+....==.w.^^...111w111...==...
+.f...==w.....w=...111..==....
+TT....==..c...Soo..ff.==...f.
+TT.h...==..oo..ooooo.==ww.TTf
+...h11f.==.oo..ooooo==....TT.
+.p..11foo==oo......==...^^^..
+..w.11.oo.==..oo.===..c.^^^..
+^^..w..oo.==w.oo===ooo.......
+^^.11.ooo..==.oo=w.ooo...p.w.
+f..11.ooo.ooo..........w.....
+~-=11=S...ooo.S.ooo...S=11=-~
+.....w..........ooo.ooo.11..f
+.w.p...ooo.w=oo.==..ooo.11.^^
+.......ooo===oo.w==.oo..w..^^
+..^^^.c..===.oo..==.oo.11.w..
+..^^^...==......oo==oof11..p.
+.TT....==ooooo..oo.==.f11h...
+fTT.ww==.ooooo..oo..==...h.TT
+.f...==.ff..ooS...c..==....TT
+....==..111...=w.....w==...f.
+...==...111w111...^^.w.==....
+..==...hh...111.p.^^....==...
+..=.......w...=...^^TT...==..
+.....fTT.p.^^.-.w...TTf......
+......TT...^^f~......f.......

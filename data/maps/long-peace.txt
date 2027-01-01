@@ -1,0 +1,43 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .43 .49 .60 sun .45 .30 .12 long .95 clouds .25 haze .85 .55 .40 thick .03 lamps 1
+name: The Long Peace
+points: 750 1000
+mode: shrines
+mode: base
+mode: rout
+land: humans
+start: 0 0 7 7 2 2
+start: 22 0 7 7 26 2
+start: 22 22 7 7 26 26
+start: 0 22 7 7 2 26
+story: Three generations grew up here without learning to march. The hedges are the only walls they ever built, and those were for sheep.
+map:
+......h.........f....h.......
+......h..ggg.h11..gggh.......
+..==..h..ggg.h11..ggg..hh.=..
+...====..ggg.h=..22ggh.h.==..
+..h...===....==..22hhh.h.=...
+..hhh...=========22......=...
+......TTT.h.w....pw.TTT.==hhh
+hh.hh.TTT.h...S.....TTT.=....
+.gggh.TTT.hh.hh.....TTT==....
+.gggh........p.cTTT....=.ggg.
+.gg222w..TTT....TTT.hhh=.ggg.
+...222p..TTT^^..TTT.h..=.ggg.
+f....=...TTT^^.^^^....w=.....
+.11..=...c..^^w^^^.ph..==hhh.
+.11===.Sh....wSw....hS.===11.
+.hhh==..hp.^^^w^^..c...=..11.
+.....=w....^^^.^^TTT...=....f
+.ggg.=..h.TTT..^^TTT..p222...
+.ggg.=hhh.TTT....TTT..w222gg.
+.ggg.=....TTTc.p........hggg.
+....==TTT.....hh.hh.TTT.hggg.
+....=.TTT.....S...h.TTT.hh.hh
+hhh==.TTT.wp....w.h.TTT......
+...=......22=========...hhh..
+...=.h.hhh22..==....===...h..
+..==.h.hgg22..=h.ggg..====...
+..=.hh..ggg..11h.ggg..h..==..
+.......hggg..11h.ggg..h......
+.......h....f.........h......

@@ -1,0 +1,1879 @@
+namespace game
+
+// The battle's interface: the bar at the top, the squad panel, the orders, the forecast, the news and the dialogs.
+
+/// What an effect on a squad looks like, what it is called and what it means.
+struct Effect { bit: u32, sign: i32, name: str, help: str, color: u32, good: bool }
+
+const EFFECTS: [Effect; 12] = [
+    Effect { bit: rules.ROUSED, sign: I_STRONGER, name: "Rallied", help: "hits 25% harder until its turn ends", color: 0xffd45a, good: true }
+    Effect { bit: rules.HUNTING, sign: I_BOOT, name: "On the hunt", help: "moves 2 tiles farther until its turn ends", color: 0xff9d5a, good: true }
+    Effect { bit: rules.VEILED, sign: I_SMOKE, name: "In smoke", help: "hidden until its next turn, unless an enemy comes within 2 tiles", color: 0xb8bcc8, good: true }
+    Effect { bit: rules.DUG_IN, sign: I_KEEP, name: "Dug in", help: "takes 20% less damage until its next turn", color: 0xd8c08a, good: true }
+    Effect { bit: rules.DEATHLESS, sign: I_DROP, name: "Can't fall", help: "takes half of every blow and can't fall until its next turn", color: 0xff5a4a, good: true }
+    Effect { bit: rules.POISONED, sign: I_SKULL, name: "Poisoned", help: "loses 10% of its full health when the next round begins, when no Regrow or ward comes back", color: 0x8fd14a, good: false }
+    Effect { bit: rules.COWED, sign: I_WEAKER, name: "Shaken", help: "does 30% less damage until its next turn ends", color: 0xff7a4a, good: false }
+    Effect { bit: rules.SNARED, sign: I_LOCK, name: "Snared", help: "can't move on its next turn", color: 0xa07a48, good: false }
+    Effect { bit: rules.SLOWED, sign: I_SNOW, name: "Chilled", help: "moves at half speed on its next turn", color: 0x7cc8ff, good: false }
+    Effect { bit: rules.SUNDERED, sign: I_CLOVEN, name: "Hexed", help: "no armour and no shield until its next turn ends", color: 0xc07cf0, good: false }
+    Effect { bit: rules.FREED, sign: I_CHECK, name: "Just freed", help: "it was snared, so it can't be snared again until its next turn ends", color: 0xa9d18e, good: true }
+    // No effect of the rules: `Battle.under` works it out.
+    Effect { bit: 0, sign: I_HOURGLASS, name: "Run down", help: "moves 1 tile less, because no keeper is within ${rules.KEEPER_RANGE} tiles", color: 0xd6a45c, good: false }
+]
+
+/// Writing on the panel of the battle: names, and brighter what they stand for.
+const LABEL: u32 = 0xd8d1c5
+const VALUE: u32 = 0xf5eedc
+
+fn shield_note(u: rules.Stats, now: i32) -> (str, str, u32) {
+    // Spare shields lie on top and have a note of their own.
+    let left = "${std.num.min(now, u.shield)} of ${u.shield}"
+    let (name, help) = match u.guard {
+        rules.BLOCK => ("Shield", "stops ${u.shield}% of the damage from arrows")
+        rules.WARD => ("Ward $left", "full again after a round without a hit or poison")
+        rules.SHELL => ("Shell $left", "never comes back")
+        _ => ("Tide $left", "comes back at the start of a round beside water")
+    }
+    (name, help, if now > 0 || u.guard == rules.BLOCK { VALUE } else { LABEL })
+}
+
+/// What is left of a squad's spare shields, see `rules.EXTRAS`. They go before its own shield does, and a hex takes both.
+fn spare_left(u: rules.Stats, s: rules.Squad) -> i32 { if s.has(rules.SUNDERED) { 0 } else { std.num.max(s.shield - u.soak(), 0) } }
+
+test "spare shields are told apart from a squad's own shield" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let block = book.units[book.find("thane") ?? 0].stats
+        let ward = book.units[book.find("grave-king") ?? 0].stats
+        assert block.guard == rules.BLOCK && ward.guard == rules.WARD && ward.shield == 20
+        let s = rules.Squad { kind: 0, owner: 0, at: rules.Spot { x: 0, y: 0 }, hp: 50, shield: 30 }
+        assert spare_left(block, s) == 30 && shield_note(block, 30).0 == "Shield"
+        // A fresh one, one that has lost 10, and one whose own ward is hit too.
+        let full = rules.Squad { shield: 50, ..s }
+        assert spare_left(ward, full) == 30 && shield_note(ward, 50).0 == "Ward 20 of 20"
+        assert spare_left(ward, rules.Squad { shield: 40, ..s }) == 20 && shield_note(ward, 40).0 == "Ward 20 of 20"
+        assert spare_left(ward, rules.Squad { shield: 15, ..s }) == 0 && shield_note(ward, 15).0 == "Ward 15 of 20"
+        assert spare_left(block, rules.Squad { effects: rules.SUNDERED, ..s }) == 0 && spare_left(ward, rules.Squad { effects: rules.SUNDERED, ..full }) == 0
+    }
+}
+
+/// What the player should know before the second click sends a squad on its way.
+fn Battle.way_note(b: Battle, end: rules.Spot) -> str {
+    let left = b.prospect.left
+    let out = "${if b.my_turn() { "Click again to go" } else { "Your plan" }}\n${if left == 0 { "No moves left after that" } else if left == 1 { "1 move left after that" } else { "$left moves left after that" }}."
+    if b.prospect.news is .Some(_) { out.push("\nAt the eye the squad sees new ground. After that you can't take the move back.") }
+    if !b.prospect.shots.is_empty() { out.push("\nAn enemy on overwatch shoots at the red arrow. Fewer soldiers hit weaker.") }
+    if b.picked is .Some(i) && b.lurks(i, end) is .Some(hidden) { out.push(if hidden { "\nIt will be hidden here." } else { "\nIt will be seen here." }) }
+    out
+}
+
+/// Everything drawn over the board. True when leaving the match.
+fn Battle.interface(mut b: Battle, book: rules.Book, c: Camera, mut line: Line, mut kit: Kit) -> bool needs { raylib.RL, raylib.Pixels, Lettering, std.sys.Clock } {
+    let room = Lettering.sheet()
+    if Lettering.watched() { Lettering.see(SEE_PANELS, rect(0.0, 0.0, 0.0, 0.0), "") }
+    let under = b.spot_under(c)
+    b.news(room, c)
+    b.announce_turn(room)
+    b.draw_decree(room)
+    b.draw_wave(room)
+    b.aimed = .None
+    if under is .Some(s) && b.stage.din.any({ d => d.at.x == s.x && d.at.y == s.y }) { b.tip = "You heard a fight here\nYour squad with keen ears can't tell who fights. To aim there, you must see the place." }
+    let peek = std.mem.take(mut b.peeking)
+    let target: Option<rules.Target> = if b.calm() && b.reach is .Some(_) && b.picked is .Some(i) { if b.surrounds(i) && (peek || b.aim is .Skill) { .Some(.Skill(b.stand(i))) } else if under is .Some(s) { b.target_at(i, s) } else { .None } } else { .None }
+    // An enemy or a structure that is out of reach from here, but not after a move. A lesson marks a tile of its own.
+    let near: Option<(u64, rules.Target, rules.Spot)> = if b.band == 0 && b.calm() { b.approach(under) } else { .None }
+    if target is .None | .Some(.Squad(_)) && !(near is .Some((_, .Tile(_), _))) {
+        b.foreseen = .None
+        b.fills = []
+        b.omens = []
+    }
+    if b.picked is .Some(i) && target is .Some(t) { b.forecast(book, c, i, t, .None) } else if b.picked is .Some(i) && under is .Some(s) && b.aim is .Skill && !b.jumps(i) && b.calm() && b.to != .Some(s) && s != b.m.squads[i].at && b.can_go(i, s) && b.seen_at(under) is .None { b.tip = "Click to use it from here\nThe squad walks here first." }
+    if near is .Some(a) { b.forecast(book, c, a.0, a.1, .Some(a.2)) }
+    if b.picked is .Some(_) && b.to is .Some(end) && under == b.to && !b.drawing && b.shown_way.len() > 1 { b.tip = b.way_note(end) }
+    if near is .None && b.calm() && b.stopped(under) is .Some(p) { b.tip = "No clear shot\n${if p.1 == p.0 { "They are on another floor" } else { b.what_stops(p.1) }}." }
+    if b.alarmed && b.calm() && b.tile_under(c) is .Some((tx, ty)) {
+        let n = b.danger[b.m.board.tile_index(tx, ty)]
+        if n > 0 { b.tip = "${if n == 1 { "1 enemy you see" } else { "$n enemies you see" }} could attack here" }
+    }
+    if b.tip.is_empty() && under is .Some(s) {
+        let gone = [l for l in b.stage.lost if l.was.at.x == s.x && l.was.at.y == s.y]
+        if !gone.is_empty() && b.seen_at(under) is .None { b.tip = "${std.text.join(["${title(book.units[l.was.kind].id)} of ${b.stage.names[l.was.owner]}" for l in gone], ", ")}\nLast seen here, then out of sight. By now it can be somewhere else." }
+        if b.shown_way.len() > 1 && !b.drawing && b.calm() {
+            if b.prospect.shots.any({ k => b.shown_way[k + 1] == s }) { b.tip = "Overwatch\nAn enemy shoots at the squad here. Fewer soldiers hit weaker." } else if b.prospect.news is .Some(k) && b.shown_way[k + 1] == s { b.tip = "New ground\nFrom here the squad sees more. After that you can't take the move back." }
+        }
+    }
+    if b.swearing && b.stage.still() && under is .Some(s) && b.oath_place(under) is .None { b.tip = "Not here\n${b.oath_trouble(s)}." }
+    let leave = b.hud(book, c, under, mut line, mut kit)
+    if b.telling {
+        b.tip = ""
+        b.tell(room, 1.0)
+    }
+    b.point_out(c)
+    b.draw_small_map(c)
+    b.draw_calls(c)
+    b.draw_team_marks(c)
+    if line.lost() is .Some(_) { b.denied = .None }
+    b.draw_denied(c)
+    if b.band == 0 && b.done() || !b.m.over && line.lost() is .Some(_) {
+        if b.closed is .None { b.closed = .Some(b.stage.now) }
+        leave = b.finish(room, line) || leave
+    }
+    b.dwell.close()
+    // A button that came under a mouse at rest says nothing until the mouse moves.
+    if b.mouse_at != .Some(mouse()) {
+        b.mouse_at = .Some(mouse())
+        b.stirred = b.age
+    }
+    let plate = b.plate_under()
+    if plate is .Some(_) && b.stirred < b.meant_at { b.tip = "" }
+    let tip = b.tip.clone()
+    tooltip(tip, b.tip_start(room, plate), b.tip_end(room), if tip.is_empty() { Option<raylib.Rectangle>.None } else { b.label_place(book, c) })
+    leave
+}
+
+/// What lies over the board under the mouse, in points.
+fn Battle.plate_under(b: Battle) -> Option<raylib.Rectangle> needs { raylib.RL } {
+    let p = raylib.RL.GetMousePosition()
+    b.covered.find({ r => holds(r, p.x, p.y) })
+}
+
+/// Where a tip may begin: right of the sign or the button on the left that it is about.
+fn Battle.tip_start(b: Battle, room: Sheet, plate: Option<raylib.Rectangle>) -> i32 {
+    let r = plate ?? return 0
+    let end = ((r.x + r.width) / room.scale).to_i32()
+    if end < room.w / 2 { end } else { 0 }
+}
+
+/// How far right the tip may reach: not over the orders or a card beside the mouse, nor over the button that it is about.
+fn Battle.tip_end(b: Battle, room: Sheet) -> i32 needs { raylib.RL, Lettering } {
+    let (mx, my) = mouse()
+    let boxes = [rect(r.x / room.scale, r.y / room.scale, r.width / room.scale, r.height / room.scale) for r in b.covered]
+    tip_limit(boxes, mx.to_f32(), my.to_f32(), room.w, room.h)
+}
+
+/// The same for plates and a mouse in units. A tip is no higher than `TIP_H`.
+fn tip_limit(plates: Vec<raylib.Rectangle>, mx: f32, my: f32, w: i32, h: i32) -> i32 {
+    // The orders and the small column are one block: a tip of any button there stands left of them all.
+    let (left, top) = ((w - ORDERS_W - ASIDE_W - 42).to_f32(), (h - FOOT).to_f32())
+    let orders = mx >= left && plates.any({ r => r.x >= left && r.y >= top && holds(r, mx, my) })
+    let end = w
+    for r in plates {
+        if r.x <= 0.5 * w.to_f32() { continue }
+        if orders && r.y >= top || r.x > mx && r.y < my + TIP_H && r.y + r.height > my - TIP_H { end = std.num.min(end, r.x.to_i32()) }
+    }
+    end
+}
+
+const TIP_H: f32 = 140.0
+
+test "a tip covers neither the orders nor the card beside the mouse" {
+    let (orders, column, card) = (rect(934.0, 506.0, 340.0, 200.0), rect(762.0, 590.0, 168.0, 34.0), rect(948.0, 48.0, 320.0, 300.0))
+    let end: fn(f32, f32) -> i32 = { x, y => tip_limit([rect(934.0, 506.0, 340.0, 200.0), rect(762.0, 590.0, 168.0, 34.0), rect(948.0, 48.0, 320.0, 300.0), rect(12.0, 48.0, 320.0, 300.0)], x, y, 1280, 720) }
+    // On a button of the orders or of the column, left of both. Beside the card, left of that.
+    assert end(1000.0, 680.0) == column.x.to_i32() && end(800.0, 600.0) == column.x.to_i32()
+    assert end(900.0, 200.0) == card.x.to_i32() && end(900.0, 480.0) == orders.x.to_i32()
+    // On the card itself, and where nothing is near, as far as the screen goes.
+    assert end(1000.0, 100.0) == 1280 && end(500.0, 300.0) == card.x.to_i32() && tip_limit([], 500.0, 300.0, 1280, 720) == 1280
+}
+
+/// Where the news begin: beside the small map, or the button that brings it back.
+fn Battle.news_left(b: Battle, room: Sheet, c: Camera) -> i32 needs { Lettering } {
+    if b.small_map(c) is .Some(r) { ((r.x + r.width) / room.scale).to_i32() + 14 } else if b.map_place(c) is .Some(_) { 116 } else { 16 }
+}
+
+/// The place the news take now, so that no mark is put over them.
+fn Battle.news_place(b: Battle, room: Sheet, c: Camera) -> Option<raylib.Rectangle> needs { raylib.RL, Lettering } {
+    let (lines, wide) = (0i32, 0i32)
+    for n in 0..b.stage.log.len() {
+        let l = b.stage.log[b.stage.log.len() - 1 - n]
+        if b.stage.now - l.1 >= 14.0 || n > 3 { break }
+        lines += 1
+        wide = std.num.max(wide, width(l.0, 16) + 24)
+    }
+    if lines == 0 { return .None }
+    .Some(place(Area { x: b.news_left(room, c), y: room.h - 14 - 28 * lines, w: wide, h: 28 * lines }))
+}
+
+/// The last few things that happened, bottom left. They fade.
+fn Battle.news(b: Battle, room: Sheet, c: Camera) needs { raylib.RL, Lettering } {
+    let y = room.h - 14
+    let x = b.news_left(room, c)
+    for n in 0..b.stage.log.len() {
+        let l = b.stage.log[b.stage.log.len() - 1 - n]
+        let clear = std.f32.min((14.0 - (b.stage.now - l.1)) / 1.5, 1.0)
+        if clear <= 0.0 || n > 3 { break }
+        y -= 28
+        let a = Area { x, y, w: width(l.0, 16) + 24, h: 26 }
+        iron_box(a, clear)
+        let p = place(Area { x: x + 12, y: y + 4, w: 1, h: 1 })
+        write(l.0, p.x, p.y, 16, glass(0xfff6e0, clear))
+    }
+}
+
+/// Seconds that a warning stands across the screen, and if somebody else begins the round. Its sign stays after that.
+const WARNING_TIME: f32 = 3.0
+const WARNING_THEIRS: f32 = 2.0
+
+/// Whether the player's turn has just begun inside a round: a small note says so where the tips are, out of the way of the fight.
+fn Battle.calls_turn(b: Battle) -> bool { b.my_turn() && !b.opening && !b.waved_off && b.stage.now - b.banner <= 1.2 }
+
+/// How long the banner of this round stands. A sentence takes longer to read.
+fn Battle.banner_time(b: Battle) -> f32 { if b.opening_warning() is .None { 1.5 } else if b.herald == b.me { WARNING_TIME } else { WARNING_THEIRS } }
+
+/// Says across the screen which round begins, and with whom.
+fn Battle.announce_turn(b: Battle, room: Sheet) needs { raylib.RL, Lettering } {
+    let age = b.stage.now - b.banner
+    let mine = b.herald == b.me
+    let warning = b.opening_warning()
+    let time = b.banner_time()
+    if !b.banner_up() { return }
+    let clear = std.f32.min(std.f32.min(age * 6.0, 1.0), (time - age) * 2.5)
+    let words = if !b.fresh { "Round ${b.m.round}${if mine { ": your turn" } else { "" }}" } else if mine { "Round ${b.m.round}: you begin" } else { "Round ${b.m.round}: ${bare(b.stage.names[b.herald])} begins" }
+    let hue = b.hue(b.herald)
+    let size = if mine { 60 } else { 40 }
+    let w = room.w
+    // Clear of the words about the last blows, which stand under the bar.
+    let y = std.num.max(room.h / 5, b.band + TOP + 8 + if b.band > 0 { 50 } else { 100 })
+    let lines: Vec<str> = if warning is .Some(n) { wrap(n.1, std.num.max(w - 2 * (PANEL_W + 24) - 76, 320), 30) } else { [] }
+    let h = size + if warning is .Some(_) { 62 + lines.len().to_i32() * 36 } else { 34 }
+    fill(Area { x: 0, y, w, h }, glass(INK, clear * 0.7))
+    fill(Area { x: 0, y, w, h: 3 }, glass(hue, clear))
+    fill(Area { x: 0, y: y + h - 3, w, h: 3 }, glass(hue, clear))
+    if mine { engrave(words, (w - carved_width(words, size)) / 2, y + 14, size, GOLD, clear) } else {
+        // The game's own letters have no accents, and a name can.
+        let p = place(Area { x: (w - width(words, size)) / 2, y: y + 14, w: 1, h: 1 })
+        write(words, p.x, p.y, size, glass(PAPER, clear))
+    }
+    if warning is .Some(n) {
+        // The same words and the same plate as on the sign that stays when this is gone.
+        let wide = width(n.0, 24)
+        for l in lines { wide = std.num.max(wide, width(l, 30)) }
+        let left = (w - wide - 76) / 2
+        let at = place(Area { x: left + 29, y: y + size + 34 + lines.len().to_i32() * 18, w: 1, h: 1 })
+        let k = room.scale
+        blob(point(at.x, at.y), 30.0 * k, 30.0 * k, glass(BAD, clear))
+        blob(point(at.x, at.y), 27.0 * k, 27.0 * k, glass(0x8c1c12, clear))
+        stamp(Lettering.paints().sheet, icon_from(n.2), Area { x: left + 9, y: y + size + 14 + lines.len().to_i32() * 18, w: 40, h: 40 }, glass(PAPER, clear))
+        let p = place(Area { x: left + 76, y: y + size + 20, w: 1, h: 1 })
+        write(n.0, p.x, p.y, 24, glass(BAD, clear))
+        for i in 0..lines.len() { write(lines[i], p.x, p.y + (27 + i.to_i32() * 36).to_f32() * k, 30, glass(PAPER, clear)) }
+    }
+}
+
+// ---- Over the board: the bar, the notes, the squad panel and the orders ----
+
+/// Dark stone behind anything that lies on the board.
+fn plate(a: Area) needs { raylib.RL, Lettering } {
+    cover(Lettering.paints().slate, a, WHITE)
+    fill(a, tint(0x0d0a08, 120))
+    outline(a, 2, tint(0x000000, 200))
+    outline(a.inset(2), 1, rgb(0x6d4038))
+}
+
+/// No click or look goes through this to the board in the next frame, and no forecast lies on it.
+fn Battle.claim(mut b: Battle, a: Area) needs { Lettering } { b.covered.push(place(a)) }
+
+fn Battle.back(mut b: Battle, a: Area) needs { raylib.RL, Lettering } {
+    plate(a)
+    b.claim(a)
+}
+
+/// Words on iron, in lines up to `wide`. `x` is the left edge, or the middle if `centre`. Returns the height below.
+fn words_plate(s: str, x: i32, y: i32, wide: i32, size: i32, hex: u32, centre: bool) -> i32 needs { raylib.RL, Lettering } {
+    let lines = wrap(s, wide, size)
+    let w: i32 = 0
+    for l in lines { w = std.num.max(w, width(l, size)) }
+    let step = size + size / 4
+    let a = Area { x: if centre { x - w / 2 - 14 } else { x }, y, w: w + 28, h: lines.len().to_i32() * step + 12 }
+    iron_box(a, 1.0)
+    for n in 0..lines.len() { text(lines[n], if centre { x - width(lines[n], size) / 2 } else { x + 14 }, y + 6 + n.to_i32() * step, size, hex) }
+    y + a.h
+}
+
+fn Battle.hud(mut b: Battle, book: rules.Book, c: Camera, under: Option<rules.Spot>, mut line: Line, mut kit: Kit) -> bool needs { raylib.RL, raylib.Pixels, Lettering, std.sys.Clock } {
+    let room = Lettering.sheet()
+    b.covered.clear()
+    let done = b.top_bar(line, mut kit)
+    let y = b.bowl(book, 12, b.band + TOP + 8, b.stage.still() && !line.busy() && !b.telling && !b.placing)
+    y = b.coming(12, y)
+    b.clear_base(c, y)
+    y = b.link_notes(line, y)
+    b.eaves = std.num.max(b.eaves, y - b.band - TOP)
+    b.say_mode(line, kit.settings.tips)
+    let over = b.m.over || line.lost() is .Some(_)
+    // A picked enemy that walks into the fog takes its panel along.
+    let hovered = b.seen_at(under)
+    let shown = if b.turned is .Some(i) { Option<u64>.Some(i) } else if b.picked is .Some(j) && b.m.sees(b.eyes(), j) { b.picked } else { Option<u64>.None }
+    if b.turned is .Some(i) {
+        if hovered is .None || hovered == .Some(i) { b.turned = .None }
+    } else if hovered is .Some(j) { shown = .Some(j) }
+    // Nothing stands beside the result, the story or a banner.
+    let quiet = over || b.telling || b.heralding()
+    if quiet { shown = .None }
+    b.panel(book, c, shown, if quiet { Option<rules.Spot>.None } else { under }, y, mut kit.art)
+    b.buttons(book, room.w - ORDERS_W - 16, room.h - 170, mut line)
+    b.fold_button(c)
+    done || std.mem.take(mut kit.parted) && !b.m.over && line.lost() is .None
+}
+
+/// The round, the objective, every player with their score, the clock and the way to the menu. True when leaving a
+/// match that is shown again.
+fn Battle.top_bar(mut b: Battle, line: Line, mut kit: Kit) -> bool needs { raylib.RL, Lettering, std.sys.Clock } {
+    let room = Lettering.sheet()
+    let y = b.band
+    let (mx, my) = mouse()
+    plate(Area { x: -4, y: y - 4, w: room.w + 8, h: TOP + 4 })
+    let high = TOP - 8
+    let right = room.w - 8
+    let done = false
+    // A lesson and a match that is shown again have no menu of their own.
+    let plain = b.band > 0 || !b.reel.is_empty() && !b.reel[0].brief
+    if !b.reel.is_empty() {
+        let label = if b.reel[0].brief { "My turn" } else { "Leave" }
+        right -= width(label, 20) + 56
+        done = icon_button(Area { x: right, y: y + 3, w: width(label, 20) + 56, h: high }, I_LEFT, label, false, true)
+        right -= 6
+    }
+    right -= 46
+    let gear = Area { x: right, y: y + 3, w: 46, h: high }
+    if icon_button(gear, I_GEAR, "", false, true) {
+        if plain { kit.open = true } else { kit.paused = true }
+    }
+    if gear.has(mx, my) { b.tip = if plain { "Settings" } else { "Menu [Esc]\nSettings, rules, controls and leaving the match." } }
+    if plain {
+        right -= 52
+        let book = Area { x: right, y: y + 3, w: 46, h: high }
+        if icon_button(book, I_BOOK, "", false, true) { kit.help = true }
+        if book.has(mx, my) { b.tip = "Rules [F1]" }
+    }
+    if b.can_point(line) {
+        right -= 52
+        let a = Area { x: right, y: y + 3, w: 46, h: high }
+        if icon_button(a, I_FLAG, "", b.pointing, true) { b.pointing = !b.pointing }
+        if a.has(mx, my) { b.tip = "Show your team a place [E]\nClick here, then a place on the map. Only your team sees it, for a few seconds. Or hold E over the place, move to a sign and let go." }
+    }
+    if !b.m.over && line.lost() is .None && line.clock() is .Some(ms) {
+        let words = left_text(ms)
+        // The last five seconds of one's own tick.
+        let second = if ms < 5_000 && (b.placing || b.my_turn()) { ms / 1000 } else { 10 }
+        if second < b.ticked { b.stage.noises.push(Noise { name: "timer-low", x: b.x }) }
+        b.ticked = second
+        right -= width(words, 24) + 14
+        text(words, right, y + 5, 24, if ms < 10_000 && (b.placing || b.ours()) { 0xff7a66 } else { PAPER })
+        right -= 28
+        icon(I_HOURGLASS, right, y + 8, 22, LABEL)
+        if mx >= right && mx < right + 100 && my >= y && my < y + TOP { b.tip = if b.placing { "Time left to place your squads" } else if b.my_turn() { "Time left in your turn\nWhen it is up, the squad that has begun it stops." } else { "Time left in this turn" } }
+    }
+    if b.lesson < MATCH_LESSON {
+        carve("Learn to play", 14, y + 7, 22, PAPER)
+        return done
+    }
+    let round = if b.placing { "Place your squads" } else { "Round ${b.m.round} of ${b.m.last_round()}" }
+    carve(round, 14, y + 7, 22, PAPER)
+    let x = 14 + carved_width(round, 22) + 14
+    let goal = match b.m.goal { .Shrines => "Shrines", .Base => "Bases", .Rout => if b.m.hunts() { "Rout: deal ${b.m.rout_goal()}" } else { "Rout" }, .Siege => "Siege", .Waves => "Waves" }
+    text(goal, x, y + 9, 20, GOLD)
+    x += width(goal, 20)
+    if mx < x + 8 && my >= y && my < y + TOP { b.tip = b.goal_help() }
+    b.chips(x + 20, right - 10, y)
+    done
+}
+
+/// When shrines count: at the end of a round, and only those that were theirs before it.
+const SHRINE_COUNTS: str = "It counts from the next round on, while you hold it."
+
+/// How to win this match.
+fn Battle.goal_help(b: Battle) -> str {
+    match b.m.goal {
+        .Shrines => "Shrines\nStand on a shrine when a round ends to take it. $SHRINE_COUNTS To win, hold more than anyone else at the end of ${rules.shrine_goal(b.m.players.len())} rounds. Each shrine you hold also gives ${rules.SHRINE_HEALS} health a round to your squad that needs it most. Flyers and engines can't take shrines."
+        .Base => "Bases\nKeep a squad on an enemy base for ${rounds(rules.base_goal(b.m.players.len()))}. Then its owner is out. Flyers and engines can't. Every shrine you hold heals your neediest squad by ${rules.SHRINE_HEALS} health a round."
+        .Siege => "Siege\nAttackers: stand on the keep when a round begins, and still when it ends. Flyers and engines can't. Defenders: hold the keep until round ${b.m.last_round()} is over."
+        .Waves => "Waves\nHold the shrine together. It falls when a squad of ${rules.HORDE} stands on it when a round begins, and still when it ends. Beat all ${b.m.board.waves()} waves, or hold the shrine until round ${b.m.last_round()} is over. A wave comes every ${rules.WAVE_EVERY} rounds. The last one comes from all sides."
+        .Rout => if b.m.hunts() { "Rout\nBe the first to deal ${b.m.rout_goal()} points of damage to the others' armies. Every shrine you hold heals your neediest squad by ${rules.SHRINE_HEALS} health a round." } else { "Rout\nDestroy the enemy army. An army with less than a quarter of its points left flees. Every shrine you hold heals your neediest squad by ${rules.SHRINE_HEALS} health a round." }
+    }
+}
+
+/// What this player has to do to win, in one line.
+fn Battle.goal_line(b: Battle) -> str {
+    match b.m.goal {
+        .Shrines => "Hold the most shrines ${rules.shrine_goal(b.m.players.len())} times"
+        .Base => "Hold an enemy base for ${rounds(rules.base_goal(b.m.players.len()))}"
+        .Siege => if b.m.defends(b.me) { "Hold the keep for ${rounds(b.m.last_round())}" } else { "Take the keep within ${rounds(b.m.last_round())}" }
+        .Waves => "Hold the shrine against ${b.m.board.waves()} waves"
+        .Rout => if b.m.hunts() { "Deal ${b.m.rout_goal()} points of damage first" } else { "Destroy the enemy army" }
+    }
+}
+
+test "the sheet before a match says what wins it, on every map and in every mode" {
+    provide { std.sys.Host } {
+        let a = load()?
+        a.name = "Ada"
+        for n in 0..a.boards.len() {
+            a.choose_map(n)
+            for mode in a.board().modes.clone() {
+                a.goal = mode.goal
+                for attacks in [false, true] {
+                    a.attacks = attacks
+                    a.start_alone()
+                    let .Some(b) = std.mem.take(mut a.resumed) else { return assert false }
+                    let line = b.goal_line()
+                    assert line.len() < 48
+                    match a.goal {
+                        .Siege => assert line.starts_with(if attacks { "Take" } else { "Hold" }) && line.ends_with(" ${b.m.last_round()} rounds")
+                        .Shrines => assert line.contains("shrines ${if b.m.players.len() == 2 { "5" } else { "3" }} times")
+                        .Rout => assert b.m.players.len() == 2 == (line == "Destroy the enemy army") || b.m.score.len() == 2
+                        .Waves => assert line.ends_with("${a.board().waves()} waves")
+                        .Base => assert line.contains(if b.m.players.len() == 2 { "2 rounds" } else { "1 round" })
+                    }
+                    a.line.hang_up()
+                }
+            }
+        }
+    }
+}
+
+/// A name for a narrow chip. "(ally)" goes first, and a number at the end stays, or all computer players look the same.
+fn cut_name(name: str, cap: i32) -> str needs { raylib.RL, Lettering } {
+    if width(name, 20) <= cap { return name.clone() }
+    let (word, number) = split_number(bare(name))
+    "${short(word, cap - width(number, 20), 20)}$number"
+}
+
+/// A name without its number, and the number with the space before it.
+fn split_number(name: str) -> (str, str) {
+    for n in 1..10 { if name.ends_with(" $n") { return ("${name[..name.len() - 2]}", " $n") } }
+    (name.clone(), "")
+}
+
+test "a name that is cut keeps its number" {
+    assert split_number("Computer 3") == ("Computer", " 3") && split_number("Ann") == ("Ann", "") && split_number("Zoë") == ("Zoë", "") && split_number("") == ("", "")
+}
+
+/// One player in the bar: the name, the score, and how wide both are. `brief`, `alone` (no "(ally)") and `cap` make it shorter.
+fn Battle.chip(b: Battle, p: u64, brief: bool, alone: bool, cap: i32) -> (str, str, i32) needs { raylib.RL, Lettering } {
+    let name = if cap > 0 { cut_name(if alone { bare(b.stage.names[p]) } else { b.stage.names[p].clone() }, cap) } else { "" }
+    let score = if b.races(p) { "" } else if brief { b.standing_short(p) } else { b.standing(p) }
+    let wide = 30 + (if name.is_empty() { 0 } else { width(name, 20) + 6 }) + (if b.m.brims(p) { 20 } else { 0 }) + (if b.m.players[p].extras != 0 { 20 + if brief { 0 } else { width("extras", 16) + 6 } } else { 0 }) + (if b.ticked(p) { 20 } else if b.to_play(p, brief).is_empty() { 0 } else { width(b.to_play(p, brief), 16) + 10 }) + (if b.races(p) { RACE_W + 6 } else if score.is_empty() { 0 } else { width(score, 16) + 6 }) + 6
+    (name, score, wide)
+}
+
+/// How wide the bar is that shows how far a player is, in a Rout with three or four sides, with the numbers in it.
+const RACE_W: i32 = 84
+
+/// Whether this player's score is such a bar.
+fn Battle.races(b: Battle, p: u64) -> bool { b.m.goal is .Rout && b.m.hunts() && b.m.players[p].playing }
+
+/// The extras of an army, a line each, for under the mouse.
+fn extras_told(extras: u32, mine: bool) -> str {
+    let out = ""
+    for n in 0..rules.EXTRAS.len() { if rules.has_extra(extras, n) { out.push("\n${rules.EXTRAS[n].name}: ${if mine { rules.EXTRAS[n].help.clone() } else { rules.EXTRAS[n].help.replace("Your ", "Their ").replace("You see", "They see").replace("you place your", "they place their") }}") } }
+    out
+}
+
+test "the extras under the mouse speak of the other player" {
+    assert extras_told(0, false).is_empty() && extras_told(rules.EXTRA_CHARM, true) == "\nLucky charm: Your first three attacks (not skills) have the best luck."
+    assert extras_told(rules.EXTRA_SCOUT | rules.EXTRA_BANNER, false) == "\nScout's report: They see the whole map while they place their squads and in round 1.\nBanner: Their most expensive squad and friends within 3 tiles hit 10% harder."
+}
+
+/// How many squads a player still has to play in this round, as their chip says it.
+fn Battle.to_play(b: Battle, p: u64, brief: bool) -> str {
+    let n = b.m.goes_left(p)
+    if b.placing || b.m.over || !b.m.players[p].playing || n == 0 { "" } else if brief { "$n left" } else { "$n to play" }
+}
+
+/// Whether the chip says that this player is done with the round. The horde isn't before its first wave.
+fn Battle.ticked(b: Battle, p: u64) -> bool { !(b.m.horde(p) && b.m.wave() == 0) && !b.placing && !b.m.over && b.m.players[p].playing && b.m.goes_left(p) == 0 }
+
+/// The forms a player's chip has, the longest first: whether the score is short, whether "(ally)" is left out, and how
+/// long the name may be. "(ally)" goes before any name is cut.
+const CHIP_FORMS: [(bool, bool, i32); 7] = [(false, false, 150), (true, false, 150), (true, false, 110), (true, true, 150), (true, true, 110), (true, true, 72), (true, true, 0)]
+
+/// The first of some widths that fits the room, else the last.
+fn first_fit(wide: Vec<i32>, room: i32) -> u64 {
+    for k in 0..wide.len() { if wide[k] <= room { return k } }
+    wide.len() - 1
+}
+
+test "the bar takes the longest form of the chips that fits" {
+    let wide: Vec<i32> = [900, 700, 640, 600, 560, 420, 200]
+    assert first_fit(wide, 1000) == 0 && first_fit(wide, 700) == 1
+    // Between the long names and the cut ones there is a form with names of middle length.
+    assert first_fit(wide, 570) == 4 && CHIP_FORMS[4] == (true, true, 110)
+    // "(ally)" goes while the names are still whole.
+    assert first_fit(wide, 610) == 3 && CHIP_FORMS[3] == (true, true, 150)
+    assert first_fit(wide, 100) == 6
+}
+
+/// Every player from `from` to `to` in the order of this round, in the longest form that fits: their colour, whose turn
+/// it is, how many squads they still have to play and how close they are to winning.
+fn Battle.chips(mut b: Battle, from: i32, to: i32, y: i32) needs { raylib.RL, Lettering } {
+    let wide: Vec<i32> = []
+    for f in CHIP_FORMS {
+        let all: i32 = 0
+        for p in 0..b.m.players.len() { all += b.chip(p, f.0, f.1, f.2).2 + 6 }
+        wide.push(all)
+    }
+    let form = CHIP_FORMS[first_fit(wide, to - from)]
+    let room = Lettering.sheet()
+    let (mx, my) = mouse()
+    let x = from
+    let order = if b.m.order.len() == b.m.players.len() { b.m.order.clone() } else { [p for p in 0..b.m.players.len()] }
+    for p in order {
+        let q = b.m.players[p]
+        let (name, score, wide) = b.chip(p, form.0, form.1, form.2)
+        let now = !b.placing && !b.m.over && p == b.m.turn
+        let a = Area { x, y: y + 4, w: wide, h: TOP - 10 }
+        fill(a, tint(if now { b.hue(p) } else { 0x000000 }, if now { 110 } else { 70 }))
+        if now { fill(Area { y: y + TOP - 9, h: 3, ..a }, rgb(GOLD)) }
+        fill(Area { x: x + 8, y: y + 12, w: 14, h: 14 }, rgb(b.hue(p)))
+        let at = x + 30
+        text(name, at, y + 8, 20, if !q.playing { ASLEEP } else if now { GOLD } else { PAPER })
+        if !name.is_empty() { at += width(name, 20) + 6 }
+        // Whoever has a full bowl can keep their oath on their turn.
+        if b.m.brims(p) {
+            icon(I_DROP, at, y + 10, 17, BRIGHT_BLOOD)
+            at += 20
+        }
+        // What the army bought with its last points, for both sides to see.
+        if q.extras != 0 {
+            icon(I_STAR, at, y + 10, 17, GOLD)
+            at += 20
+            if !form.0 {
+                text("extras", at, y + 11, 16, GOLD)
+                at += width("extras", 16) + 6
+            }
+        }
+        if b.ticked(p) {
+            icon(I_CHECK, at, y + 10, 17, LABEL)
+            at += 20
+        } else if !b.to_play(p, form.0).is_empty() {
+            text(b.to_play(p, form.0), at, y + 11, 16, if now { GOLD } else { PAPER })
+            at += width(b.to_play(p, form.0), 16) + 10
+        }
+        text(score, at, y + 11, 16, if q.playing { LABEL } else { ASLEEP })
+        if b.races(p) {
+            let bar = Area { x: at, y: y + 9, w: RACE_W, h: 20 }
+            fill(bar, tint(0x000000, 190))
+            fill(Area { w: std.num.clamp(bar.w * b.m.score[q.team] / std.num.max(b.m.rout_goal(), 1), 0, bar.w), ..bar }, rgb(shade(b.hue(p), 0.8)))
+            outline(bar, 1, rgb(LABEL))
+            let r = place(Area { x: bar.x + bar.w / 2, y: bar.y + bar.h / 2, w: 1, h: 1 })
+            etched("${b.m.score[q.team]}/${b.m.rout_goal()}", r.x, r.y, 15.0 * room.scale, 1.0)
+        }
+        if a.has(mx, my) { b.tip = "${b.stage.names[p]}${if now { if p == b.me { ": your turn" } else { ": their turn" } } else { "" }}${if b.ticked(p) { "\nAll squads have played in this round." } else if !b.to_play(p, true).is_empty() { "\nStill to play in this round: ${b.m.goes_left(p)}" } else { "" }}${if b.standing(p).is_empty() { "" } else { "\n${title(b.standing(p))}" }}${if b.m.brims(p) { if p == b.me { "\nYour bowl is full: you can keep your oath, a strong deed of your faction, once a match." } else { "\nTheir bowl is full: they lost so much that they can keep their oath, a strong deed of their faction, once a match." } } else { "" }}${extras_told(q.extras, p == b.me)}" }
+        x += wide + 6
+    }
+}
+
+/// How a player is doing at the objective.
+fn Battle.standing(b: Battle, p: u64) -> str {
+    let q = b.m.players[p]
+    if !q.playing { return "out" }
+    // What an enemy has left is hidden in the fog.
+    let open = q.team == b.team() || b.eyes() == rules.EVERYONE
+    let left = if open { "${b.m.army_left(p)} points" } else { "" }
+    match b.m.goal {
+        .Shrines => {
+            let held: i32 = 0
+            for s in b.m.shrines {
+                if s.team == .Some(q.team) { held += 1 }
+            }
+            "$held held, ${b.m.score[q.team]} of ${rules.shrine_goal(b.m.players.len())} rounds"
+        }
+        .Base => {
+            if b.falling(q.start) is .Some(n) { if n > 0 { "base falls in ${rounds(n)}" } else { "base falls after this round" } } else { left }
+        }
+        .Siege => if b.falling(q.start) is .Some(n) { "the keep ${if n > 0 { "is falling" } else { "falls after this round" }}" } else if b.m.defends(p) { "defends" } else { "attacks" }
+        .Waves => if b.m.horde(p) { if b.m.wave() == 0 { "first wave in ${rounds(rules.WAVE_EVERY - b.m.round)}" } else { "wave ${b.m.wave()} of ${b.m.board.waves()}" } } else if b.falling(q.start) is .Some(n) { "the shrine ${if n > 0 { "is falling" } else { "falls after this round" }}" } else { left }
+        .Rout => if b.m.hunts() { "${b.m.score[q.team]} of ${b.m.rout_goal()} damage dealt" } else if open && q.brought > 0 { "${b.m.army_left(p) * 100 / q.brought}% left, flees at 25%" } else { "" }
+    }
+}
+
+/// The same in a few letters, for a bar with many players.
+fn Battle.standing_short(b: Battle, p: u64) -> str {
+    let q = b.m.players[p]
+    if !q.playing { return "out" }
+    match b.m.goal {
+        .Shrines => "${b.m.score[q.team]}/${rules.shrine_goal(b.m.players.len())}"
+        .Rout => if b.m.hunts() { "${b.m.score[q.team]}/${b.m.rout_goal()}" } else { b.standing(p).replace(" left, flees at 25%", "") }
+        // The points that are left are under the mouse: names need the room more.
+        // Four who defend one shrine all say that it falls. When it does, the red warning says, and the words under the mouse.
+        _ => if b.standing(p).ends_with(" points") { "" } else { b.standing(p).replace(" after this round", "") }
+    }
+}
+
+/// The rounds until the base at this start falls, if the player can see that an enemy of its owner holds it.
+fn Battle.falling(b: Battle, start: u64) -> Option<i32> {
+    let _ = b.m.players.find_index({ q => q.start == start && q.playing })?
+    let j = b.seen_at(.Some(b.m.board.starts[start].base))?
+    if b.m.base_at(b.m.team_of(j), b.m.squads[j].at) is .None || !b.m.holds_ground(j) { return .None }
+    .Some(b.m.hold_goal() - b.m.squads[j].held)
+}
+
+fn rounds(n: i32) -> str { if n == 1 { "1 round" } else { "$n rounds" } }
+fn times(n: i32) -> str { if n == 1 { "once" } else if n == 2 { "twice" } else { "$n times" } }
+
+fn base_warning(left: i32, goal: rules.Goal) -> str {
+    let place = match goal { .Waves => "the last shrine", .Siege => "the keep", _ => "your base" }
+    "An enemy holds $place. It falls ${if left > 0 { "in ${rounds(left)}" } else { "when this round ends" }}!"
+}
+
+/// How much a warning presses, from its heading: gold for what is still to come, red for the next round, and red, larger
+/// and faster for what this round decides.
+fn urgency(heading: str) -> i32 { match heading { "THIS ROUND" => 2, "NEXT ROUND" | "ALMOST LOST" => 1, _ => 0 } }
+
+/// A warning as strong as the bowl above it: an icon on a round plate, when it comes, and all of its words. One for the
+/// next round breathes. Returns whether the mouse is on it, whether it was clicked, and the height below.
+fn Battle.warning_sign(mut b: Battle, x: i32, y: i32, heading: str, words: str, glyph: i32) -> (bool, bool, i32) needs { raylib.RL, Lettering } {
+    let near = urgency(heading) > 0
+    let last = urgency(heading) == 2
+    let hue = if near { BAD } else { GOLD }
+    let tx = x + 74
+    let lines = wrap(words, OATH_W - 74 - 12, 20)
+    let h = 46 + lines.len().to_i32() * 24 + if last { 10 } else { 0 }
+    let whole = Area { x, y, w: OATH_W, h }
+    let box = Area { x: x + 34, y, w: OATH_W - 34, h }
+    b.claim(whole)
+    let (over, hit) = touched(whole)
+    let beat = if near { 0.5 + 0.5 * std.f32.sin(b.age * if last { 7.0 } else { 3.0 }) } else { 0.0 }
+    if last { halo(box, 0.6 + 0.4 * beat) }
+    iron_box(box, 1.0)
+    fill(box.inset(5), glass(if last { 0xb01a0e } else if near { 0x7a1a12 } else { 0x4a3510 }, if last { 0.75 + 0.25 * beat } else if over { 0.85 } else { 0.4 + 0.3 * beat }))
+    let scale = Lettering.sheet().scale
+    let at = place(Area { x: x + 34, y: y + h / 2, w: 1, h: 1 })
+    let r = if last { 33.0 + 3.0 * beat } else { 29.0 + 1.5 * beat } * scale
+    let mid = point(at.x, at.y)
+    blob(mid, r + 3.0 * scale, r + 3.0 * scale, rgb(INK))
+    blob(mid, r, r, rgb(hue))
+    blob(mid, r - 3.0 * scale, r - 3.0 * scale, rgb(if near { 0x8c1c12 } else { 0x5e4212 }))
+    icon(glyph, x + 14, y + h / 2 - 20, 40, PAPER)
+    text(heading, tx, y + 9, if last { 26 } else { 20 }, if last { PAPER } else { hue })
+    for n in 0..lines.len() { text(lines[n], tx, y + if last { 43 } else { 33 } + n.to_i32() * 24, 20, PAPER) }
+    (over, hit, y + h + 8)
+}
+
+fn when(wait: i32) -> str { if wait <= 1 { "NEXT ROUND" } else { "IN $wait ROUNDS" } }
+
+fn next_wave(wave: i32, last: i32) -> str { if wave == last { "The last wave comes, from all sides." } else { "Wave $wave comes." } }
+
+/// The icon of the player's base, their keep or the last shrine.
+fn Battle.base_icon(b: Battle) -> i32 { match b.m.goal { .Waves => I_SHRINE, .Siege => I_KEEP, _ => I_FLAG } }
+
+/// What the banner that opens a round warns of: when, what, and its icon. An enemy on the player's base comes before
+/// what the map or the horde does one round from now.
+fn Battle.opening_warning(b: Battle) -> Option<(str, str, i32)> {
+    if b.falling(b.m.players[b.me].start) is .Some(left) { return .Some((if left > 0 { when(left) } else { "THIS ROUND" }, base_warning(left, b.m.goal), b.base_icon())) }
+    if b.shrine_warning() is .Some(w) { return .Some((w.0, w.1, I_SHRINE)) }
+    if b.siege_warning() is .Some(w) { return .Some((w.0, w.1, I_HOURGLASS)) }
+    for e in b.m.board.happenings { if e.round == b.m.round + 1 { return .Some(("NEXT ROUND", e.text.clone(), event_icon(e))) } }
+    let next = b.m.wave() + 1
+    if b.m.goal is .Waves && next <= b.m.board.waves() && next * rules.WAVE_EVERY == b.m.round + 1 { return .Some(("NEXT ROUND", next_wave(next, b.m.board.waves()), I_SWORDS)) }
+    .None
+}
+
+/// In a Rout that is nearly decided: whether it goes for the player or against them, and how much is missing. Of two
+/// sides the player only knows their own army.
+fn Battle.rout_warning(b: Battle) -> Option<(str, str)> {
+    if !(b.m.goal is .Rout) || b.placing || b.m.over || !b.m.players[b.me].playing { return .None }
+    if b.m.hunts() {
+        let goal = std.num.max(b.m.rout_goal(), 1)
+        let best = b.me
+        for p in 0..b.m.players.len() { if b.m.players[p].playing && b.m.score[b.m.players[p].team] > b.m.score[b.m.players[best].team] { best = p } }
+        let score = b.m.score[b.m.players[best].team]
+        if score * 100 < goal * 80 { return .None }
+        let left = std.num.max(goal - score, 1)
+        return .Some(if b.m.players[best].team == b.team() { ("ALMOST WON", "Deal $left more damage and you win.") } else { ("ALMOST LOST", "${bare(b.names[best])} wins with $left more damage.") })
+    }
+    let q = b.m.players[b.me]
+    let part = b.m.army_left(b.me) * 100 / std.num.max(q.brought, 1)
+    if part > 35 { return .None }
+    .Some(("ALMOST LOST", "Your army flees below 25%. It has $part% left."))
+}
+
+/// At the shrines: who wins when this round or the next one ends, if they stay as the player sees them: what presses, and
+/// the words. Whoever stands unseen on a shrine is not told.
+fn Battle.shrine_warning(b: Battle) -> Option<(str, str)> {
+    let m = b.m
+    if !(m.goal is .Shrines) || b.placing || m.over || !m.players[b.me].playing { return .None }
+    let was = [s.team for s in m.shrines]
+    let then = [if b.seen_at(.Some(s.at)) is .Some(j) && m.holds_ground(j) { Option<u64>.Some(m.team_of(j)) } else { s.team } for s in m.shrines]
+    let teams = [t for t in 0..m.score.len() if m.players.any({ p => p.playing && p.team == t })]
+    let score = m.score.clone()
+    for left in 0..2i32 {
+        if m.round + left > m.last_round() { return .None }
+        // In this round a shrine counts only for whoever had it before.
+        let held = [[k for k in 0..then.len() if then[k] == .Some(t) && (left > 0 || was[k] == then[k])].len() for t in teams]
+        let most: i32 = 0
+        for n in held { most = std.num.max(most, n.to_i32()) }
+        let first = [teams[k] for k in 0..teams.len() if most > 0 && held[k].to_i32() == most]
+        if first.len() == 1 { score[first[0]] += 1 }
+        let end = if left == 0 { "this round ends" } else { "the next round ends" }
+        let heading = if left == 0 { "THIS ROUND" } else { when(left) }
+        if first.len() == 1 && score[first[0]] >= rules.shrine_goal(m.players.len()) {
+            if first[0] == b.team() { return .Some(("ALMOST WON", "Keep your shrines until $end and you win.")) }
+            return .Some((heading, "${b.side_wins(first[0])} when $end. Take their shrines!"))
+        }
+        if m.round + left < m.last_round() { continue }
+        // The last round: the score decides, then what is left of the armies, which the fog hides.
+        let best: i32 = 0
+        for t in teams { best = std.num.max(best, score[t]) }
+        let ahead = [t for t in teams if score[t] == best]
+        if ahead.len() > 1 { return .Some((heading, "The last round. The sides are level: whoever has kept more of their army wins.")) }
+        if ahead[0] == b.team() { return .Some(("ALMOST WON", "You win when $end, if you stay ahead at the shrines.")) }
+        return .Some((heading, "The last round. ${b.side_wins(ahead[0])} if they stay ahead at the shrines."))
+    }
+    .None
+}
+
+/// In a siege: that the keep falls to the player's side when this round ends, or that time runs out. Whoever wants the
+/// keep must stand on it before the last round begins. A defender reads `base_warning` when it falls.
+fn Battle.siege_warning(b: Battle) -> Option<(str, str)> {
+    if !(b.m.goal is .Siege) || b.placing || b.m.over || !b.m.players[b.me].playing { return .None }
+    let (left, holds) = (b.m.last_round() - b.m.round, b.m.defends(b.me))
+    if b.falling(0) is .Some(n) && n <= 0 { return if holds { .None } else { .Some(("ALMOST WON", "Hold the keep until this round ends and you win.")) } }
+    match left {
+        0 => .Some(if holds { ("ALMOST WON", "You win when this round ends.") } else { ("THIS ROUND", "The defenders win when this round ends.") })
+        1 => .Some((when(1), "The last round. ${if holds { "Keep everyone off the keep and you win." } else { "Stand on the keep before it begins, or the defenders win." }}"))
+        _ => .None
+    }
+}
+
+/// "Ben wins", or "Ben and Cid win".
+fn Battle.side_wins(b: Battle, team: u64) -> str {
+    let who = [bare(b.stage.names[p]) for p in 0..b.m.players.len() if b.m.players[p].playing && b.m.players[p].team == team]
+    "${enumerate(who)} ${if who.len() == 1 { "wins" } else { "win" }}"
+}
+
+/// The icon carved on a map-event sign.
+fn event_icon(e: rules.Happening) -> i32 {
+    if e.text.contains("clock") || e.text.contains("gate") { I_HOURGLASS }
+    else if e.text.contains("fire") || e.tile.ground is .Stumps { I_FLAME }
+    else if e.text.contains("rain") || e.tile.ground is .Marsh { I_DROP }
+    else if e.text.contains("tide") || e.text.contains("dam") || e.text.contains("water") || e.tile.ground is .Water { I_TIDE }
+    else if e.text.contains("wall") || e.text.contains("mine") || e.text.contains("falls") || e.text.contains("come down") { I_KEEP }
+    else { I_WARN }
+}
+
+/// Why one of the player's squads can't stay where it is: the ground under it changes next round. Empty if it can.
+fn Battle.danger(b: Battle, i: u64) -> str {
+    let s = b.m.squads[i]
+    if s.owner != b.me || s.hp <= 0 { return "" }
+    for n in 0..b.m.board.happenings.len() {
+        let e = b.m.board.happenings[n]
+        if e.round != b.m.round + 1 || !b.m.will_sweep(n, i) { continue }
+        let what = match e.tile.ground { .Water | .Ford => "this ground goes under water", .Marsh => "this ground turns to marsh", .Stumps => "this wood burns down", .Rubble => "rubble covers this ground", _ => "this ground changes" }
+        return "Next round $what. Whoever stays here is swept away and hurt."
+    }
+    ""
+}
+
+/// Sends the view to a map-event area, starting with a threatened friendly squad and cycling the areas on later clicks.
+fn Battle.focus_event(mut b: Battle, event: u64) {
+    let e = b.m.board.happenings[event]
+    let group = [i for i in 0..b.m.board.happenings.len() if b.m.board.happenings[i].round == e.round && b.m.board.happenings[i].text == e.text]
+    let chosen = group[0]
+    if b.event_focus is .Some(old) && group.find_index({ i => i == old }) is .Some(at) { chosen = group[(at + 1) % group.len()] } else {
+        for i in group {
+            let spot = b.m.board.happenings[i]
+            if b.m.squads.any({ q => q.owner == b.me && q.hp > 0 && q.at.x >= spot.x && q.at.x < spot.x + spot.w && q.at.y >= spot.y && q.at.y < spot.y + spot.h }) { chosen = i; break }
+        }
+    }
+    b.event_focus = .Some(chosen)
+    let spot = b.m.board.happenings[chosen]
+    b.glide = .Some((spot.x.to_f32() + spot.w.to_f32() / 2.0, spot.y.to_f32() + spot.h.to_f32() / 2.0))
+}
+
+/// What the map does in the next rounds, and before all else a base that is about to fall. Returns the height below.
+fn Battle.coming(mut b: Battle, x: i32, y: i32) -> i32 needs { raylib.RL, Lettering } {
+    b.event_hover = .None
+    b.wave_hover = false
+    // The signs would lie under the banner. They are there at once when it goes.
+    if b.banner_up() { return y }
+    let below = y
+    let look: Option<rules.Spot> = .None
+    if b.falling(b.m.players[b.me].start) is .Some(left) {
+        let waves = b.m.goal is .Waves
+        let (over, hit, next) = b.warning_sign(x, below, if left > 0 { when(left) } else { "THIS ROUND" }, base_warning(left, b.m.goal), b.base_icon())
+        if over { b.tip = "Drive the enemy off, or the match is lost.\nClick to look there." }
+        if hit { look = .Some(if waves { b.m.keep() } else { b.m.board.starts[b.m.players[b.me].start].base }) }
+        below = next
+    }
+    if (if b.m.goal is .Shrines { b.shrine_warning() } else { b.rout_warning() }) is .Some(w) {
+        let (over, _, next) = b.warning_sign(x, below, w.0, w.1, if b.m.goal is .Shrines { I_SHRINE } else { I_SCALES })
+        if over { b.tip = b.goal_help() }
+        below = next
+    }
+    if b.siege_warning() is .Some(w) {
+        let (over, _, next) = b.warning_sign(x, below, w.0, w.1, I_HOURGLASS)
+        if over { b.tip = b.goal_help() }
+        below = next
+    }
+    if b.m.goal is .Waves && b.m.wave() < b.m.board.waves() {
+        let wave = b.m.wave() + 1
+        let (over, hit, next) = b.warning_sign(x, below, when(wave * rules.WAVE_EVERY - b.m.round), next_wave(wave, b.m.board.waves()), I_SWORDS)
+        if over {
+            b.wave_hover = true
+            b.tip = "The next wave of enemies\n${if wave == b.m.board.waves() { "The last one comes from all sides at once." } else { "It comes from one side of the map, and you see which when it is there." }} They want the last shrine. Click to see the whole map."
+        }
+        if hit {
+            b.steer()
+            b.glide = .None
+            b.zoom = 1.0
+            b.x = b.m.board.w.to_f32() / 2.0
+            b.y = b.m.board.h.to_f32() / 2.0
+        }
+        below = next
+    }
+    if look is .Some(s) { b.glide = .Some((s.x.to_f32() + 0.5, s.y.to_f32() + 0.5)) }
+    // One sign for the next change of the map, however many places it touches.
+    let upcoming: Option<u64> = .None
+    let soon = 4
+    for i in 0..b.m.board.happenings.len() {
+        let wait = b.m.board.happenings[i].round - b.m.round
+        if wait >= 1 && wait < soon { soon = wait; upcoming = .Some(i) }
+    }
+    if upcoming is .Some(i) {
+        let e = b.m.board.happenings[i]
+        let (over, hit, next) = b.warning_sign(x, below, when(soon), e.text, event_icon(e))
+        if over {
+            b.event_hover = .Some(i)
+            b.tip = "The map changes\nThe places it touches light up now. Click to look there, and again for the next place."
+        }
+        if hit { b.focus_event(i) }
+        below = next
+    }
+    below
+}
+
+/// The first of two names, or the shorter one where that has no room.
+fn whole_or(s: str, less: str, w: i32, size: i32) -> str needs { raylib.RL, Lettering } { if width(s, size) <= w { s.clone() } else { less.clone() } }
+
+/// Cuts a text that is too long for its place.
+fn short(s: str, w: i32, size: i32) -> str needs { raylib.RL, Lettering } {
+    if width(s, size) <= w { return s.clone() }
+    let n = s.len()
+    while n > 0 && width("${s[..n]}...", size) > w { n = s.floor_char_boundary(n - 1) }
+    if Lettering.watched() { Lettering.see(SEE_CUT, rect(0.0, 0.0, 0.0, 0.0), s) }
+    "${s[..n]}..."
+}
+
+/// A few short tips as a match starts, and then where the rest is.
+const TIPS: [str; 6] = [
+    "Click one of your squads. Then click a tile to move there, or an enemy to attack."
+    "Point at an enemy to see where it can attack on its next turn."
+    "The bowl at the top left fills as your squads fall. When it is full, you can keep your blood oath, once."
+    "A shield beside a squad means cover from that side."
+    "Hold N to read every squad's name. Hold T to see where enemies could attack."
+    "All controls are in the pause menu (Esc), under Controls."
+]
+/// For an army without an oath.
+const TIP_END: str = "When a squad is done, press End turn or Space. Then the next player plays one."
+const TIP_TIME: f32 = 7.0
+
+/// What the player is in the middle of, when it isn't a plain turn: one plate under the bar. In a plain turn, the tips.
+fn Battle.mode_note(b: Battle, line: Line) -> str {
+    if b.swearing { return rules.OATHS[b.oath()].help.clone() }
+    if b.aim is .Skill && b.picked is .Some(i) && b.my_turn() { return "${title(rules.SKILLS[b.skill_of(i)].name)}: ${b.m.stats[b.m.squads[i].kind].skill_help()}." }
+    if !b.reel.is_empty() && b.reel[0].brief { return "This is what happened since your last turn. Your clock, if there is one, keeps running. Press R or Esc to go back." }
+    if !b.reel.is_empty() { return if b.age < 12.0 { "Click a squad to see how it did. Click the bar at the bottom to jump to a moment." } else { "" } }
+    if b.m.over || line.lost() is .Some(_) { return "" }
+    if b.placing { return if b.readied { "" } else { "Click one of your squads, then a tile inside the gold line, or another squad to swap." } }
+    if b.beaten(line) { return "Your army is gone. You can watch, or open the menu and leave with the coins for losing." }
+    if !b.m.players[b.me].playing { return "Your army is gone. If you leave, the match ends for everyone and you get no coins." }
+    ""
+}
+
+/// Seconds the words about a blow stay, those about a squad that the player has lost, and how many stand there at once.
+const TELL_TIME: f32 = 3.4
+const LOSS_TIME: f32 = 9.0
+const TELLS: u64 = 3
+
+/// A loss is read when the player's turn comes, however long the others play. Shown again, every blow is told.
+fn Battle.tell_time(b: Battle, t: Tell) -> f32 { if t.gone && b.reel.is_empty() { LOSS_TIME } else { TELL_TIME } }
+
+/// Lets go of the words whose time is up. Where there are too many, a loss outlasts a blow, and the oldest goes first.
+fn Battle.keep_tells(mut b: Battle) {
+    let kept = [t.clone() for t in b.tells if b.age - t.1 < b.tell_time(t.0)]
+    while kept.len() > TELLS { let _ = kept.remove(kept.find_index({ t => !t.0.gone }) ?? 0) ?? break }
+    b.tells = kept
+}
+
+/// What blows did to the player's squads, large and in the middle under the bar. The oldest goes first. It goes by real
+/// seconds, so quick animations or none leave the same time to read. Returns the height below.
+fn Battle.draw_tells(mut b: Battle, y: i32) -> i32 needs { raylib.RL, Lettering } {
+    let age = b.age
+    let room = Lettering.sheet()
+    let below = y
+    for (t, born) in b.tells {
+        let clear = std.f32.min((b.tell_time(t) - (age - born)) * 2.5, 1.0)
+        let size = if t.gone { 30 } else { 26 }
+        let mark = if t.owner is .Some(_) { 34 } else { 0 }
+        let w = std.num.min(width(t.line, size) + mark + 40, room.w - 40)
+        let a = Area { x: (room.w - w) / 2, y: below, w, h: size + 16 }
+        iron_box(a, clear)
+        if t.gone { fill(a.inset(4), glass(0x7a1a12, 0.6 * clear)) }
+        if t.owner is .Some(p) { fill(Area { x: a.x + 18, y: a.y + a.h / 2 - 10, w: 20, h: 20 }, glass(b.hue(p), clear)) }
+        let p = place(Area { x: a.x + 20 + mark, y: a.y + 8, w: 1, h: 1 })
+        write(t.line, p.x, p.y, size, glass(if t.gone { 0xffd9c8 } else { PAPER }, clear))
+        below += a.h + 4
+    }
+    if below > y { b.told = .Some(place(Area { x: room.w / 2 - 260, y, w: 520, h: below - y })) }
+    below
+}
+
+fn Battle.say_mode(mut b: Battle, line: Line, tips: bool) needs { raylib.RL, Lettering } {
+    b.told = .None
+    if b.telling || b.shroud > 0.0 || b.done() { return }
+    let top = b.band + TOP + 8
+    let y = b.draw_tells(if b.decreed() { top + DECREE_H + 8 } else { top })
+    // The blow that decides the match is still told, until the result comes.
+    if b.m.over { return }
+    // An oath's or a wave's banner has that place for a moment. The tips wait until nothing else is said.
+    if b.heralding() || y > top && b.reel.is_empty() && b.mode_note(line).is_empty() { return }
+    let note = b.mode_note(line)
+    if !note.is_empty() {
+        return b.tell_at(y, note, if b.swearing || b.aim is .Skill { VALUE } else { GOLD })
+    }
+    if b.calls_turn() { return b.tell_at(y, "Your turn", GOLD) }
+    let n = (b.tipped / TIP_TIME).to_u64()
+    if !tips || b.band > 0 || !b.my_turn() || n >= TIPS.len() { return }
+    b.tipped += raylib.RL.GetFrameTime()
+    b.tell_at(y, "Tip: ${if n == 2 && b.m.players[b.me].people == rules.NO_OATH { TIP_END } else { TIPS[n] }}", PAPER)
+}
+
+/// Words on a plate in the middle under the bar. Their place is kept, so that no mark is put over them.
+fn Battle.tell_at(mut b: Battle, y: i32, words: str, hex: u32) needs { raylib.RL, Lettering } {
+    let middle = Lettering.sheet().w / 2
+    let w = std.num.min(width(words, 20), 540) + 28
+    b.told = .Some(place(Area { x: middle - w / 2, y, w, h: words_plate(words, middle, y, 540, 20, hex, true) - y }))
+}
+
+/// The squad that is picked or pointed at, or after a moment the tile under the mouse, on a plate at one side of the
+/// board. It keeps its side until it would cover what it is about. `from` is where the left side is free.
+fn Battle.panel(mut b: Battle, book: rules.Book, c: Camera, shown: Option<u64>, under: Option<rules.Spot>, from: i32, mut art: Art) needs { raylib.RL, raylib.Pixels, Lettering } {
+    let room = Lettering.sheet()
+    // Ground with nothing to say stays out of it.
+    let told = if under is .Some(s) && b.ground_words(s).1.is_empty() { Option<rules.Spot>.None } else { under }
+    // A tile alone has to wait, or its card would flicker along with the mouse.
+    let tile = if shown is .None && told is .Some(s) && !b.dwell.rests(1000 + b.m.board.tile_index(s.x, s.y).to_u32(), raylib.RL.GetTime()) { Option<rules.Spot>.None } else { told }
+    let spot = if shown is .Some(i) { c.box(b.stage.actors[i].x - 0.5, b.stage.actors[i].y - 0.62, 1.0, 1.12) } else if tile is .Some(s) { c.spot(s) } else { return }
+    if b.panel_hits(c, b.panel_left, spot, from) > b.panel_hits(c, !b.panel_left, spot, from) { b.panel_left = !b.panel_left }
+    let x = if b.panel_left { 12 } else { room.w - PANEL_W - 12 }
+    let top = if b.panel_left { from } else { b.band + TOP + 8 }
+    // Once behind a shut window, to learn how tall its plate has to be.
+    scissor(0, 0, 0, 0)
+    let low = b.panel_words(book, shown, tile, x + 12, top + 12, mut art)
+    // A ground card that would grow over the mouse hides the tile it is about, and would go and come every other frame.
+    let p = raylib.RL.GetMousePosition()
+    if tile is .Some(_) && holds(place(Area { x, y: top, w: PANEL_W, h: low - top + 10 }), p.x, p.y) {
+        tile = .None
+        low = if shown is .Some(_) { b.panel_words(book, shown, tile, x + 12, top + 12, mut art) } else { top }
+    }
+    unscissor()
+    if shown is .None && tile is .None { return }
+    b.panel_h = low - top + 10
+    b.back(Area { x, y: top, w: PANEL_W, h: b.panel_h })
+    let _ = b.panel_words(book, shown, tile, x + 12, top + 12, mut art)
+}
+
+/// What the panel would cover on one side: 4 for the small map, 3 for the place a lesson means, 2 for what it is about, 1 for a tile the picked squad can reach, else 0.
+fn Battle.panel_hits(b: Battle, c: Camera, left: bool, about: raylib.Rectangle, from: i32) -> i32 needs { Lettering } {
+    let room = Lettering.sheet()
+    let at = place(Area { x: if left { 0 } else { room.w - PANEL_W - 24 }, y: if left { from } else { b.band + TOP }, w: PANEL_W + 24, h: b.panel_h + 16 })
+    // In a low window a tall card on the left would reach the small map and the button that folds it. That is worst.
+    if left && b.small_map(c) is .Some(r) && shared(at, rect(r.x, r.y - 40.0 * room.scale, r.width, r.height + 40.0 * room.scale)) > 0.0 { return 4 }
+    if b.hint is .Place(s) && shared(at, c.spot(s)) > 0.0 { return 3 }
+    if shared(at, about) > 0.0 { return 2 }
+    if b.placing {
+        // The player's own start area is where squads go now.
+        let home = b.m.players[b.me].start
+        for t in 0..b.m.board.tiles.len() {
+            let s = b.m.board.spot(t)
+            if b.m.zone_of(s) == .Some(home) && shared(at, c.spot(s)) > 0.0 { return 1 }
+        }
+        return 0
+    }
+    let .Some(r) = b.reach else { return 0 }
+    for cell in r.cells { if shared(at, c.spot(b.m.board.spot(cell))) > 0.0 { return 1 } }
+    0
+}
+
+fn Battle.panel_words(mut b: Battle, book: rules.Book, shown: Option<u64>, tile: Option<rules.Spot>, x: i32, top: i32, mut art: Art) -> i32 needs { raylib.RL, raylib.Pixels, Lettering } {
+    let w = PANEL_W - 24
+    let y = top
+    if shown is .Some(i) { y = b.describe(book, i, x, y, w, mut art) }
+    // Someone with much to tell needs the room.
+    if tile is .Some(s) && (shown is .None || y < Lettering.sheet().h - 340) {
+        // A squad whose chips tell its cover: the ground under the mouse says nothing else about cover beside them.
+        let chips = if shown is .Some(i) { shields(b.m, b.m.squads[i].at, b.m.stats[b.m.squads[i].kind].class) } else { Shields {} }
+        y = b.describe_ground(s, x, y, w, shown is .Some(_), chips != Shields {})
+    }
+    y
+}
+
+/// The colour of a skill's name.
+const SKILL_HUE: u32 = 0xd9b3ff
+
+/// How far a squad moves as far as the player knows: a host has the enemy's hidden keepers here too, and must not count them.
+fn Battle.moves_shown(b: Battle, i: u64) -> i32 { if b.m.team_of(i) == b.team() { b.m.moves_of(i) } else { b.foresight().moves_of(i) } }
+
+/// Everything about one squad. Returns the height below it.
+fn Battle.describe(mut b: Battle, book: rules.Book, i: u64, x: i32, top: i32, w: i32, mut art: Art) -> i32 needs { raylib.RL, raylib.Pixels, Lettering } {
+    let s = b.m.squads[i]
+    let u = b.m.stats[s.kind]
+    let unit = book.units[s.kind]
+    let now = raylib.RL.GetTime()
+    let (mx, my) = mouse()
+    let named = b.roll.who(book, b.m, b.me, i)
+    let own = s.owner == b.me && !b.placing
+    let left = if own { b.m.steps_left(i, b.m.known_to(b.team())) } else { 0 }
+    // The colour says whose it is, and a word does for anyone else's, so nobody takes an enemy for their own.
+    let whose = if s.owner != b.me { if b.m.team_of(i) == b.team() { "Ally: ${bare(b.stage.names[s.owner])}" } else { "Enemy: ${b.stage.names[s.owner]}" } } else if !own { "" } else if s.done { "done this round" } else if b.m.chosen != .Some(i) { "" } else if !b.rest.is_empty() { b.rest.clone() } else if s.struck { "done this round" } else if u.attack == rules.SIEGE { "moved, can't fire" } else { "nobody in reach" }
+    let name = if named is .Some(n) { b.roll.squads[n].name.clone() } else { title(unit.id) }
+    fill(Area { x, y: top, w, h: 28 }, rgb(shade(b.hue(s.owner), 0.45)))
+    fill(Area { x, y: top, w: 5, h: 28 }, rgb(b.hue(s.owner)))
+    let long = std.num.min(width(name, 20), w - 110)
+    text(short(name, long, 20), x + 14, top + 4, 20, VALUE)
+    ending(short(whose, w - 34 - long, 16), x + w - 10, top + 6, 16, if s.owner != b.me { VALUE } else if s.done { LABEL } else { GOLD })
+    let y = top + 36
+    if art.look(s.kind, b.side(s.owner), false) is .Some(l) { art.looks[l].bust(place(Area { x, y, w: 70, h: 56 }), b.hue(s.owner)) } else if art.portrait(book, s.kind) is .Some(t) {
+        raylib.RL.DrawTexturePro(t, rect(0.0, 0.0, t.width.to_f32(), t.height.to_f32()), place(Area { x, y, w: 70, h: 56 }), point(0.0, 0.0), 0.0, rgb(0xffffff))
+    } else {
+        flag(book, s.kind, Area { x, y, w: 70, h: 56 }, false)
+    }
+    outline(Area { x, y, w: 70, h: 56 }, 1, rgb(b.hue(s.owner)))
+    if (Area { x, y, w: 70, h: 56 }).has(mx, my) && b.dwell.rests(91, now) { b.tip = title(unit.id) }
+    // Beside the picture: what it is in one small line, and its bar.
+    let head = x + 78
+    let kind = "${title(rules.CLASSES[u.class])}, ${rules.ATTACKS[u.attack]}"
+    text(short(if named is .Some(_) { "${title(unit.id)} · $kind" } else { kind }, w - 78, 16), head, y - 2, 16, LABEL)
+    let row = y + 17
+    if named is .Some(n) {
+        // Squads felled, matches fought, and how often it fell itself.
+        let v = b.roll.squads[n]
+        let at = head
+        for (sign, many) in [(I_SWORDS, v.felled), (I_FLAG, v.matches), (I_SKULL, v.fell)] {
+            icon(sign, at, row, 16, LABEL)
+            text("$many", at + 20, row - 1, 16, LABEL)
+            at += 32 + width("$many", 16)
+        }
+        if (Area { x: head, y: row, w: w - 78, h: 18 }).has(mx, my) && b.dwell.rests(92, now) { b.tip = "${v.name}'s record\n${if v.matches == 0 { "This is its first match." } else { "Enemy squads felled: ${v.felled}. Matches fought: ${v.matches}. Fallen itself: ${v.fell} times." }}" }
+        row += 21
+    }
+    b.panel_bar(i, head - 4, row, w - 74)
+    let hp = std.num.max(b.stage.actors[i].hp, 0)
+    if (Area { x: head, y: row, w: w - 78, h: PANEL_SEAL }).has(mx, my) && b.dwell.rests(90, now) { b.tip = "${title(rules.ATTACKS[u.attack])}${if u.far > 1 { ", ranged" } else { "" }}\n$hp of ${u.hp} health. ${living(hp, u)} of ${u.size} ${if u.size == 1 { "fighter" } else { "soldiers" }} standing." }
+    row = std.num.max(row + PANEL_SEAL, y + 56) + 10
+    // A number that isn't the unit's own has another colour.
+    let stats = unit_stats(u)
+    // Only those who still stand strike.
+    let standing = living(hp, u)
+    if standing < u.size { stats[0] = Stat { sign: S_DAMAGE, value: "${u.damage * u.blows * standing}", words: "${stats[0].words} Now $standing of ${u.size} are standing.", color: BAD } }
+    let moves = b.moves_shown(i)
+    stats[1] = Stat { sign: S_MOVES, value: if own && s.acted() { "$left/$moves" } else { "$moves" }, words: "Moves\nHow far it moves in a turn, in tiles of open ground.${if own && s.acted() { " $left left this turn." } else { "" }}${if moves != u.moves { " Usually ${u.moves}." } else { "" }}", color: if moves < u.moves { BAD } else if moves > u.moves { GOOD } else { VALUE } }
+    if s.has(rules.SUNDERED) { stats[4] = Stat { sign: S_ARMOUR, value: "0", words: "Armour\nHexed: no armour until its next turn ends. Usually ${u.armour}.", color: BAD } }
+    for n in 0..stats.len() {
+        let (cx, cy) = (x + n.to_i32() % 3 * (w / 3), row + n.to_i32() / 3 * 30)
+        if stat(stats[n], cx, cy, w / 3 - 4) && b.dwell.rests(100 + n.to_u32(), now) { b.tip = stats[n].words.clone() }
+    }
+    row += 64
+    // What hurts or helps right now first: a name, what it means, and a colour.
+    let notes: Vec<(str, str, u32)> = []
+    if b.lurks(i, s.at) is .Some(hidden) { notes.push(if hidden { ("Hidden", "no enemy you know of sees it. ${if s.struck || s.done { "An attack from hiding" } else { "If it attacks now, it" }} hits ${u.hiding_bonus()}% harder", GOOD) } else { ("Seen", "it attacked from this tile, or an enemy within ${rules.FIND_RANGE} tiles sees it. Move it away and it is hidden again", BAD) }) }
+    let danger = b.danger(i)
+    if !danger.is_empty() { notes.push(("Swept away next round", danger.clone(), BAD)) }
+    let owner = b.m.players[s.owner]
+    if owner.carrier == .Some(i) && owner.extras & rules.EXTRA_BANNER != 0 { notes.push(("Banner", "it and friends within ${rules.LEADER_RANGE} tiles hit ${rules.LEADER_BONUS}% harder", GOOD)) }
+    if owner.carrier == .Some(i) && owner.extras & rules.EXTRA_SHIELDS != 0 && spare_left(u, s) > 0 { notes.push(("Spare shields", "soak up ${spare_left(u, s)} more damage before its health", GOOD)) }
+    if s.barrier > 0 { notes.push(("Barrier", "soaks up the next ${s.barrier} damage", GOOD)) }
+    for e in b.under(i) { notes.push((e.name.clone(), e.help.clone(), if e.good { GOOD } else { BAD })) }
+    let sh = shields(b.m, s.at, u.class)
+    let chip = cover_chip(sh)
+    if !chip.0.is_empty() { notes.push((chip.0, chip.1, COVER_HUE)) }
+    if u.guard != 0 { notes.push(shield_note(u, s.shield)) }
+    if u.skill != rules.NO_SKILL {
+        let k = rules.SKILLS[u.skill]
+        let wait = b.skill_block(i)
+        notes.push(("${title(k.name)} (skill${if wait.is_empty() { if own && b.offers_skill(i) { " [Q]" } else { "" } } else { ", $wait" }})", u.skill_help(), SKILL_HUE))
+    }
+    let known = b.m.known_to(b.team())
+    for t in 0..rules.TRAITS.len() {
+        let bit: u64 = 1
+        // One that depends on something lights up while it works, by what the player knows.
+        if u.has(bit << t) { notes.push((title(rules.TRAITS[t]), rules.TRAIT_HELP[t].clone(), if b.m.at_work(i, bit << t, known) { GOOD } else { VALUE })) }
+    }
+    if !u.holds() { notes.push((CANT_HOLD.clone(), "", LABEL)) }
+    // Only the names, and what they mean beside the mouse.
+    let at = x
+    for n in 0..notes.len() {
+        let (name, help, hue) = notes[n]
+        // A sign besides the colour, for those who can't tell green from red.
+        let sign = if hue == GOOD { I_STAR } else if hue == BAD { I_WARN } else if hue == COVER_HUE { I_SHIELD } else { -1 }
+        let lead = if sign < 0 { 7 } else { 24 }
+        let wide = std.num.min(width(name, 16) + lead + 7, w)
+        if at > x && at + wide > x + w {
+            at = x
+            row += 26
+        }
+        let tag = Area { x: at, y: row, w: wide, h: 23 }
+        // What always works is only a word. A frame is for what comes and goes, and for the skill, which is used with a key.
+        let always = hue == VALUE
+        if !always {
+            fill(tag, tint(0x000000, 110))
+            outline(tag, 1, rgb(if hue == SKILL_HUE { SKILL_HUE } else { EDGE }))
+        }
+        if sign >= 0 { icon(sign, at + 5, row + 4, 16, hue) }
+        text(short(name, w - lead - 7, 16), at + lead, row + 3, 16, hue)
+        if tag.has(mx, my) && !help.is_empty() && b.dwell.rests(200 + n.to_u32(), now) { b.tip = if hue == COVER_HUE { help.clone() } else { "$name${if always { " (always on)" } else { "" }}\n${title(help)}." } }
+        at += wide + 5
+    }
+    row += 30
+    if !danger.is_empty() { row = paragraph(danger, x, row, w, 16, BAD) + 6 }
+    if b.threat_of == .Some(i) { row = paragraph("Red: where it can attack on its next turn", x, row, w, 16, THREAT) + 4 }
+    for good in [true, false] {
+        text(if good { "Strong:" } else { "Weak:" }, x, row, 16, LABEL)
+        row = paragraph(against(book, u, good), x + 62, row, w - 62, 16, VALUE) + 2
+    }
+    row
+}
+
+/// What stops a shot at a tile, as a sentence without its full stop.
+fn Battle.what_stops(b: Battle, s: rules.Spot) -> str {
+    let t = b.m.board.tile(s.x, s.y)
+    let name = match t.ground {
+        .Building => "A building"
+        .Forest => if t.house >= 0 { "A great tree" } else { "A forest" }
+        .Hill => "A hill"
+        .Hedge => "A hedge"
+        .Rocks => return "Rocks are in the way"
+        _ => "A wall"
+    }
+    "$name is in the way"
+}
+
+/// What a tile is called and what it changes. Nothing for ground that changes nothing.
+fn Battle.ground_words(b: Battle, s: rules.Spot) -> (str, str) {
+    if b.m.goal is .Base && s.floor == 0 {
+        for (base, p, _) in b.bases() {
+            if base != s || !b.m.players[p].playing { continue }
+            return if b.m.players[p].team == b.team() { ("${if p == b.me { "Your" } else { "${bare(b.stage.names[p])}'s" }} base", "An enemy squad that stays on it takes it.") } else { ("${b.stage.names[p]}'s base", "Keep a squad on it for ${rounds(rules.base_goal(b.m.players.len()))} to take it. Flyers and engines can't.") }
+        }
+    }
+    let t = b.m.board.tile(s.x, s.y)
+    let spores = b.m.knows_spores(b.team(), b.m.board.tile_index(s.x, s.y))
+    let (name, help) = match t.ground {
+        .Plain => ("Open ground", "")
+        .Road => ("Road", "No cover. Quick to travel.")
+        .Forest => if t.house >= 0 { ("Great tree", "Half cover. It hides squads, and nobody sees over it, not even from a hill.") } else { ("Forest", "Half cover. It hides squads.") }
+        .Hill => ("Hill", "From here squads see and shoot farther downhill.")
+        .Water => ("Deep water", "Only swimmers and flyers cross it.")
+        .Marsh => ("Marsh", "Very slow on foot. Hooves and wheels can't cross it.")
+        .Bridge => ("Bridge, ${t.hp} health", "If it breaks, whoever stands on it falls with it.")
+        .Stumps => ("Burnt forest", "")
+        .Stubble => ("Cut field", "")
+        .Rocks => ("Rocks", "Full cover for squads behind them. Nothing breaks them.")
+        .Hedge => ("Hedge", "Nobody sees through it. Slow to cross. It burns.")
+        .Crops => ("Tall crops", "They hide squads but give no cover. They burn.")
+        .Crates => ("Carts and crates, ${t.hp} health", "Half cover for squads behind them.")
+        .Powder => ("Powder barrels", "Half cover. Any hit or fire blows them up: ${rules.POWDER_DAMAGE} damage to every squad within a tile, and structures crack.")
+        .Trench => ("Trench", "Full cover from ranged attacks for a squad in it. Only squads on foot can enter.")
+        .Ford => ("Ford", "Slow to cross. No cover.")
+        .LowWall => ("Low wall", "Half cover for squads behind it.")
+        .Wall => ("Wall, ${t.hp} health", "Full cover for squads behind it.")
+        .Building => ("Building, floor ${s.floor + 1} of ${t.floors}", "Full cover from outside. ${t.hp} health. ${ways_in(b.m.board, s)}${if t.floors > 1 && !b.swearing { " Keys 1 to ${t.floors} show its floors." } else { "" }}")
+        .Rubble => ("Rubble", "Half cover.")
+        .Shrine => ("Shrine", "Stand here when a round ends to take it.${if b.m.goal is .Shrines { " $SHRINE_COUNTS" } else { "" }} Heals ${rules.SHRINE_HEALS} a round for its holder's squad that needs it most.")
+    }
+    (name, if spores { "${if help.is_empty() { "No cover." } else { help }} Spores grow here: sporelings heal and stand firm on them." } else { help })
+}
+
+/// What a tile is good for. Returns the height below.
+fn Battle.describe_ground(b: Battle, s: rules.Spot, x: i32, top: i32, w: i32, ruled: bool, chips: bool) -> i32 needs { raylib.RL, Lettering } {
+    let (name, all) = b.ground_words(s)
+    let help = if chips { without_cover(all) } else { all }
+    let y = top
+    if ruled {
+        fill(Area { x, y: y + 4, w, h: 1 }, rgb(EDGE))
+        y += 12
+    }
+    text(name, x, y, 20, VALUE)
+    paragraph(help, x, y + 25, w, 16, LABEL)
+}
+
+/// The orders at the bottom right: the red button always, and above it what the picked squad can do.
+fn Battle.buttons(mut b: Battle, book: rules.Book, x: i32, y: i32, mut line: Line) needs { raylib.RL, Lettering } {
+    b.leaving = false
+    b.hinting = false
+    let w = ORDERS_W
+    if !b.reel.is_empty() {
+        let brief = b.reel[0].brief
+        b.back(Area { x: x - 10, y: if brief { y + 30 } else { y - 24 }, w: w + 20, h: if brief { 134 } else { 188 } })
+        return if brief { b.recap_buttons(x, y) } else { b.reel_buttons(x, y) }
+    }
+    if b.m.over || line.lost() is .Some(_) { return }
+    let free = !line.busy() && b.stage.still() && !b.telling
+    let big = Area { x, y: y + 92, w, h: 62 }
+    b.claim(big)
+    if b.placing {
+        let label = if b.readied { "Waiting for the others" } else if line.guest.is_empty() && !line.table.any({ t => t.has_guests() }) { "Start the match" } else { "Ready" }
+        if big_button(big, label, "", !b.readied && !b.telling, b.pulse()) {
+            b.drop_choice()
+            b.readied = true
+            for t in mut line.table { t.ready() }
+            for g in mut line.guest { g.ready() }
+        }
+        return
+    }
+    let small = Area { x, y: y + 46, w, h: 38 }
+    // The orders' place is taken while a squad of the player's is picked, drawn or not: a click that makes the plate
+    // come back must not also go to the tile behind it.
+    if b.picked is .Some(i) && b.m.squads[i].owner == b.me && b.waits(book, i).is_empty() { b.claim(b.orders_plate(x, y, i)) }
+    if b.picked is .Some(i) && b.reach is .Some(_) && free && b.waits(book, i).is_empty() {
+        b.squad_buttons(book, x, y, mut line, i)
+    } else if free && b.shows_undo() {
+        b.claim(small)
+        if b.undo_button(small, "Take the move back [Z]") { return b.give(book, mut line, .TakeBack) }
+    }
+    // The first lessons know only the red button.
+    if free && !b.swearing && b.band == 0 { b.beside_end(book, x, y, mut line) }
+    let (label, hint) = b.close_words(book)
+    if b.close() is .Wait && b.beaten(line) { hint = "your army is gone" }
+    // A lesson that is passed goes on at the top, and only one button is red.
+    let passed = b.lesson < LESSONS.len() && passed(b.m, b.lesson)
+    // The go can be ended while its squad is still on the way: that is done when it stands.
+    let live = match b.close() { .Wait | .Nobody => false, .Stay(_) | .Walk(_) => free, .End(_) => !b.telling && b.wish is .None } && !b.too_new()
+    let done = b.close() is .End(i) && !b.left.contains(i)
+    // Whoever tried another squad sees which button lets them.
+    let urged = b.close() is .End(_) && b.age - b.urged < DENY_TIME
+    let (mx, my) = mouse()
+    // After a moment, because it lies over the button's own words.
+    if big.has(mx, my) && b.my_turn() && !passed && !(b.close() is .Nobody) && b.dwell.rests(95, raylib.RL.GetTime()) { b.tip = match b.close() { .Stay(_) => "Stay here [Space]\nThis squad does nothing in this round. The others can still play.", .Walk(_) => "Move there [Space]", _ => "End turn [Space]\nEnds this squad's turn. Then the next player plays a squad." } }
+    if big_button(big, label, if passed { "" } else { hint }, live && !b.swearing && !b.ending && !passed, if urged { 0.6 + 0.4 * std.f32.sin(b.age * 9.0) } else if done { b.pulse() } else { 0.0 }) { b.end_turn(book, mut line) }
+    b.ask_skip(book, mut line)
+}
+
+fn Battle.undo_button(mut b: Battle, a: Area, label: str) -> bool needs { raylib.RL, Lettering } {
+    let (mx, my) = mouse()
+    let can = b.can_take_back()
+    if a.has(mx, my) { b.tip = "${if can { "Take the move back" } else { b.no_way_back() }}\nYou can take back a move that showed you nothing new. Moves that one squad made in a row go back together. Once a round for each squad." }
+    button(a, label, false, can)
+}
+
+fn Battle.pulse(b: Battle) -> f32 { 0.55 + 0.45 * std.f32.sin(b.stage.now * 4.0) }
+
+/// What the picked squad can do besides attacking.
+/// Where the orders of squad `i` are, above "End turn".
+fn Battle.orders_plate(b: Battle, x: i32, y: i32, i: u64) -> Area {
+    let top = if b.offers_skill(i) { y - 32 } else { y + 14 } + b.orders_drop()
+    let top = if b.m.board.stairs(b.m.squads[i].at.x, b.m.squads[i].at.y) { top - 42 } else { top }
+    Area { x: x - 10, y: top - 12, w: ORDERS_W + 20, h: y + 100 - top }
+}
+
+/// The first lessons have no "Target structures", so what is above it stands lower.
+fn Battle.orders_drop(b: Battle) -> i32 { if b.lesson >= WALLS_LESSON { 0 } else { 46 } }
+
+fn Battle.squad_buttons(mut b: Battle, book: rules.Book, x: i32, y: i32, mut line: Line, i: u64) needs { raylib.RL, Lettering } {
+    let w = ORDERS_W
+    let u = b.m.stats[b.m.squads[i].kind]
+    let (mx, my) = mouse()
+    let row = y + 46
+    let on_stairs = b.m.board.stairs(b.m.squads[i].at.x, b.m.squads[i].at.y)
+    // The button for the stairs has a row of its own.
+    let y = if on_stairs { y - 42 } else { y } + b.orders_drop()
+    // The panel may show the enemy under the mouse. These orders are for the picked squad, so they say its name.
+    let top = if b.offers_skill(i) { y - 32 } else { y + 14 }
+    b.back(b.orders_plate(x, row - 46, i))
+    fill(Area { x, y: top + 4, w: 5, h: 18 }, rgb(b.hue(b.me)))
+    let undo = if b.shows_undo() { 128 } else { 0 }
+    // What it is comes first, because the red button calls it so.
+    let name = if b.roll.who(book, b.m, b.me, i) is .Some(n) { "${b.called(book, i)}, ${b.roll.squads[n].name}" } else { b.called(book, i) }
+    // The card above has the whole name.
+    text(short(whole_or(name, b.called(book, i), w - 14 - undo, 20), w - 14 - undo, 20), x + 14, top + 2, 20, GOLD)
+    if undo > 0 && b.undo_button(Area { x: x + w - undo, y: top - 1, w: undo, h: 28 }, "Take back [Z]") { return b.give(book, mut line, .TakeBack) }
+    if b.offers_skill(i) {
+        let k = rules.SKILLS[u.skill]
+        let wait = b.skill_block(i)
+        let a = Area { x, y, w, h: 40 }
+        let label = if !wait.is_empty() { "${title(k.name)}, $wait" } else if b.aim is .Skill && !b.why_idle(i).is_empty() { "${title(k.name)}: ${b.why_idle(i)}" } else if b.aim is .Skill && k.aim is .Around && b.omens.is_empty() { "${title(k.name)}: reaches nobody" } else if b.aim is .Skill && k.aim is .Around { "${title(k.name)}: reaches ${b.omens.len()}, click again" } else if b.aim is .Skill && b.targets.is_empty() { "${title(k.name)}: no target here" } else if b.aim is .Skill { "${title(k.name)}: choose ${match k.aim { .Way => "a direction", .Friend => "a friend", .Enemy => "an enemy", _ => "a place" }}" } else { "${title(k.name)} [Q]" }
+        if button(a, label, b.aim is .Skill, wait.is_empty()) { return b.reach_for_skill(book, mut line, i) }
+        b.peeking = a.has(mx, my) && wait.is_empty()
+        if a.has(mx, my) { b.tip = "${title(k.name)}\n${title(u.skill_help())}. A skill replaces the attack this turn. Then it rests for ${k.rest} rounds." }
+    }
+    if on_stairs {
+        let here = b.m.squads[i].at
+        let ways = [q.clone() for q in [(1i32, "Go upstairs"), (-1, "Go downstairs")] if here.floor + q.0 >= 0 && here.floor + q.0 < b.m.board.tile(here.x, here.y).floors]
+        let each = (w - 8 * (ways.len().to_i32() - 1)) / ways.len().to_i32()
+        for n in 0..ways.len() {
+            let to = rules.Spot { floor: here.floor + ways[n].0, ..here }
+            let a = Area { x: x + n.to_i32() * (each + 8), y: y + 46, w: each, h: 38 }
+            let free = b.can_go(i, to)
+            // Halfway up a tower U leads on to the top.
+            let label = if n == 0 { "${ways[n].1} [U]" } else { ways[n].1.clone() }
+            if a.has(mx, my) { b.tip = "${ways[n].1}\n${if free { "The squad moves to the next floor. It can still attack from there." } else if b.m.squads[i].done { "This squad has played in this round." } else { "No moves left, or somebody stands there." }}" }
+            if button(a, label, false, free) || n == 0 && free && Lettering.sheet().awake && key('U') {
+                b.to = .Some(to)
+                return b.act(book, mut line, i, .None)
+            }
+        }
+    }
+    // "Target structures" is on the map's side, where a lesson's arrow covers no other button.
+    let walls = b.lesson >= WALLS_LESSON
+    let a = Area { x, y: row, w, h: 38 }
+    if walls && button(a, "Target structures [F]", b.aim is .Walls, !b.m.squads[i].struck) { b.aim_at(i, .Walls) }
+    if walls && a.has(mx, my) { b.tip = "Target structures\nAttack walls, buildings, bridges and powder barrels instead of squads. Siege engines and sappers do the most damage, but anyone can blow up powder." }
+}
+
+/// Moves the view when the squad just picked by Tab or by the game stands under its orders or the small map. True if it does.
+fn Battle.keep_clear(mut b: Battle, c: Camera) -> bool needs { Lettering } {
+    let i = std.mem.take(mut b.turned) ?? return false
+    let a = b.stage.actors[i]
+    // Measured from where the view was, or it would go farther down with every squad.
+    let down = b.y - b.aside()
+    b.make_way(way_clear(c, c.box(a.x - 0.5, a.y - 0.62 + down, 1.0, 1.12), Lettering.sheet().scale, b.small_map(c)))
+}
+
+/// Where the view was before it went down for a squad, unless the player has moved it since.
+fn Battle.aside(b: Battle) -> f32 { if b.slid is .Some((x, y, by)) && (b.x - x).abs() < 0.05 && b.y > y - 0.05 && b.y < y + by + 0.05 { y } else { b.y } }
+
+/// The view goes so many tiles down from where the player left it, or back there. True if it moves.
+fn Battle.make_way(mut b: Battle, by: f32) -> bool {
+    let y = b.aside()
+    b.slid = if by != 0.0 { .Some((b.x, y, by)) } else { .None }
+    if (y + by - b.y).abs() < 0.05 { return false }
+    b.glide = .Some((b.x, y + by))
+    true
+}
+
+/// As a round begins, the view goes back to where the player left it.
+fn Battle.come_back(mut b: Battle) { if b.glide is .None { let _ = b.make_way(0.0) } }
+
+/// When an enemy has come into the player's base, and it lies under the signs down to `foot`, the view moves it out from there, once.
+fn Battle.clear_base(mut b: Battle, c: Camera, foot: i32) needs { Lettering } {
+    if !b.besieged || b.banner_up() || b.glide is .Some(_) { return }
+    b.besieged = false
+    let s = if b.m.goal is .Waves { b.m.keep() } else { b.m.board.starts[b.m.players[b.me].start].base }
+    let top = b.band + TOP
+    let signs = place(Area { x: 0, y: top, w: 12 + OATH_W, h: foot - top })
+    let spot = c.box(s.x.to_f32(), s.y.to_f32() - 0.4, 1.0, 1.4)
+    if shared(signs, spot) == 0.0 { return }
+    b.glide = .Some((b.x, b.y - (signs.y + signs.height - spot.y) / c.tile))
+    b.hush = b.stage.now + HUSH
+}
+
+test "the view goes down for a squad under the orders no farther than it must, and back" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let b = Battle { x: 9.0, y: 8.0, ..Battle.new(rules.Match.new(board, book, rules.Setup { armies: [[0], [0]], teams: [0, 1], seed: 4 }), 0, ["A", "B"], mut std.rand.seeded(1)) }
+        // One squad after another under the orders: the second needs no more than the first.
+        assert b.make_way(2.0) && b.glide == .Some((9.0, 10.0))
+        b.y = 10.0
+        b.glide = .None
+        assert !b.make_way(2.0) && b.glide is .None
+        b.come_back()
+        assert b.glide == .Some((9.0, 8.0)) && b.slid is .None
+        // Whoever has moved the view since keeps it.
+        b.y = 8.0
+        b.glide = .None
+        assert b.make_way(2.0)
+        b.glide = .None
+        b.y = 13.0
+        b.come_back()
+        assert b.glide is .None
+    }
+}
+
+/// How many tiles the view has to go down until the orders and the small map leave `spot` free.
+fn way_clear(c: Camera, spot: raylib.Rectangle, scale: f32, small_map: Option<raylib.Rectangle>) -> f32 {
+    let low = spot.y + spot.height
+    let orders = c.h - (FOOT - 8).to_f32() * scale
+    if spot.x + spot.width > c.w - (ORDERS_W + 36).to_f32() * scale && low > orders { return (low - orders) / c.tile + 0.05 }
+    // The small column beside the red button is lower than the orders.
+    let aside = c.h - ASIDE_H.to_f32() * scale
+    if spot.x + spot.width > c.w - (ORDERS_W + ASIDE_W + 38).to_f32() * scale && low > aside { return (low - aside) / c.tile + 0.05 }
+    let r = small_map ?? return 0.0
+    let map = r.y - 40.0 * scale
+    if spot.x < r.x + r.width && low > map { (low - map) / c.tile + 0.05 } else { 0.0 }
+}
+
+test "a squad under the orders or the small map is moved clear of them" {
+    let c = Camera { x: 0.0, y: 0.0, tile: 100.0, w: 1280.0, h: 720.0 }
+    let map = rect(14.0, 516.0, 190.0, 190.0)
+    for (x, y, way) in [(1100.0f32, 600.0f32, 1.0f32), (100.0, 600.0, 1.0), (600.0, 600.0, 0.0), (780.0, 600.0, 1.0), (780.0, 460.0, 0.0), (1100.0, 100.0, 0.0), (100.0, 100.0, 0.0)] {
+        let by = way_clear(c, rect(x, y, 100.0, 100.0), 1.0, .Some(map))
+        assert if way == 0.0 { by == 0.0 } else { by * way > 0.0 }
+        // Once is enough.
+        assert way_clear(c, rect(x, y - by * c.tile, 100.0, 100.0), 1.0, .Some(map)) == 0.0
+    }
+    assert way_clear(c, rect(100.0, 600.0, 100.0, 100.0), 1.0, .None) == 0.0
+}
+
+/// Folds the small map away and brings it back, with a button at its corner or the key M.
+fn Battle.fold_button(mut b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let .Some(r) = b.map_place(c) else { return }
+    let room = Lettering.sheet()
+    let a = if b.folded { Area { x: 12, y: room.h - 48, w: 96, h: 36 } } else { Area { x: ((r.x + r.width) / room.scale).to_i32() - 30, y: (r.y / room.scale).to_i32() - 36, w: 33, h: 30 } }
+    b.claim(a)
+    let letter: u8 = 'M'
+    let (mx, my) = mouse()
+    if a.has(mx, my) { b.tip = if b.folded { "Show the small map [M]" } else { "Hide the small map [M]" } }
+    if icon_button(a, if b.folded { I_EYE } else { I_CROSS }, if b.folded { "Map" } else { "" }, false, true) || room.awake && key(letter) { b.folded = !b.folded }
+}
+
+// ---- The forecast ----
+
+/// How many fighters of a squad would fall to this much damage, shield included.
+fn falls(s: rules.Squad, u: rules.Stats, damage: i32) -> i32 {
+    living(s.hp, u) - living(std.num.max(s.hp - damage + soaked(s, damage), 0), u)
+}
+
+/// How much of a blow a squad's shield and barrier stop.
+fn soaked(s: rules.Squad, damage: i32) -> i32 { if s.has(rules.SUNDERED) { 0 } else { std.num.min(s.shield + s.barrier, damage) } }
+
+/// How many of the `all` who stand would fall.
+fn fall_words(lo: i32, hi: i32, all: i32) -> str {
+    if all == 1 { return if lo > 0 { "it falls" } else if hi > 0 { "it may fall" } else { "it lives" } }
+    if lo >= all { "all $all fall" } else if hi == 0 { "none fall" } else if lo == 0 { "up to ${if hi == all { "all" } else { "$hi of" }} $all ${if hi == 1 { "falls" } else { "fall" }}" } else { "${range_text((lo, hi))} of $all ${if hi == 1 { "falls" } else { "fall" }}" }
+}
+
+/// The picked squad, the enemy or structure under the mouse, and the nearest tile from which one could attack the other this turn.
+/// Nothing if it can do so from where it would stand, or if the player has chosen a tile already.
+fn Battle.approach(b: Battle, under: Option<rules.Spot>) -> Option<(u64, rules.Target, rules.Spot)> {
+    let i = b.picked?
+    let .Some(r) = b.reach else { return .None }
+    let on: rules.Target = match b.aim {
+        .Skill => return .None
+        // A click on the squad itself is none on the house it stands in.
+        .Walls => if under? == b.m.squads[i].at || b.m.board.tile((under?).x, (under?).y).hp <= 0 { return .None } else { .Tile(rules.Spot { floor: 0, ..under? }) }
+        .Squads => .Squad(b.seen_at(under)?)
+    }
+    if b.to is .Some(_) || b.drawing || b.m.can_attack(i, b.m.squads[i].at, on, b.known) { return .None }
+    let best: Option<(i32, rules.Spot)> = .None
+    for cell in r.cells {
+        let s = b.m.board.spot(cell)
+        if best is .Some(p) && p.0 <= r.cost[cell] { continue }
+        if b.can_go(i, s) && b.m.can_attack(i, s, on, b.known) { best = .Some((r.cost[cell], s)) }
+    }
+    .Some((i, on, (best?).1))
+}
+
+/// What aiming at `target` would do, in a box beside the mouse. `after` is the tile it would have to walk to first.
+fn Battle.forecast(mut b: Battle, book: rules.Book, c: Camera, i: u64, target: rules.Target, after: Option<rules.Spot>) needs { raylib.RL, Lettering } {
+    let from = after ?? b.stand(i)
+    let mine = b.m.squads[i]
+    let u = b.m.stats[mine.kind]
+    let lines: Vec<(str, u32)> = []
+    if after is .Some(s) {
+        frame(c.spot(s), std.f32.max(3.0 * Lettering.sheet().scale, 2.0), rgb(GOLD))
+        lines.push(("If you move to the marked tile first:", PAPER))
+    }
+    match target {
+        .Tile(t) => {
+            let hp = b.m.board.tile(t.x, t.y).hp
+            let damage = b.m.wreck(i)
+            b.foresee(i, from, t)
+            if b.m.board.tile(t.x, t.y).ground is .Powder {
+                lines.push(("It blows up: ${rules.POWDER_DAMAGE} damage within a tile", GOLD))
+                if b.omens.is_empty() { lines.push(("It reaches nobody you can see", PAPER)) }
+            } else {
+                lines.push(("$damage damage", GOLD))
+                lines.push((if damage >= hp { "This destroys it" } else { "It has $hp health" }, PAPER))
+                if damage < hp && !b.omens.is_empty() { lines.push(("An upper floor falls", PAPER)) }
+                let house = b.m.board.whole(t.x, t.y)
+                let inside = [j for j in 0..b.m.squads.len() if b.m.squads[j].hp > 0 && b.m.sees(b.team(), j) && b.m.board.tile(t.x, t.y).ground is .Building && house.has(b.m.squads[j].at.x, b.m.squads[j].at.y)]
+                if !inside.is_empty() && b.omens.is_empty() { lines.push(("No floor falls: nobody you see inside is hurt", PAPER)) }
+            }
+            b.foretell_omens(book, b.omens, mut lines)
+        }
+        .Squad(d) => {
+            let known = b.foresight()
+            let f = known.forecast(i, from, d, rules.NO_SKILL, b.drawn_to(from))
+            b.aimed = .Some((i, d, f))
+            b.foretell(i, d, f, known.explain(i, from, d, rules.NO_SKILL, b.drawn_to(from)), mut lines)
+            let charms = b.m.players[mine.owner].charms
+            if charms > 0 { lines.push(("Lucky charm: the best luck, for ${if charms == 1 { "this last attack" } else { "$charms more attacks" }}", GOOD)) }
+            if u.has(rules.SPLASH) { b.foretell_omens(book, known.foresee_splash(i, from, d, b.drawn_to(from)), mut lines) }
+        }
+        .Skill(at) => {
+            let k = rules.SKILLS[u.skill]
+            lines.push((title(k.name), 0xd9b3ff))
+            b.foresee(i, from, at)
+            // The squad it is aimed at tells the most, but harm to the player's own side comes first.
+            let main: Option<u64> = if b.m.squad_at(at) is .Some(d) && d != i && b.m.sees(b.team(), d) && u.skill is rules.FIRESTORM | rules.VOLLEY | rules.DEADEYE | rules.FLURRY | rules.LEAP | rules.SHOVE { .Some(d) } else { .None }
+            let rest = [o for o in b.omens if main is .None || main != Option<u64>.Some(o.squad) && o.squad != i]
+            let own = [o for o in rest if harms(o) && b.m.team_of(o.squad) == b.team()]
+            b.foretell_omens(book, own, mut lines)
+            if main is .Some(d) {
+                let known = b.foresight()
+                let f = known.forecast(i, from, d, u.skill, b.drawn_to(from))
+                b.aimed = .Some((i, d, f))
+                b.foretell(i, d, f, known.explain(i, from, d, u.skill, b.drawn_to(from)), mut lines)
+                if b.omens.any({ o => o.squad == d && o.to is .Some(_) }) { lines.push(("It is thrown back", GOLD)) }
+            }
+            let others = [o for o in rest if !own.contains(o)]
+            b.foretell_omens(book, others, mut lines)
+            if b.omens.is_empty() { lines.push((if !b.why_idle(i).is_empty() { title(b.why_idle(i)) } else if u.skill == rules.BLOOM { "No squad there. Spores will grow" } else if b.fills.len() > 1 { "It reaches nobody you can see" } else { "It would change nothing" }, PAPER)) }
+        }
+    }
+    // The red arrow lies on the way, too, where the shot falls.
+    let way = b.planned(i, from)
+    if way.len() > 1 && !b.m.prospect(i, way.slice(1, way.len()), b.known).shots.is_empty() { lines.push((if u.size > 1 { "$SHOT_LINE, so the blow may be weaker" } else { SHOT_LINE.clone() }, BAD)) }
+    let w: i32 = 0
+    for l in lines { w = std.num.max(w, width(l.0, 20) + if l.0.starts_with(COVER_LINE) || l.0.starts_with(SHOT_LINE) { 26 } else { 0 }) }
+    let at = match target {
+        .Tile(t) => rules.Spot { x: t.x, y: t.y }
+        .Squad(d) => b.m.squads[d].at
+        .Skill(s) => s
+    }
+    // What gives the target its cover lights up, and the box keeps off it.
+    let lit = if lines.any({ l => l.0.starts_with(COVER_LINE) }) { cover_givers(b.m, from, at) } else { [] }
+    b.light_cover(c, lit)
+    let r = b.forecast_place(book, c, from, at, lit, w + 30, lines.len().to_i32() * 25 + 16)
+    let scale = Lettering.sheet().scale
+    iron(r, 13.0 * scale, 1.0)
+    for n in 0..lines.len() {
+        let shielded = lines[n].0.starts_with(COVER_LINE)
+        let shot = lines[n].0.starts_with(SHOT_LINE)
+        let y = r.y + (9.0 + n.to_f32() * 25.0) * scale
+        if shielded {
+            shield_mark(point(r.x + 25.0 * scale, y + 11.0 * scale), 10.0 * scale, if lines[n].0.ends_with("-${rules.FULL_COVER}%") { rules.FULL_COVER } else { rules.HALF_COVER }, 1.0)
+        }
+        if shot { round_sign(point(r.x + 25.0 * scale, y + 11.0 * scale), 10.0 * scale, I_ARROW, SHOT_HUE) }
+        write(lines[n].0, r.x + (if shielded || shot { 41.0 } else { 15.0 }) * scale, y, 20, rgb(lines[n].1))
+    }
+}
+
+/// The sentences of a ground's help that don't speak of cover.
+fn without_cover(help: str) -> str {
+    let kept = [if p.ends_with(".") { p.clone() } else { "$p." } for p in help.split(". ") if !p.lower().contains("cover")]
+    std.text.join(kept, " ")
+}
+
+test "the ground's help without its cover sentence" {
+    assert without_cover("Half cover. It hides squads.") == "It hides squads."
+    assert without_cover("Full cover for squads behind it.") == ""
+    assert without_cover("No cover. Quick to travel.") == "Quick to travel."
+}
+
+/// How the forecast's line about cover begins. Its shield is drawn in front of it.
+const COVER_LINE: str = "Cover -"
+/// How the line about overwatch begins, with the sign that lies on the way.
+const SHOT_LINE: str = "Shot at on the way"
+
+/// What a skill would do to a squad.
+fn Battle.omen_words(b: Battle, o: rules.Omen) -> str {
+    let q = b.m.squads[o.squad]
+    let v = b.m.stats[q.kind]
+    let out: Vec<str> = []
+    if o.hurt.1 > 0 {
+        out.push(range_text(o.hurt))
+        out.push(fall_words(falls(q, v, o.hurt.0), falls(q, v, o.hurt.1), living(q.hp, v)))
+    }
+    if o.rises { out.push("stands up") } else if o.healed.1 > 0 { out.push("heals ${range_text(o.healed)}") }
+    if o.barrier > 0 { out.push("a barrier for ${o.barrier} damage") }
+    if o.wakes { out.push("acts again") }
+    for e in EFFECTS { if o.effects & e.bit != 0 { out.push(e.name.lower()) } }
+    if out.is_empty() { out.push(if o.squad == (b.picked ?? o.squad) { "goes there" } else { "comes here" }) }
+    std.text.join(out, ", ")
+}
+
+fn Battle.omen_line(b: Battle, book: rules.Book, o: rules.Omen) -> str { "${title(book.units[b.m.squads[o.squad].kind].id)}: ${b.omen_words(o)}" }
+
+/// A line for each of these: all harm to the player's own side first, then ten more at most.
+fn Battle.foretell_omens(b: Battle, book: rules.Book, omens: Vec<rules.Omen>, mut lines: Vec<(str, u32)>) {
+    let own = [o for o in omens if harms(o) && b.m.team_of(o.squad) == b.team()]
+    for o in own { lines.push(("Your own ${b.omen_line(book, o)}", BAD)) }
+    let others = [o for o in omens if !own.contains(o)]
+    for n in 0..std.num.min(others.len(), 10) { lines.push((b.omen_line(book, others[n]), if harms(others[n]) { GOLD } else { GOOD })) }
+    if others.len() > 10 { lines.push(("and ${others.len() - 10} more", PAPER)) }
+}
+
+/// The match as the player knows it. A host has all of it here, and a forecast must not give hidden squads away.
+fn Battle.foresight(b: Battle) -> rules.Match {
+    let m = b.m.clone()
+    m.show(b.m.view_for(b.team(), b.m.board)) catch { rules.Illegal { .. } => {} }
+    m
+}
+
+/// Lines of reasons for the forecast: the strongest that fit, so the whole is read at a glance.
+fn reason_lines(why: Vec<rules.Reason>) -> Vec<str> needs { raylib.RL, Lettering } {
+    let (most, room): (u64, i32) = if Lettering.sheet().w < 1360 { (2, 400) } else { (1, 580) }
+    let out: Vec<str> = []
+    for r in why {
+        let words = "${title(r.name)}${if r.part is .Armour { ":" } else { "" }}${if r.part is .Fell { "" } else if r.percent > 0 { " +${r.percent}%" } else { " ${r.percent}%" }}"
+        let last = out.len()
+        let longer = if last == 0 { words.clone() } else { "${out[last - 1]} · $words" }
+        if last > 0 && width(longer, 20) <= room { out[last - 1] = longer } else if last < most { out.push(words) } else { break }
+    }
+    out
+}
+
+/// The damage both ways and who would fall, and why the player's own attack does that much.
+fn Battle.foretell(b: Battle, i: u64, d: u64, f: rules.Forecast, why: Vec<rules.Reason>, mut lines: Vec<(str, u32)>) needs { raylib.RL, Lettering } {
+    let (mine, foe) = (b.m.squads[i], b.m.squads[d])
+    let (u, v) = (b.m.stats[mine.kind], b.m.stats[foe.kind])
+    let cover = cover_in(why)
+    if f.hit.1 > 0 { lines.push(("Hits for ${range_text(f.hit)}: ${fall_words(falls(foe, v, f.hit.0), falls(foe, v, f.hit.1), living(foe.hp, v))}", GOLD)) }
+    // One fighter can't fall twice, and a trifle is no reason.
+    // Cover has a line and a shield of its own, whatever else there is to say.
+    if cover > 0 { lines.push(("${COVER_LINE}$cover%", COVER_HUE)) }
+    for l in move reason_lines([r.clone() for r in why if r.percent.abs() >= 5 && r.name != "cover" && !(r.part is .Fell && living(foe.hp, v) == 1)]) { lines.push((l, DIM)) }
+    if soaked(foe, f.hit.1) > 0 { lines.push(("Their shield soaks up ${range_text((soaked(foe, f.hit.0), soaked(foe, f.hit.1)))}", 0xb4dcf2)) }
+    if f.answer is .Some(a) {
+        lines.push(("${if f.answers_first { "They strike first" } else { "They strike back" }} for ${range_text(a)}: ${fall_words(falls(mine, u, a.0), falls(mine, u, a.1), living(mine.hp, u))}", BAD))
+        if soaked(mine, a.1) > 0 { lines.push(("Your shield soaks up ${range_text((soaked(mine, a.0), soaked(mine, a.1)))}", 0xb4dcf2)) }
+    } else {
+        lines.push(("They can't strike back", PAPER))
+    }
+}
+
+// ---- Dialogs ----
+
+/// The map drawn small with its story and what it will do, before the match. While the board loads this is all there is,
+/// and `share` of its pictures have come. The way on is there when all of them are.
+fn Battle.tell(mut b: Battle, room: Sheet, share: f32) needs { raylib.RL, Lettering } {
+    let board = b.m.board
+    // Whoever comes back, or watches, has read it.
+    let story = if b.telling { board.story.clone() } else { "" }
+    let coming = if b.telling { coming_to(board) } else { [] }
+    let told = !story.is_empty() || !coming.is_empty()
+    let side: i32 = 340
+    let wide: i32 = 420
+    let w = side + 72 + if told { wide + 32 } else { 0 }
+    let tall = std.num.min(side * board.h / board.w, side)
+    let words = if story.is_empty() { 0 } else { wrap(story, wide, 20).len().to_i32() * 26 }
+    let rows = [high(e.1, wide - 78, 16) + 6 for e in coming]
+    if !coming.is_empty() { words += 38 }
+    for r in rows { words += r }
+    let deep = std.num.max(tall, words)
+    let h = 242 + deep
+    let a = Area { x: (room.w - w) / 2, y: b.band + std.num.max((room.h - b.band - h) / 2, 10), w, h }
+    parchment(a)
+    let middle = a.x + w / 2
+    let (name, size) = slim(board.name, w - 80, 38, 22)
+    carve_centred(name, middle, a.y + 36, size, SEPIA)
+    // What wins here, for whoever comes back too. The mouse brings the whole rule.
+    let goal = short(b.goal_line(), w - 110, 20)
+    let long = width(goal, 20) + 32
+    icon(goal_icon(b.m.goal), middle - long / 2, a.y + 84, 24, BLOOD)
+    text(goal, middle - long / 2 + 32, a.y + 85, 20, SEPIA)
+    let (mx, my) = mouse()
+    if (Area { x: middle - long / 2 - 6, y: a.y + 80, w: long + 12, h: 32 }).has(mx, my) { b.tip = b.goal_help() }
+    let top = a.y + 130
+    chart(board, [SIDES[side_at(b.m, i, b.me)] for i in 0..board.starts.len()], Area { x: a.x + 36, y: top + (deep - tall) / 2, w: side, h: tall })
+    let x = a.x + 36 + side + 32
+    let y = top + (deep - words) / 2
+    if !story.is_empty() {
+        for l in wrap(story, wide, 20) {
+            text(l, x, y, 20, SEPIA)
+            y += 26
+        }
+    }
+    if !coming.is_empty() {
+        text("What is coming", x, y + 8, 20, BLOOD)
+        y += 38
+        for n in 0..coming.len() {
+            text("Round ${coming[n].0}", x, y, 16, BLOOD)
+            let _ = paragraph(coming[n].1, x + 78, y, wide - 78, 16, SEPIA)
+            y += rows[n]
+        }
+    }
+    let way = Area { x: middle - 130, y: a.y + h - 92, w: 260, h: 54 }
+    if share >= 1.0 {
+        if big_button(way, "Take the field", "", true, 0.0) || pressed(raylib.KEY_ENTER) { b.telling = false }
+        return
+    }
+    centred("The land comes into sight", middle, way.y + 6, 20, SEPIA)
+    fill(Area { x: way.x, y: way.y + 38, w: way.w, h: 5 }, tint(SEPIA, 60))
+    fill(Area { x: way.x, y: way.y + 38, w: (way.w.to_f32() * share).to_i32(), h: 5 }, rgb(BLOOD))
+}
+
+/// The result over the board, and the way on.
+fn Battle.finish(b: Battle, room: Sheet, line: Line) -> bool needs { raylib.RL, Lettering } {
+    let won = b.m.over && b.m.winner == .Some(b.team())
+    let result = if !b.m.over { "Ended early" } else if won { "Victory" } else if b.m.winner is .None { "Draw" } else { "Defeat" }
+    let w = room.w
+    fill(Area { x: 0, y: 0, w, h: room.h }, tint(0x08090d, 120))
+    let y = room.h / 2 - 170
+    // A banner of the player's own cloth, torn when somebody else has won.
+    let wide = std.num.min(w - 60, carved_width(result, 120) + 320)
+    let tall: i32 = 190
+    ribbon(Area { x: (w - wide) / 2, y, w: wide, h: tall }, if result == "Defeat" { .None } else { .Some(shade(b.hue(b.me), 0.62)) })
+    carve_centred(result, w / 2, y + 20, 120, if won { GOLD } else { PAPER })
+    let why = if line.lost() is .Some(cut) { cut } else { reason(b.m, b.stage.names, if line.guest.is_empty() { b.m.shares() } else { [] }, []) }
+    backed(why, w / 2, y + tall + 8, 20, PAPER)
+    // Whoever pressed Enter to end the last turn doesn't mean this.
+    let calm = b.stage.now > (b.closed ?? b.stage.now) + 1.0
+    // A guest's coins wait for the host's record.
+    big_button(Area { x: w / 2 - 170, y: y + tall + 60, w: 340, h: 62 }, if !b.reel.is_empty() { "Done" } else if b.paid { "See how it went" } else { "Waiting for the host" }, "", b.paid, 0.7) || b.paid && calm && pressed(raylib.KEY_ENTER)
+}
+
+test "the forecast counts fighters behind a shield" {
+    let u = rules.Stats { cost: 1, size: 4, health: 10, hp: 40, armour: 0, guard: rules.WARD, shield: 5, class: 0, moves: 4, gait: 0, attack: 0, damage: 5, blows: 1, near: 1, far: 1, sight: 4, traits: 0, skill: 0 }
+    let s = rules.Squad { kind: 0, owner: 0, at: rules.Spot { x: 0, y: 0 }, hp: 33, shield: 5 }
+    assert living(33, u) == 4
+    assert falls(s, u, 5) == 0
+    assert falls(s, u, 8) == 1
+    assert falls(s, u, 99) == 4
+    assert soaked(s, 3) == 3 && soaked(s, 99) == 5 && soaked(rules.Squad { barrier: 30, ..s }, 99) == 35
+    assert soaked(rules.Squad { effects: rules.SUNDERED, ..s }, 5) == 0
+    assert falls(rules.Squad { barrier: 30, ..s }, u, 38) == 1
+    assert falls(rules.Squad { effects: rules.SUNDERED, ..s }, u, 5) == 1
+    assert fall_words(4, 4, 4) == "all 4 fall" && fall_words(0, 0, 4) == "none fall" && fall_words(0, 4, 4) == "up to all 4 fall" && fall_words(0, 1, 4) == "up to 1 of 4 falls"
+    assert fall_words(1, 3, 4) == "1 to 3 of 4 fall" && fall_words(1, 1, 4) == "1 of 4 falls" && fall_words(0, 1, 1) == "it may fall" && fall_words(1, 1, 1) == "it falls"
+}
+
+test "a base under siege counts down" {
+    provide { std.sys.Host } {
+        let book = rules.Book { units: rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?, matchups: rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Base, armies: [[0], [0]], teams: [0, 1], seed: 1 })
+        let b = Battle.new(m, 0, ["A", "B"], mut std.rand.seeded(1))
+        let mine = b.m.players[0].start
+        assert b.falling(mine) is .None
+        let foe = b.m.squads.find_index({ s => s.owner == 1 }) ?? 0
+        b.m.squads[foe].at = b.m.board.starts[mine].base
+        b.m.set_at(b.m.squads[foe].at, foe.to_i32())
+        assert b.falling(mine) == .Some(2)
+        b.m.squads[foe].held = 1
+        assert b.falling(mine) == .Some(1) && base_warning(1, .Base) == "An enemy holds your base. It falls in 1 round!"
+        b.m.squads[foe].held = 2
+        // The banner warns only one round ahead.
+        b.m.board.happenings.push(rules.Happening { round: b.m.round + 1, x: 0, y: 0, w: 1, h: 1, tile: rules.Tile { ground: .Stumps }, text: "The wood burns." })
+        // A base that is about to fall comes before it, and presses more the nearer it is.
+        assert b.opening_warning() is .Some(w) && w.0 == "THIS ROUND" && w.1 == base_warning(0, .Base) && w.2 == I_FLAG
+        assert urgency("THIS ROUND") > urgency(when(1)) && urgency(when(1)) > urgency(when(2))
+        b.m.squads[foe].held = 1
+        assert b.opening_warning() is .Some(w) && w.0 == "NEXT ROUND" && w.2 == I_FLAG
+        b.m.squads[foe].hp = 0
+        b.m.set_at(b.m.squads[foe].at, -1)
+        assert b.opening_warning() is .Some(w) && w.1 == "The wood burns." && w.2 == I_FLAME
+        b.m.board.happenings[0].round += 1
+        assert b.opening_warning() is .None
+        b.m.squads[foe].hp = 9
+        b.m.set_at(b.m.squads[foe].at, foe.to_i32())
+        b.m.squads[foe].held = 2
+        assert b.falling(mine) == .Some(0) && base_warning(0, .Siege) == "An enemy holds the keep. It falls when this round ends!" && b.standing(0) == "base falls after this round" && b.standing_short(0) == "base falls"
+    }
+}
+
+test "a rout says when it is nearly decided, and for whom" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let army: Vec<u64> = [0, 1, 2]
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [army.clone(), army.clone(), army.clone()], teams: [0, 1, 2], seed: 4 })
+        let b = Battle.new(m, 0, ["Ada", "Ben", "Cid"], mut std.rand.seeded(1))
+        b.placing = false
+        assert b.m.hunts() && b.rout_warning() is .None
+        let goal = b.m.rout_goal()
+        b.m.score[2] = goal - 1
+        assert b.rout_warning() == .Some(("ALMOST LOST", "Cid wins with 1 more damage."))
+        // Whoever is level with them is no farther.
+        b.m.score[0] = goal - 1
+        assert b.rout_warning() == .Some(("ALMOST WON", "Deal 1 more damage and you win."))
+        b.m.score = [goal / 2, 0, 0]
+        assert b.rout_warning() is .None
+        // Two sides: only the own army is told, the other is hidden in the fog.
+        let two = Battle.new(rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [army.clone(), army.clone()], teams: [0, 1], seed: 4 }), 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        two.placing = false
+        for q in mut two.m.squads { if q.owner == 1 { q.hp = 1 } }
+        assert two.rout_warning() is .None
+        for q in mut two.m.squads { if q.owner == 0 { q.hp = q.hp / 4 } }
+        assert two.rout_warning() is .Some(w) && w.0 == "ALMOST LOST" && urgency(w.0) == 1
+    }
+}
+
+test "a siege says when the keep is about to fall and when time runs out" {
+    provide { std.sys.Host } {
+        let (_, m) = skirmish("................\n................", [("footmen", 0, ground_at(0, 1)), ("footmen", 1, ground_at(14, 0))])?
+        m.goal = .Siege
+        let (mine, theirs): (u64, u64) = if m.defends(0) { (1, 0) } else { (0, 1) }
+        let say: fn(rules.Match, u64) -> Option<(str, str)> = { m, me => Battle { placing: false, ..Battle.new(m.clone(), me, ["Ada", "Ben"], mut std.rand.seeded(1)) }.siege_warning() }
+        assert m.defends(theirs) && !m.defends(mine)
+        m.round = m.last_round() - 2
+        assert say(m, mine) is .None && say(m, theirs) is .None
+        m.round += 1
+        assert say(m, mine) is .Some(w) && w.0 == "NEXT ROUND" && w.1.contains("before it begins")
+        assert say(m, theirs) is .Some(v) && v.0 == "NEXT ROUND"
+        m.round += 1
+        assert say(m, mine) is .Some(w) && w.0 == "THIS ROUND" && say(m, theirs) is .Some(v) && v.0 == "ALMOST WON"
+        // An attacker on the keep, in the round before and in the one that decides it.
+        m.round = 3
+        let i = m.squads.find_index({ q => q.owner == mine }) ?? 9
+        m.set_at(m.squads[i].at, -1)
+        m.squads[i].at = m.keep()
+        m.set_at(m.keep(), i.to_i32())
+        m.relook(0)
+        m.relook(1)
+        assert say(m, mine) is .None && say(m, theirs) is .None
+        m.squads[i].held = m.hold_goal()
+        // The defender has the sign of a base that falls, and no second one.
+        assert say(m, mine) is .Some(w) && w.0 == "ALMOST WON" && w.1.contains("Hold the keep") && say(m, theirs) is .None
+        let b = Battle { placing: false, ..Battle.new(m.clone(), theirs, ["Ada", "Ben"], mut std.rand.seeded(1)) }
+        assert b.opening_warning() is .Some(w) && w.0 == "THIS ROUND" && w.1 == base_warning(0, .Siege)
+    }
+}
+
+test "shrines say when they decide the match, for whom, and nothing of a squad that nobody sees" {
+    provide { std.sys.Host } {
+        // Shrines at 2, 8 and 14.
+        let (_, m) = skirmish("..S.....S.....S.\n................", [("footmen", 0, ground_at(0, 1)), ("night-archers", 1, ground_at(14, 0))])?
+        m.goal = .Shrines
+        let say: fn(rules.Match, u64) -> Option<(str, str)> = { m, me => Battle { placing: false, ..Battle.new(m.clone(), me, ["Ada", "Ben"], mut std.rand.seeded(1)) }.shrine_warning() }
+        assert m.shrines.len() == 3 && say(m, 0) is .None
+        // Ben holds one and needs two more rounds, then one.
+        m.shrines[2].team = .Some(1)
+        m.score = [0, 2]
+        assert say(m, 0) is .None
+        m.score = [0, 3]
+        assert say(m, 0) == .Some(("NEXT ROUND", "Ben wins when the next round ends. Take their shrines!"))
+        assert say(m, 1) == .Some(("ALMOST WON", "Keep your shrines until the next round ends and you win."))
+        m.score = [0, 4]
+        assert say(m, 0) is .Some(w) && w.0 == "THIS ROUND" && urgency(w.0) == 2 && w.1.contains("when this round ends")
+        // One each: nobody scores. A squad that only now stands on one counts from the next round on.
+        m.shrines[0].team = .Some(0)
+        assert say(m, 0) is .None
+        m.shrines[0].team = .None
+        m.shrines[2].team = .None
+        assert say(m, 1) is .Some(w) && w.1.contains("until the next round")
+        // Ada's shrine with an enemy on it: she is warned if she sees them, and told nothing if she doesn't.
+        let foe = m.squad_at(ground_at(14, 0)) ?? 9
+        m.shrines[2].team = .Some(0)
+        m.score = [4, 0]
+        for seen in [true, false] {
+            m.squads[foe].hunted = if seen { 1 } else { 0 }
+            assert m.sees(0, foe) == seen && (say(m, 0) is .None) == seen
+        }
+        // The last round goes by the score, and a level one by the armies.
+        m.shrines = [rules.Shrine { team: .None, ..s } for s in m.shrines]
+        m.set_at(m.squads[foe].at, -1)
+        m.squads[foe].at = ground_at(13, 1)
+        m.set_at(ground_at(13, 1), foe.to_i32())
+        m.score = [1, 0]
+        m.round = m.last_round() - 2
+        assert say(m, 0) is .None
+        m.round += 1
+        assert say(m, 0) is .Some(w) && w.0 == "ALMOST WON" && say(m, 1) is .Some(v) && v.0 == "NEXT ROUND" && v.1.contains("Ada wins")
+        m.score = [1, 1]
+        m.round += 1
+        assert say(m, 0) is .Some(w) && w.0 == "THIS ROUND" && w.1.contains("level")
+    }
+}
+
+test "an enemy out of range is weighed from the nearest tile that has a shot" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        // The third lesson: archers, and goblin bows five tiles away.
+        let b = lesson_battle(book, 2)?
+        let foe = b.m.squads[1].at
+        assert b.approach(.Some(foe)) is .None
+        b.pick(book, 0)
+        assert b.target_at(0, foe) is .None && b.approach(.Some(foe)) is .Some((0, .Squad(1), at)) && at == rules.Spot { x: 2, y: 6 }
+        // Not once a tile is chosen, and not when the attack is spent.
+        b.to = .Some(rules.Spot { x: 1, y: 7 })
+        assert b.approach(.Some(foe)) is .None
+        b.to = .None
+        b.m.squads[0].struck = true
+        assert b.approach(.Some(foe)) is .None
+    }
+}

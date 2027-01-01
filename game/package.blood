@@ -1,0 +1,7 @@
+Package {
+    name: "game"
+    version: "1.0.0"
+    entry: "game.main"
+    deps: [Dep { name: "rules" }, Dep { name: "online", caps: [.Fs] }, Dep { name: "raylib", allow_ffi: true }]
+    windows: Windows { icon: "blood.ico", product: "OathBlood", description: "OathBlood" }
+}

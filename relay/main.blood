@@ -1,0 +1,160 @@
+namespace relay
+
+/// Asks the system who calls. In here, because only a whole program may do that.
+layer Callers.System: online.Callers needs { std.os.Libc } {
+    fn address(socket: std.os.Fd) -> u32 { std.os.peer_addr(socket) catch { std.os.Errno { .. } => 0u32 } }
+    // Windows has no such setting, and a Mac may turn it down for a door.
+    fn narrow(door: i32) -> () { if std.os.target() is .Linux | .MacOs { let _ = try std.os.Libc.setsockopt(door, std.os.IPPROTO_TCP, TCP_MAXSEG, std.os.SockOpt { value: NARROW }, 4) } }
+}
+
+/// The largest packet's load. With what goes around it, also through a translator, it stays under 1280 bytes, which
+/// every network carries.
+const NARROW: i32 = 1200
+const TCP_MAXSEG: i32 = 2
+
+bundle System = { std.sys.Fs, std.sys.Net, std.sys.Env, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, online.Callers }
+
+/// The owner reads why a caller didn't get in, for this many callers a minute. A flood becomes one line.
+const MINUTE: u64 = 60_000_000_000
+const MOST_REFUSED: u64 = 20
+
+const HELP: str = "The server of the game OathBlood: friends in different homes play through it.
+
+Start it without anything to use the settings in its file. Each can be given for one start:
+  --reach home|open|tunnel   who can reach it: the home network, everyone, or a tunnel on this computer
+  --address NAME             the address friends elsewhere use
+  --port NUMBER              47400 unless you choose another
+  --idle-stop MINUTES        stop when nobody has played for so long; 0 stays on
+  --folder FOLDER            where the settings and the match logs are
+
+SERVER.md explains it step by step."
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln(text) }
+
+/// Passes messages between hosts and guests until its owner stops it.
+pub fn main() -> u8 needs { std.os.Libc } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        if args.find_index({ a => a == "--help" || a == "-h" }) is .Some(_) {
+            say(HELP)
+            return 0
+        }
+        let why = try { provide { Callers.System } { run(args)? }; "" } catch {
+            Trouble { why } => why
+            online.NoGate { why } => "The server can't start: $why."
+            std.sys.IoError { path, .. } => "The server can't use $path."
+            std.os.Errno { .. } => "This computer has no random numbers to offer."
+        }
+        if why.is_empty() { return 0 }
+        say(why)
+        if std.os.target() is .Windows && std.sys.Stdio.is_tty(0) {
+            // Started with a double click, the window would be gone before anyone has read it.
+            say("Press Enter to close this window.")
+            let _ = try std.sys.Stdio.read_in(mut std.bytes.Bytes.new())
+        }
+        1
+    }
+}
+
+fn run(args: Vec<str>) needs { System } fails { Trouble, online.NoGate, std.sys.IoError, std.os.Errno } {
+    let rest = args.clone()
+    let folder = std.sys.Env.var_non_empty("STATE_DIRECTORY") ?? "${std.sys.state_dir() ?? "."}/blood-server"
+    if rest.find_index({ a => a == "--folder" }) is .Some(i) && i + 1 < rest.len() {
+        folder = rest[i + 1].clone()
+        rest = [rest[n].clone() for n in 0..rest.len() if n != i && n != i + 1]
+    }
+    let s = load(folder)?
+    if s.take(rest) is .Some(why) { fail Trouble { why } }
+    let now = std.sys.Clock.now()
+    let taken = "Port ${s.port} is taken. Is the server running already?"
+    if s.reach is .Tunnel {
+        let r = online.Relay.open(s.port, folder, s.password, now) catch { std.sys.IoError { .. } => fail Trouble { why: taken } }
+        s.welcome("", folder)
+        let watch = Watch { stop: std.sys.Signals.open([.Int, .Term])? }
+        while watch.goes_on(mut r, s) { r.pump(std.sys.Clock.now()) }
+        r.close()
+        return watch.end()
+    }
+    let g = online.Gate.open(std.sys.SocketAddr.unspecified(s.port), s.key, s.reach is .Open, now) catch {
+        std.sys.IoError { .. } => fail Trouble { why: taken }
+        online.NoGate { why } => fail online.NoGate { why }
+    }
+    defer g.close()
+    let r = online.Relay.new(folder, s.password, now)
+    s.welcome(g.mark, folder)
+    let watch = Watch { stop: std.sys.Signals.open([.Int, .Term])? }
+    while watch.goes_on(mut r, s) {
+        g.pump(mut r, std.sys.Clock.now())
+        r.pump(std.sys.Clock.now())
+        g.pump(mut r, std.sys.Clock.now())
+    }
+    r.close()
+    watch.end()
+}
+
+/// Waits for Ctrl+C and tells the owner what happens.
+linear struct Watch {
+    stop: std.sys.SignalWatcher
+    /// How many callers were refused in the minute that began at `since`.
+    refused: u64 = 0
+    since: u64 = 0
+}
+
+/// Shows the news. False once the server should stop.
+fn Watch.goes_on(mut w: Watch, mut r: online.Relay, s: Settings) -> bool needs { std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    // shortcut: looks 50 times a second. Wait with `std.sys.Poll` if many matches run at once.
+    std.sys.Clock.sleep(std.time.millis(20))
+    let now = std.sys.Clock.now()
+    if now > w.since + MINUTE {
+        if w.refused > MOST_REFUSED { note("${online.REFUSED_NEWS}: ${w.refused - MOST_REFUSED} more in the last minute") }
+        w.refused = 0
+        w.since = now
+    }
+    for n in std.mem.take(mut r.news) {
+        if n.starts_with(online.REFUSED_NEWS) { w.refused += 1 }
+        if w.refused <= MOST_REFUSED || !n.starts_with(online.REFUSED_NEWS) { note(n) }
+    }
+    if s.idle_stop > 0 && r.idle(now, s.idle_stop) {
+        note("nobody has played for ${s.idle_stop} minutes, so the server stops")
+        return false
+    }
+    !((try std.sys.Signals.try_recv(w.stop)) is .Ok(.Some(_)))
+}
+
+fn Watch.end(move w: Watch) needs { std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    let Watch { stop, .. } = move w
+    let _ = try stop.close()
+    note("the server has stopped. Matches go on if it is back in three minutes")
+}
+
+/// Says something with the time in front.
+fn note(what: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let t = std.sys.Clock.wall()
+    say("${std.time.format_civil(std.time.local(t) catch { std.sys.IoError { .. } => std.time.utc(t) }, "%H:%M")}  $what")
+}
+
+/// What the owner sees first: the line for friends, and what is still missing for those elsewhere.
+fn Settings.welcome(s: Settings, mark: str, folder: str) needs { std.sys.Net, std.sys.Stdio } {
+    let file = "$folder/$FILE"
+    let near = online.my_addresses()
+    let place = if !s.address.is_empty() { s.address.clone() } else if s.reach is .Tunnel || near.is_empty() { "" } else { near[0].text() }
+    // A server that faces the internet itself has no other address.
+    let outside = !s.address.is_empty() || !near.is_empty() && !online.at_home(near[0].bits())
+    say("The OathBlood server is running, for ${online.VERSION}. Ctrl+C stops it.\n")
+    if s.reach is .Tunnel && place.is_empty() || s.reach is .Open && !outside {
+        say("What is the address your friends use? Write it behind \"address\" in the\nsettings and start the server again.\n")
+    } else if !std.sys.Stdio.is_tty(2) {
+        // Whoever keeps what the server says shouldn't keep the password with it.
+        say("The password for hosts is in the settings.\n")
+    } else {
+        let port = if s.port == online.GATE_PORT || mark.is_empty() || place.contains(":") { "" } else { ":${s.port}" }
+        say("This line is for whoever hosts matches: you, and friends who may open rooms\nhere. A host pastes it in the game under Play, Friends, Server. Friends who\nonly join need no line: the host sends them an invite from the room.\n")
+        say("    $place$port${if mark.is_empty() { "" } else { "/$mark" }} ${s.password}\n")
+    }
+    match s.reach {
+        .Home => say("It only answers computers in your home network so far. For friends elsewhere\nthere are two ways, which SERVER.md explains step by step:\n  1. Tailscale Funnel, free and without touching your router:\n     \"reach tunnel\" in the settings.\n  2. A port that your router passes on to this computer:\n     \"reach open\" in the settings.\n")
+        .Open => say("It answers everyone who reaches port ${s.port}, and lets in whoever has the\npassword. Your router has to pass TCP port ${s.port} on to this computer, and its\nfirewall has to allow the server.\n")
+        .Tunnel => say("It only answers a tunnel on this computer, on port ${s.port}. For Tailscale\nFunnel, run this once:\n  tailscale funnel --bg --tls-terminated-tcp=443 tcp://127.0.0.1:${s.port}\n")
+    }
+    say("The settings: $file\nThe match logs, kept for 15 days: $folder\n")
+}

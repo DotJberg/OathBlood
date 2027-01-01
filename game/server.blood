@@ -1,0 +1,222 @@
+namespace game
+
+// The server that friends in different homes meet on. Its owner gives them one line, "address password", which is
+// kept beside the settings just like that. No server comes with the game.
+
+const LONGEST_LINE: u64 = 200
+
+/// What is being typed into the dialog.
+pub struct ServerForm {
+    place: str = ""
+    word: str = ""
+    /// The password is being typed, not the address.
+    second: bool = false
+    /// The password can be read.
+    clear: bool = false
+}
+
+fn server_path() -> Option<str> needs { std.sys.Env } {
+    let path = save_path()?
+    .Some("${folder_of(path)}/server.txt")
+}
+
+/// The room this player hosts, to open it again after the game was closed: a line with its code and key on the server,
+/// so the same invite works, and a line with its settings.
+/// Whoever has this file can take the room, so it lies beside the server's line and is kept like it.
+fn room_path() -> Option<str> needs { std.sys.Env } { .Some("${folder_of(save_path()?)}/room.txt") }
+
+fn first_line(room: str) -> str { let l = room.lines(); if l.is_empty() { "" } else { l[0].clone() } }
+fn second_line(room: str) -> str { let l = room.lines(); if l.len() > 1 { l[1].clone() } else { "" } }
+
+fn load_room() -> str needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.read_text(room_path() ?? return "") catch { std.sys.IoError { .. } | std.Malformed { .. } => "" }
+}
+
+/// Keeps the room, or forgets it if it is empty. A room that can't be kept is only a new invite next time.
+fn store_room(kept: str) needs { std.sys.Env, std.sys.Fs } {
+    let path = room_path() ?? return
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        online.keep_secret(path, kept)?
+    } catch { std.sys.IoError { .. } => {} }
+}
+
+/// The line that was kept, or nothing without a server.
+fn load_server() -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = server_path() ?? return ""
+    let f = ServerForm { place: std.sys.Fs.read_text(path) catch { std.sys.IoError { .. } | std.Malformed { .. } => return "" } }
+    f.split()
+    if f.problem().is_empty() { f.line() } else { "" }
+}
+
+/// Keeps the line, or forgets it if it is empty. Returns what went wrong, if anything did.
+fn store_server(line: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    let path = server_path() ?? return "There is no place to save on this computer."
+    try {
+        std.sys.Fs.make_dir_all(folder_of(path))?
+        online.keep_secret(path, line)?
+        ""
+    } catch { std.sys.IoError { .. } => "The server wasn't saved: can't write $path" }
+}
+
+/// Fills both fields when the whole line stands in one of them.
+fn ServerForm.split(mut f: ServerForm) {
+    let whole = "${(if f.second { f.word } else { f.place }).trim()}"
+    let at = whole.find(" ") ?? return
+    f.place = "${whole[..at]}"
+    f.word = "${whole[at..].trim()}"
+    f.second = true
+}
+
+fn ServerForm.line(f: ServerForm) -> str { "${"${f.place.trim()} ${f.word.trim()}".trim()}" }
+
+/// Why this can't be a server, or nothing. No server at all is fine.
+fn ServerForm.problem(f: ServerForm) -> str {
+    if f.line().is_empty() { return "" }
+    if online.address_problem(f.place.trim()) is .Some(why) { return why }
+    if f.word.trim().is_empty() { "The password is missing." } else { "" }
+}
+
+/// The server's name for the screen, without the letters of its key.
+fn server_name(line: str) -> str {
+    let place = line[..line.find(" ") ?? line.len()]
+    "${place[..place.find("/") ?? place.len()]}"
+}
+
+/// Says whether there is a server, with a button to set one.
+fn App.server_row(mut a: App, at: Area) needs { raylib.RL, Lettering } {
+    let none = a.relay.is_empty()
+    well(at)
+    icon(I_LINK, at.x + 12, at.y + (at.h - 24) / 2, 24, if none { ASLEEP } else { GOLD })
+    text("Server", at.x + 44, at.y + 10, 20, DIM)
+    text(if none { "none" } else { short(server_name(a.relay), at.w - 202, 20) }, at.x + 104, at.y + 10, 20, if none { ASLEEP } else { PAPER })
+    if button(Area { x: at.x + at.w - 90, y: at.y + 4, w: 86, h: at.h - 8 }, if none { "Set" } else { "Change" }, false, true) { a.open_server() }
+}
+
+fn App.open_server(mut a: App) {
+    a.form = ServerForm {}
+    // Whoever changes it in the room pastes the whole line again, so it isn't on the screen there.
+    if a.line.alone() { a.form.place = a.relay.clone() }
+    a.form.split()
+    a.form.second = false
+    a.popup = .Server
+    a.slip = Slip {}
+}
+
+/// Takes the line, in an open room too. Without a server the room needs the home network.
+fn App.use_server(mut a: App, line: str) needs { std.sys.Env, std.sys.Fs, std.sys.Net } {
+    a.relay = line.clone()
+    a.notice = store_server(line)
+    for t in mut a.line.table {
+        t.use_relay(line)
+        if line.is_empty() { t.open_at_home() catch { std.sys.IoError { .. } => a.notice = DEAF.clone() } }
+    }
+}
+
+fn App.ask_server(mut a: App) -> bool needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs, std.sys.Net } {
+    curtain()
+    // In a room friends may be watching this screen, so neither part can be read there.
+    let secret = !a.line.alone()
+    let room = Lettering.sheet()
+    let at = Area { x: room.w / 2 - 330, y: room.h / 2 - 215, w: 660, h: 430 }
+    panel(at)
+    let (x, w) = (at.x + 34, at.w - 68)
+    carve("Server", x, at.y + 22, 38, PAPER)
+    let _ = paragraph("Friends in different homes meet on a server that one of you runs. Its owner sends you a line with address and password. Copy it, then click Paste.", x, at.y + 70, w, 20, DIM)
+    if raylib.RL.IsKeyPressed(raylib.KEY_TAB) { a.form.second = !a.form.second }
+    let paste = icon_button(Area { x: x + w - 108, y: at.y + 150, w: 108, h: 46 }, I_COPY, "Paste", false, true)
+    let line = if paste { clipboard() } else { pasted() }
+    if paste && !line.contains(" ") { a.slip.say(if line.is_empty() { "Nothing to paste. Copy the line first." } else { "That isn't the line: it has an address, a space and a password." }) }
+    if line.contains(" ") {
+        // The whole line takes the place of whatever was there.
+        a.form.place = line
+        a.form.second = false
+    } else if a.form.second { a.slip.typed(mut a.form.word, LONGEST_LINE, false) } else { a.slip.typed(mut a.form.place, LONGEST_LINE, false) }
+    a.form.split()
+    let first = Area { x, y: at.y + 150, w: w - 118, h: 46 }
+    let second = Area { y: at.y + 230, ..first }
+    text("Address", x, at.y + 130, 16, DIM)
+    text(a.slip.words(), x + 80, at.y + if a.form.second { 210 } else { 130 }, 16, BAD)
+    if entry(if a.form.second { first } else { a.slip.shaken(first) }, a.form.place, !a.form.second, secret) { a.form.second = false }
+    text("Password", x, at.y + 210, 16, DIM)
+    if entry(if a.form.second { a.slip.shaken(second) } else { second }, a.form.word, a.form.second, secret || !a.form.clear) { a.form.second = true }
+    if !secret && icon_button(Area { x: x + w - 108, y: at.y + 230, w: 108, h: 46 }, I_EYE, if a.form.clear { "Hide" } else { "Show" }, a.form.clear, true) { a.form.clear = !a.form.clear }
+    let line = a.form.line()
+    let why = a.form.problem()
+    let ready = why.is_empty() && !(line.is_empty() && a.relay.is_empty())
+    let _ = paragraph(if line.is_empty() { "Without a server you can play with friends in your home network." } else if ready { "Both are filled in. Click Save." } else { why }, x, at.y + 288, w, 20, if why.is_empty() { DIM } else { GOLD })
+    let y = at.y + at.h - 78
+    if !line.is_empty() && button(Area { x, y, w: 150, h: 52 }, "Clear", false, true) { a.form = ServerForm {} }
+    let enter = pressed(raylib.KEY_ENTER)
+    if enter && !why.is_empty() { a.form.second = true }
+    if big_button(Area { x: x + w - 330, y, w: 160, h: 52 }, "Save", "", ready, 0.0) || enter && ready {
+        a.use_server(line)
+        a.form = ServerForm {}
+        return true
+    }
+    button(Area { x: x + w - 160, y, w: 160, h: 52 }, "Cancel", false, true)
+}
+
+/// One of several text fields. Shows the end of what doesn't fit, and only dots for a secret. True when it was clicked.
+fn entry(a: Area, content: str, used: bool, secret: bool) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = touched(a)
+    well(a)
+    outline(a, 2, rgb(if used { GOLD } else if over { PAPER } else { 0x2a241e }))
+    let bar = if used && raylib.RL.GetTime().to_i64() % 2 == 0 { "|" } else { "" }
+    let (x, y) = (a.x + 14, a.y + (a.h - 20) / 2)
+    if secret {
+        let dots = std.num.min(content.len().to_i32(), (a.w - 36) / 13)
+        for i in 0..dots {
+            let p = place(Area { x: x + i * 13, y: y + 6, w: 8, h: 8 })
+            blob(point(p.x + p.width / 2.0, p.y + p.height / 2.0), p.width / 2.0, p.height / 2.0, rgb(PAPER))
+        }
+        text(bar, x + dots * 13, y, 20, PAPER)
+        return hit
+    }
+    let from: u64 = 0
+    while from < content.len() && (!content.is_char_boundary(from) || width(content[from..], 20) > a.w - 36) { from += 1 }
+    text("${content[from..]}$bar", x, y, 20, PAPER)
+    hit
+}
+
+test "one line fills address and password, from either field" {
+    let line = "203.0.113.5/ABCDEFGHJKLMNPQRSTUVWXYZ my-own-password"
+    for second in [false, true] {
+        let f = ServerForm { place: if second { "old" } else { " $line " }, word: if second { line.clone() } else { "" }, second }
+        f.split()
+        assert f.line() == line && f.problem().is_empty() && f.word == "my-own-password"
+    }
+    assert ServerForm {}.problem().is_empty() && (ServerForm { place: "a.example" }).problem().contains("password")
+    assert (ServerForm { place: "203.0.113.5", word: "x" }).problem().contains("end of the server's address")
+    assert server_name(line) == "203.0.113.5" && server_name("") == ""
+}
+
+test "a server set in the room is called at once, and is on no screen there" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("server")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            assert a.relay.is_empty() && a.open_table(true) && a.line.table[0].at_home()
+            a.open_server()
+            a.use_server("a.example some-word")
+            // Friends at home can still come in with the code they have.
+            assert load_server() == a.relay && a.line.table[0].relay == a.relay && a.line.table[0].at_home() && a.line.table[0].code.is_empty()
+            a.open_server()
+            assert a.form.line().is_empty()
+            a.use_server("")
+            assert load_server().is_empty() && a.line.table[0].relay.is_empty() && a.line.table[0].at_home()
+            a.line.hang_up()
+            a.relay = "a.example some-word"
+            a.open_server()
+            assert a.form.line() == a.relay
+        }
+    }
+}
+
+test "without a file there is no server, and nothing in the game's data names one" {
+    provide { std.sys.Host } {
+        assert !std.sys.Fs.exists("data/relay.txt")?
+        let a = load()?
+        assert a.relay == load_server()
+    }
+}

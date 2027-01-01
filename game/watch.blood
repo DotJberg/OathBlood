@@ -1,0 +1,250 @@
+namespace game
+
+// Watching a finished match again. The same orders from the same start lead to the same match, so nothing else is kept.
+
+/// What it takes to play a match again.
+@derive(std.Json)
+pub struct Tape {
+    /// Only the same rules and units lead to the same match.
+    version: str
+    board: rules.Board
+    setup: rules.Setup
+    orders: Vec<rules.Order>
+}
+
+/// A tape while it runs, and how the viewer wants it.
+struct Reel {
+    orders: Vec<rules.Order>
+    /// The match before its first turn.
+    start: rules.Match
+    /// How many orders had been given when each turn began.
+    turns: Vec<u64>
+    /// Whose turn it was, and in which round.
+    whose: Vec<(u64, i32)>
+    held: bool = false
+    /// With the fog the player had.
+    fogged: bool = false
+    pace: u64 = 0
+    /// Only what happened since the player's last turn. It has no orders, because a guest doesn't know them.
+    brief: bool = false
+    frames: Vec<rules.Match> = []
+}
+
+const PACES: [f32; 3] = [1.2, 2.4, 6.0]
+/// The time to read whose turn begins.
+const TURN_PAUSE: f32 = 1.0
+
+/// The match of this line so far. A guest has none before the host has shared the record.
+fn Line.tape(l: Line, m: rules.Match, book: rules.Book) -> Option<Tape> {
+    for t in l.table { return .Some(tape_of(t.game, t.record(m), book)) }
+    for g in l.guest {
+        if g.record is .Some(r) && g.game is .Some(game) { return .Some(tape_of(game, r, book)) }
+    }
+    .None
+}
+
+fn tape_of(game: online.Game, r: online.Record, book: rules.Book) -> Tape {
+    let (setup, _) = online.deal(game, book, r.picks, online.seed_of(r.secret, r.salts))
+    Tape { version: online.fingerprint(book), board: game.board.clone(), setup, orders: r.orders.clone() }
+}
+
+/// Puts the tape in: the battle stands at its first turn, seen by player `me`.
+fn Tape.open(t: Tape, book: rules.Book, me: u64, names: Vec<str>, mut rng: std.rand.Rng) -> Battle fails { rules.Illegal } {
+    let players = t.setup.armies.len()
+    if players > t.board.sides(t.setup.goal) || t.setup.teams.len() != players || names.len() != players || me >= players || !t.board.sound() || t.setup.armies.find_index({ a => a.find_index({ u => u >= book.units.len() }) is .Some(_) }) is .Some(_) { fail rules.Illegal { why: "its players don't fit the map" } }
+    let m = rules.Match.new(t.board, book, t.setup)
+    while m.orders.len() < t.orders.len() && t.orders[m.orders.len()] is .Place { .. } { m.follow(t.orders[m.orders.len()])? }
+    m.events.clear()
+    let start = m.clone()
+    let turns: Vec<u64> = [m.orders.len()]
+    let whose: Vec<(u64, i32)> = [(m.turn, m.round)]
+    while m.orders.len() < t.orders.len() {
+        if m.over { fail rules.Illegal { why: "it goes on after the end" } }
+        let was = (m.turn, m.round)
+        m.follow(t.orders[m.orders.len()])?
+        m.events.clear()
+        if (m.turn, m.round) != was && !m.over {
+            turns.push(m.orders.len())
+            whose.push((m.turn, m.round))
+        }
+    }
+    let b = Battle.new(start.clone(), me, names.clone(), mut rng)
+    b.placing = false
+    b.telling = false
+    b.paid = true
+    b.reel.push(Reel { orders: t.orders.clone(), start, turns, whose })
+    b
+}
+
+/// Who looks at the board: the player's team, or someone who sees everything.
+fn Battle.eyes(b: Battle) -> u64 { if b.reel.is_empty() || b.reel[0].fogged { b.team() } else { rules.EVERYONE } }
+
+/// Gives the next order from the tape, once the last one and a new turn have been shown.
+fn Battle.unwind(mut b: Battle, book: rules.Book) {
+    let n = b.m.orders.len()
+    let news = b.announced != .Some(b.m.goes) || b.stage.now - b.banner < TURN_PAUSE
+    if b.reel[0].brief {
+        if b.reel[0].held || news || !b.stage.ready() { return }
+        b.m = b.reel[0].frames.remove(0) ?? return
+        let _ = b.show(book)
+        return
+    }
+    if b.reel[0].held || n >= b.reel[0].orders.len() || news || !b.stage.ready() { return }
+    b.m.follow(b.reel[0].orders[n]) catch { rules.Illegal { why } => {
+        b.reel[0].orders.truncate(n)
+        b.say("The match can't be shown any further: $why.")
+    } }
+    let _ = b.show(book)
+}
+
+/// Where the first squad stands that does something, in a match that is shown again.
+fn Battle.first_deed(b: Battle) -> Option<rules.Spot> {
+    if b.reel.is_empty() { return .None }
+    for o in b.reel[0].orders[b.m.orders.len()..] { if o is .Act { squad, .. } { return .Some(b.m.squads[squad].at) } }
+    .None
+}
+
+/// Shows the match after so many orders, without what led there.
+fn Battle.jump(mut b: Battle, to: u64) {
+    if to < b.m.orders.len() { b.m = b.reel[0].start.clone() }
+    while b.m.orders.len() < to { b.m.follow(b.reel[0].orders[b.m.orders.len()]) catch { rules.Illegal { .. } => break } }
+    b.m.events.clear()
+    b.drop_choice()
+    let now = b.stage.now
+    b.stage = Stage.new(b.m, b.stage.names.clone())
+    b.stage.now = now
+    b.announced = .None
+    b.told_round = 0
+    b.closed = .None
+}
+
+/// The turn that is shown, counted from 0.
+fn Battle.reel_turn(b: Battle) -> u64 {
+    let n = b.m.orders.len()
+    [t for t in b.reel[0].turns if t <= n].len() - 1
+}
+
+/// The controls of a tape, in place of the player's orders.
+fn Battle.reel_buttons(mut b: Battle, x: i32, y: i32) needs { raylib.RL, Lettering } {
+    let w = ORDERS_W
+    let (n, all) = (b.m.orders.len(), std.num.max(b.reel[0].orders.len(), 1))
+    let turns = b.reel[0].turns.clone()
+    let turn = b.reel_turn()
+    // A bar with the whole match. A click goes there.
+    let bar = Area { x, y: y - 8, w, h: 20 }
+    fill(bar, rgb(INK))
+    let whose = b.reel[0].whose.clone()
+    let (mx, my) = mouse()
+    // Each turn in the colour of its player, pale until it was shown. A light line begins each round.
+    for t in 0..turns.len() {
+        let from = x + w * turns[t].to_i32() / all.to_i32()
+        let to = x + w * (if t + 1 < turns.len() { turns[t + 1] } else { all }).to_i32() / all.to_i32()
+        let part = Area { x: from, w: to - from, ..bar }
+        fill(part, rgb(shade(b.hue(whose[t].0), if t <= turn { 1.1 } else { 0.7 })))
+        if t > 0 && whose[t].1 != whose[t - 1].1 { fill(Area { w: 2, ..part }, rgb(PAPER)) }
+        if part.has(mx, my) { b.tip = "Round ${whose[t].1}: ${b.stage.names[whose[t].0]}" }
+    }
+    for t in 1..turns.len() {
+        if whose[t].1 % 5 != 0 || whose[t].1 == whose[t - 1].1 { continue }
+        let from = x + w * turns[t].to_i32() / all.to_i32()
+        let wide = width("${whose[t].1}", 16)
+        if from + wide + 6 > x + w { continue }
+        fill(Area { x: from, w: wide + 6, ..bar }, rgb(PAPER))
+        text("${whose[t].1}", from + 3, bar.y + 1, 16, INK)
+    }
+    outline(bar, 1, rgb(EDGE))
+    fill(Area { x: std.num.min(x + w * n.to_i32() / all.to_i32(), x + w - 4), y: bar.y - 5, w: 4, h: bar.h + 10 }, rgb(GOLD))
+    if bar.has(mx, my) {
+        let to = std.num.clamp((mx - x) * all.to_i32() / w, 0, all.to_i32()).to_u64()
+        if clicked() { return b.jump(std.num.max(std.num.min(to, b.reel[0].orders.len()), turns[0])) }
+    }
+    let third = (w - 16) / 3
+    let row = y + 22
+    if icon_button(Area { x, y: row, w: third, h: 40 }, I_LEFT, "Turn", false, n > turns[0]) {
+        // The start of this turn first, then the one before.
+        return b.jump(if n > turns[turn] || turn == 0 { turns[turn] } else { turns[turn - 1] })
+    }
+    let over = n >= b.reel[0].orders.len()
+    if button(Area { x: x + third + 8, y: row, w: third, h: 40 }, if b.reel[0].held { "Play" } else { "Pause" }, b.reel[0].held, !over) || !over && pressed(raylib.KEY_SPACE) { b.reel[0].held = !b.reel[0].held }
+    let next = Area { x: x + 2 * (third + 8), y: row, w: third, h: 40 }
+    let on = button(next, "", false, !over)
+    let ink: u32 = if over { ASLEEP } else { PAPER }
+    text("Turn", next.x + (third - width("Turn", 20) - 32) / 2, row + 10, 20, ink)
+    icon(I_RIGHT, next.x + (third + width("Turn", 20) - 16) / 2, row + 8, 24, ink)
+    if on {
+        return b.jump(if turn + 1 < turns.len() { turns[turn + 1] } else { b.reel[0].orders.len() })
+    }
+    text("Speed", x, row + 56, 16, LABEL)
+    b.reel[0].pace = choices(Area { x: x + 56, y: row + 48, w: w - 56, h: 36 }, ["1x", "2x", "5x"], b.reel[0].pace)
+    text("Sight", x, row + 100, 16, LABEL)
+    b.reel[0].fogged = choices(Area { x: x + 56, y: row + 92, w: w - 56, h: 36 }, ["All", "Yours"], if b.reel[0].fogged { 1 } else { 0 }) == 1
+}
+
+fn App.watch(mut a: App, t: Tape, me: u64, names: Vec<str>) {
+    let b = t.open(a.book, me, names, mut a.rng) catch { rules.Illegal { why } => return a.notice = "This match can't be shown again: $why." }
+    a.rerun = [move b]
+    a.go(.Watch)
+}
+
+fn App.watch_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+    let done = std.mem.take(mut kit.back)
+    for b in mut a.rerun {
+        if done && b.step_back() { done = false }
+        done = b.frame(a.book, mut Line {}, mut kit)? || done
+        for s in std.mem.take(mut b.stage.noises) { kit.audio.play(s.name, (s.x - b.x) / b.m.board.w.to_f32() * 2.0 * b.zoom) }
+    }
+    if !done { return }
+    a.rerun.clear()
+    a.go(if a.after.is_empty() { .Past } else { .After })
+}
+
+test "a tape leads to the same match, watched, skipped or wound back" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("twin-towers", std.sys.Fs.read_text("data/maps/twin-towers.txt")?)?
+        let rng = std.rand.seeded(3)
+        let armies: Vec<Vec<u64>> = [[u for u in 0..6], [u for u in 40..46]]
+        // Between computer players, and with a person, whose part of the round has its own number.
+        for people in [Vec<u64>.new(), [0u64]] {
+            let setup = rules.Setup { armies: armies.clone(), teams: [0, 1], seed: 5, people: people.clone() }
+            let m = rules.Match.new(board, book, setup)
+            let bots = [rules.Bot.new(m, p + 1, .Normal) for p in 0..2u64]
+            while !m.over { bots[m.turn].play(mut m)? }
+            let text = std.json.encode(Tape { version: "x", board: board.clone(), setup, orders: m.orders.clone() })
+            let t = std.json.decode<Tape>(text)?
+            m.events.clear()
+            let end = std.json.encode(m.view_for(0, board))
+            // A tape that goes on after the end is no tape.
+            let long = std.json.decode<Tape>(text)?
+            long.orders.push(.EndTurn)
+            assert try { let _ = long.open(book, 1, ["Ada", "Ben"], mut rng)?; false } catch { rules.Illegal { .. } => true }
+            // Nor is one whose map lost a part.
+            let torn = std.json.decode<Tape>(text)?
+            torn.board.tiles.truncate(5)
+            assert try { let _ = torn.open(book, 1, ["Ada", "Ben"], mut rng)?; false } catch { rules.Illegal { .. } => true }
+
+            let b = t.open(book, 1, ["Ada", "Ben"], mut rng)?
+            let turns = b.reel[0].turns.clone()
+            assert turns.len() > 4 && b.m.orders.len() == turns[0] && b.reel_turn() == 0
+            // The view begins where the first squad moves.
+            let first = t.orders.find_index({ o => o is .Act { .. } }) ?? 0
+            assert t.orders[first] is .Act { squad, .. } && b.first_deed() == .Some(b.m.squads[squad].at)
+            // Nobody is hidden from the viewer, until they ask for the fog.
+            assert b.eyes() == rules.EVERYONE && b.m.known_to(b.eyes()) == Vec.filled(b.m.squads.len(), true)
+            b.jump(m.orders.len())
+            assert b.m.over && std.json.encode(b.m.view_for(0, board)) == end
+            b.jump(turns[3])
+            assert !b.m.over && b.reel_turn() == 3 && b.m.orders.len() == turns[3]
+            let late: u32 = 0
+            while !b.m.over || !b.stage.still() {
+                b.unwind(book)
+                b.stage.play(b.m, book, b.eyes(), 0.1)
+                b.announce()
+                late += 1
+                assert late < 100_000
+            }
+            b.m.events.clear()
+            assert std.json.encode(b.m.view_for(0, board)) == end
+        }
+    }
+}

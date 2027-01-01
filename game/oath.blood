@@ -1,0 +1,719 @@
+namespace game
+
+// Blood oaths on the screen: the round blood bowl, choosing a place, and the great deeds themselves.
+
+const BRIGHT_BLOOD: u32 = 0xff5a48
+/// How long the name of a deed stands across the screen.
+const DECREE_TIME: f32 = 3.0
+/// Width of the oath widget, aligned with the squad panel so it never collides with top-centre tips.
+const OATH_W: i32 = 350
+/// Seconds a splash droplet stays in the air.
+const DROP_LIFE: f32 = 0.65
+
+/// One droplet of blood thrown up when the bowl rises, in units of the bowl's inner radius.
+@derive(Copy)
+struct BowlDrop { x: f32, y: f32, vx: f32, vy: f32, r: f32, born: f32 }
+
+/// One short plain-English line for every oath, always shown beside the bowl. # stands for its number in the rules.
+const OATH_BRIEFS: [str; 18] = [
+    "Brings back fallen squads"
+    "Lets nearby spent squads act again"
+    "Raises a wall; all squads soak # more damage"
+    "Grows forest: snares foes, heals yours #%"
+    "Floods open ground: hurts foes #% and slows them"
+    "Hurts foes #%; they slow down and hit 30% less"
+    "Hurts all there #%; cracks walls and houses"
+    "Boosts your squads and reveals every enemy"
+    "Rises shallow water: restores shields, heals #%"
+    "Digs unacted squads up; they hit 25% harder"
+    "Heals all #%; riders, flyers and beasts surge"
+    "Hatches fallen squads at half strength"
+    "Nearby squads take half damage and can't fall"
+    "Drains #% health from foes to heal yours"
+    "Topples walls, houses and bridges; hurts foes #%"
+    "Spreads spores: heals yours #%, poisons foes"
+    "Resets skills and shields; clockwork heals and acts"
+    "Hurts foes #% and throws them back 2 tiles"
+]
+
+/// The line for an army of `brought` points. What an oath brings back is told in points, because the bowl beside it has
+/// a percentage of its own.
+fn oath_brief(people: u64, brought: i32) -> str {
+    if people >= OATH_BRIEFS.len() { return "" }
+    let o = rules.OATHS[people]
+    if o.people == "humans" || o.people == "hive" { "${OATH_BRIEFS[people]}, up to ${brought * o.power / 100} points" } else { OATH_BRIEFS[people].replace("#", "${o.power}") }
+}
+
+test "only what an oath brings back is told in points" {
+    let told = [oath_brief(p, 1000) for p in 0..OATH_BRIEFS.len()]
+    for p in 0..told.len() {
+        let back = rules.OATHS[p].help.contains("army's points are back")
+        assert told[p].contains(" points") == back && (!back || told[p].contains(" ${rules.OATHS[p].power * 10} points") && !told[p].contains("%"))
+    }
+    assert oath_brief(rules.NO_OATH, 1000).is_empty()
+}
+
+/// The seal of each oath, in the order of `rules.OATHS`. The seals themselves are in the order of the units.
+fn oath_waxes(book: rules.Book) -> Vec<u64> {
+    let all = rules.factions(book)
+    [all.find_index({ f => f == o.people }) ?? PACT for o in rules.OATHS]
+}
+
+const OATH_SEAL: i32 = 40
+
+/// A row of seals to choose an oath by, a gold ring around the one that counts. Which one the mouse is on, and whether it was clicked.
+fn oath_seals(book: rules.Book, oaths: Vec<u64>, now: u64, x: i32, y: i32) -> (Option<u64>, bool) needs { raylib.RL, Lettering } {
+    let wax = oath_waxes(book)
+    let out: (Option<u64>, bool) = (.None, false)
+    for n in 0..oaths.len() {
+        let at = Area { x: x + n.to_i32() * (OATH_SEAL + 10), y, w: OATH_SEAL, h: OATH_SEAL }
+        let (over, hit) = touched(at)
+        let lit = oaths[n] == now
+        seal(wax[oaths[n]], if over && !lit { at.inset(-2) } else { at }, 0, if lit || over { WHITE } else { rgb(0x8c867c) })
+        if lit {
+            let c = place(Area { x: at.x + at.w / 2, y: at.y + at.h / 2, w: at.w, h: 1 })
+            raylib.RL.DrawRing(point(c.x, c.y), c.width * 0.52, c.width * 0.58, 0.0, 360.0, 40, rgb(GOLD))
+        }
+        if over { out = (.Some(oaths[n]), hit) }
+    }
+    out
+}
+
+/// Cuts carved text that is too wide for its place.
+fn short_carved(s: str, w: i32, size: i32) -> str needs { raylib.RL, Lettering } {
+    if carved_width(s, size) <= w { return s.clone() }
+    let n = s.len()
+    while n > 0 && carved_width("${s[..n]}...", size) > w { n = s.floor_char_boundary(n - 1) }
+    "${s[..n]}..."
+}
+
+/// Moves the bowl's blood level toward the match's, spawns splashes when it rises, and rings the bell once when full.
+fn Battle.step_bowl(mut b: Battle, dt: f32) {
+    let p = b.m.players[b.me]
+    if p.people == rules.NO_OATH || !p.playing || !b.reel.is_empty() { return }
+    let size = b.m.bowl_size(b.me)
+    let target = if p.sworn { 0.0 } else { std.f32.clamp(p.bowl.to_f32() / size.to_f32(), 0.0, 1.0) }
+    if b.bowl_seen < 0 {
+        b.bowl_seen = p.bowl
+        b.bowl_fill = target
+        b.bowl_rang = b.m.brims(b.me)
+        return
+    }
+    if p.bowl > b.bowl_seen {
+        let gain = std.f32.clamp((p.bowl - b.bowl_seen).to_f32() / size.to_f32(), 0.08, 0.5)
+        b.bowl_seen = p.bowl
+        b.bowl_splash = b.age
+        let surf = std.f32.clamp(1.0 - 2.0 * b.bowl_fill, -0.75, 0.85)
+        let span = std.f32.sqrt(std.f32.max(1.0 - surf * surf, 0.08))
+        for k in 0..8u32 {
+            let s = (p.bowl.to_u32() * 31 + k * 17 + 7)
+            let side = (chance(s) * 2.0 - 1.0) * span * 0.78
+            let up = -(1.5 + gain * 2.4 + chance(s + 3) * 1.4)
+            let out = side * 0.9 + (chance(s + 5) - 0.5) * 0.9
+            b.bowl_drops.push(BowlDrop { x: side, y: surf, vx: out, vy: up, r: 0.065 + chance(s + 9) * 0.065, born: b.age })
+        }
+    } else if p.bowl < b.bowl_seen {
+        b.bowl_seen = p.bowl
+    }
+    let diff = target - b.bowl_fill
+    if diff.abs() < 0.002 { b.bowl_fill = target } else { b.bowl_fill = std.f32.clamp(b.bowl_fill + diff * std.f32.min(dt * 4.5, 1.0), 0.0, 1.0) }
+    b.bowl_drops = [d for d in b.bowl_drops if b.age - d.born <= DROP_LIFE]
+    if b.stage.brimmed { b.bowl_rang = true }
+    if !b.bowl_rang && b.m.brims(b.me) && b.stage.still() && !b.heralding() {
+        b.stage.noises.push(Noise { name: "bowl-full", x: b.x })
+        b.bowl_rang = true
+    }
+}
+
+/// Draws the round carved stone-and-iron bowl filled with liquid blood, with surface slosh and splash drops.
+fn draw_blood_bowl(cx: f32, cy: f32, r: f32, share: f32, full: bool, sworn: bool, splash_age: f32, drops: Vec<BowlDrop>, now: f32, pulse: f32, scale: f32) needs { raylib.RL, Lettering } {
+    let center = point(cx, cy)
+    let inner = r * 0.79
+    if full {
+        raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+        glow(center, r * (3.4 + 0.45 * pulse), glass(0xff3d24, 0.50 + 0.30 * pulse))
+        glow(center, r * (2.3 + 0.25 * pulse), glass(GOLD, 0.28 + 0.22 * pulse))
+        raylib.RL.EndBlendMode()
+    }
+    // Shadow, stone body and dark concave basin.
+    blob(point(cx + 1.5 * scale, cy + 2.5 * scale), r + 1.8 * scale, r + 1.8 * scale, tint(0x000000, 155))
+    blob(center, r + 1.1 * scale, r + 1.1 * scale, rgb(0x130d0a))
+    blob(center, r, r, rgb(if full { 0x6b4b28 } else if sworn { 0x35302c } else { 0x4b433c }))
+    blob(center, inner + 1.4 * scale, inner + 1.4 * scale, rgb(0x100908))
+    blob(center, inner, inner, rgb(if sworn { 0x1a1514 } else { 0x1f1211 }))
+    // Liquid blood filling the basin from the bottom up.
+    let liq = inner - 0.5 * scale
+    if !sworn && share > 0.005 {
+        let base_y = cy + liq * (1.0 - 2.0 * std.f32.clamp(share, 0.0, 1.0))
+        let slosh = if splash_age >= 0.0 && splash_age < 1.2 { std.f32.exp(-splash_age * 2.5) * 4.2 * scale } else { 0.0 }
+        let calm = (if full { 0.5 } else { 0.9 }) * scale
+        let amp = calm + slosh
+        let phase = now * if slosh > 0.25 * scale { 11.0 } else { 2.7 }
+        let top_ink = rgb(if full { if pulse > 0.7 { 0xf53d2a } else { 0xe22a1e } } else { 0xc92019 })
+        let bot_ink = rgb(if full { 0x640b09 } else { 0x460706 })
+        let steps: i32 = 28
+        raylib.RL.rlSetTexture(0)
+        raylib.RL.rlBegin(TRIANGLES)
+        for k in 0..steps {
+            let u0 = -1.0 + 2.0 * k.to_f32() / steps.to_f32()
+            let u1 = -1.0 + 2.0 * (k + 1).to_f32() / steps.to_f32()
+            let x0 = cx + u0 * liq
+            let x1 = cx + u1 * liq
+            let c0 = std.f32.sqrt(std.f32.max(1.0 - u0 * u0, 0.0)) * liq
+            let c1 = std.f32.sqrt(std.f32.max(1.0 - u1 * u1, 0.0)) * liq
+            let (tc0, bc0) = (cy - c0, cy + c0)
+            let (tc1, bc1) = (cy - c1, cy + c1)
+            let w0 = if share >= 0.995 { 0.0 } else { amp * std.f32.sin(u0 * 3.8 + phase) + 0.45 * slosh * std.f32.sin(u0 * 7.5 - phase * 1.4) }
+            let w1 = if share >= 0.995 { 0.0 } else { amp * std.f32.sin(u1 * 3.8 + phase) + 0.45 * slosh * std.f32.sin(u1 * 7.5 - phase * 1.4) }
+            let y0 = std.f32.clamp(base_y + w0, tc0, bc0)
+            let y1 = std.f32.clamp(base_y + w1, tc1, bc1)
+            if y0 >= bc0 - 0.1 && y1 >= bc1 - 0.1 { continue }
+            raylib.RL.rlColor4ub(top_ink.r, top_ink.g, top_ink.b, 255)
+            raylib.RL.rlVertex2f(x0, y0)
+            raylib.RL.rlColor4ub(bot_ink.r, bot_ink.g, bot_ink.b, 255)
+            raylib.RL.rlVertex2f(x0, bc0)
+            raylib.RL.rlVertex2f(x1, bc1)
+            raylib.RL.rlColor4ub(top_ink.r, top_ink.g, top_ink.b, 255)
+            raylib.RL.rlVertex2f(x0, y0)
+            raylib.RL.rlColor4ub(bot_ink.r, bot_ink.g, bot_ink.b, 255)
+            raylib.RL.rlVertex2f(x1, bc1)
+            raylib.RL.rlColor4ub(top_ink.r, top_ink.g, top_ink.b, 255)
+            raylib.RL.rlVertex2f(x1, y1)
+        }
+        raylib.RL.rlEnd()
+        // Glossy meniscus highlight across the liquid surface.
+        if share > 0.03 && share < 0.97 {
+            let men = rgb(if full { 0xff8e74 } else { 0xff6b56 })
+            for k in 0..steps {
+                let u0 = -1.0 + 2.0 * k.to_f32() / steps.to_f32()
+                let u1 = -1.0 + 2.0 * (k + 1).to_f32() / steps.to_f32()
+                let x0 = cx + u0 * liq
+                let x1 = cx + u1 * liq
+                let c0 = std.f32.sqrt(std.f32.max(1.0 - u0 * u0, 0.0)) * liq
+                let c1 = std.f32.sqrt(std.f32.max(1.0 - u1 * u1, 0.0)) * liq
+                let w0 = amp * std.f32.sin(u0 * 3.8 + phase) + 0.45 * slosh * std.f32.sin(u0 * 7.5 - phase * 1.4)
+                let w1 = amp * std.f32.sin(u1 * 3.8 + phase) + 0.45 * slosh * std.f32.sin(u1 * 7.5 - phase * 1.4)
+                let y0 = base_y + w0
+                let y1 = base_y + w1
+                if y0 > cy - c0 && y0 < cy + c0 && y1 > cy - c1 && y1 < cy + c1 {
+                    raylib.RL.DrawLineEx(point(x0, y0), point(x1, y1), std.f32.max(1.8 * scale, 1.2), men)
+                }
+            }
+        }
+        if full {
+            raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+            glow(point(cx - 0.22 * liq, cy - 0.30 * liq), 1.1 * liq, glass(0xffb49c, 0.5 + 0.3 * pulse))
+            raylib.RL.EndBlendMode()
+        }
+    } else if sworn {
+        // Faint dried ring in an empty bowl.
+        raylib.RL.DrawRing(center, liq * 0.55, liq * 0.72, 0.0, 360.0, 28, tint(0x4a1614, 90))
+    }
+    // Splash droplets arcing up when new blood enters the bowl.
+    for d in drops {
+        let age = now - d.born
+        if age < 0.0 || age > DROP_LIFE { continue }
+        let px = cx + (d.x + d.vx * age) * liq
+        let py = cy + (d.y + d.vy * age + 4.8 * age * age) * liq
+        let clear = std.f32.clamp((DROP_LIFE - age) * 3.0, 0.0, 1.0)
+        let dr = d.r * liq
+        blob(point(px, py), dr + 0.8 * scale, dr + 0.8 * scale, glass(0x280404, clear * 0.8))
+        blob(point(px, py), dr, dr, glass(0xff4a38, clear))
+    }
+    // Inner shadow and carved stone/gold rim over the liquid edge.
+    raylib.RL.DrawRing(center, inner - 1.8 * scale, inner + 0.8 * scale, 0.0, 360.0, 40, tint(0x0a0504, 155))
+    raylib.RL.DrawRing(center, inner + 1.0 * scale, r - 1.2 * scale, 0.0, 360.0, 40, if full { glass(GOLD, 0.72 + 0.28 * pulse) } else if sworn { rgb(0x4d4742) } else { rgb(0x7c7166) })
+    raylib.RL.DrawRing(center, inner + 0.6 * scale, inner + 2.0 * scale, 0.0, 360.0, 40, rgb(if full { 0xffe296 } else if sworn { 0x5c554f } else { 0x9c9082 }))
+}
+
+/// The player's own blood bowl. Full: a glowing big button with name, [O] and short effect. Returns the height below.
+fn Battle.bowl(mut b: Battle, book: rules.Book, x: i32, y: i32, free: bool) -> i32 needs { raylib.RL, Lettering } {
+    let p = b.m.players[b.me]
+    if p.people == rules.NO_OATH || !p.playing || !b.reel.is_empty() || b.m.over { return y }
+    let o = rules.OATHS[b.oath()]
+    let vows = b.m.vows(b.me)
+    let size = b.m.bowl_size(b.me)
+    let full = b.m.brims(b.me)
+    let open = vows.len() > 1 && !b.swearing
+    let heading = if !open { o.name.clone() } else if full { "Choose your oath" } else { "Your oath" }
+    let brief = if !open { oath_brief(b.oath(), p.brought) } else if full { "One of ${vows.len()}, once in the match" } else { "You choose one of ${vows.len()} when the bowl is full" }
+    // It has its say after the banner.
+    let calm = b.heralding()
+    let scale = Lettering.sheet().scale
+    let pulse = b.pulse()
+    let (mx, my) = mouse()
+    if p.sworn {
+        let a = Area { x, y, w: 280, h: 42 }
+        b.claim(a)
+        iron_box(a, 1.0)
+        let r = place(Area { x: x + 21, y: y + 21, w: 1, h: 1 })
+        draw_blood_bowl(r.x, r.y, 15.0 * scale, 0.0, false, true, -1.0, [], b.age, pulse, scale)
+        text(short("Oath kept: ${o.name}", a.w - 50, 16), x + 44, y + 12, 16, ASLEEP)
+        if a.has(mx, my) { b.tip = "Your blood oath: ${o.name}\n${o.help}\nAlready kept this match." }
+        return y + a.h + 8
+    }
+    let w = OATH_W
+    let bx = x + 34
+    let tx = x + 74
+    let tw = x + w - tx - 10
+    let lines = wrap(brief, tw, 20)
+    // A row of seals more while there is one to choose.
+    let row = if full && b.swearing && vows.len() > 1 { OATH_SEAL + 10 } else { 0 }
+    let tall = if row > 0 { 82 + row } else { std.num.max(if full { 82 } else { 72 }, (if full { 42 } else { 38 }) + lines.len().to_i32() * 24) }
+    let whole = Area { x, y, w, h: tall }
+    let box = Area { x: bx, y: y + 2, w: w - 34, h: tall - 4 }
+    b.claim(whole)
+    let can = free && b.my_turn()
+    if full && b.swearing {
+        // The rest of the plate answers to the mouse, but not under the seals.
+        let seals = Area { x: tx, y: y + tall - row, w: vows.len().to_i32() * (OATH_SEAL + 10), h: row }
+        let (over, hit) = if seals.has(mx, my) { (false, false) } else { touched(whole) }
+        if o.aim is .Around { slab(if over { STONE_OVER } else { BONE }, box) } else {
+            fill(box, rgb(0x2a0d0a))
+            outline(box, 2, glass(GOLD, 0.6 + 0.4 * pulse))
+        }
+        let pale = over || !(o.aim is .Around)
+        carve(short_carved(o.name, tw, 22), tx, y + 9, 22, if pale { GOLD } else { SEPIA })
+        let prompt = match o.aim { .Around => "Click again to keep · Esc: cancel", .Friend => "Choose one of your squads · Esc: cancel", _ => "Choose a place on the map · Esc: cancel" }
+        let _ = paragraph(prompt, tx, y + 38, tw, 20, if pale { PAPER } else { SEPIA })
+        if hit { b.reach_for_bowl() }
+        let (at, taken) = if row > 0 { oath_seals(book, vows, b.oath(), seals.x, seals.y) } else { (Option<u64>.None, false) }
+        if at is .Some(n) {
+            b.tip = "${rules.OATHS[n].name}\n${rules.OATHS[n].help}"
+            if taken {
+                b.vow = .Some(n)
+                b.find_vows()
+            }
+        }
+    } else if full {
+        let (over, hit) = if can { touched(whole) } else { (false, false) }
+        let down = over && raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT)
+        let sink = if down { 2 } else { 0 }
+        if can && !calm { halo(box, 0.65 + 0.35 * pulse) }
+        slab(if !can { STONE_OFF } else if down { WAX_DOWN } else if over { WAX_OVER } else { WAX }, box)
+        let ink = if can { 0xfff6e0u32 } else { ASLEEP }
+        let key_box = Area { x: x + w - 72, y: y + 9 + sink, w: 62, h: 24 }
+        fill(key_box, tint(0x160a08, 210))
+        outline(key_box, 1, rgb(if can { GOLD } else { ASLEEP }))
+        centred("Press O", key_box.x + key_box.w / 2, key_box.y + 3, 16, if can { GOLD } else { ASLEEP })
+        let (name, size) = slim(heading, tw - 70, 22, 16)
+        carve(name, tx, y + 9 + sink + (22 - size) / 2, size, ink)
+        for n in 0..lines.len() { text(lines[n], tx, y + 40 + sink + n.to_i32() * 24, 20, if can { 0xfff1dc } else { ASLEEP }) }
+        if hit { b.reach_for_bowl() }
+    } else {
+        iron_box(box, 1.0)
+        let pct = "${std.num.min(p.bowl * 100 / size, 100)}% full"
+        let pw = width(pct, 20)
+        ending(pct, x + w - 12, y + 7, 20, BRIGHT_BLOOD)
+        text(short(heading, tw - pw - 8, 20), tx, y + 7, 20, VALUE)
+        for n in 0..lines.len() { text(lines[n], tx, y + 32 + n.to_i32() * 24, 20, LABEL) }
+    }
+    let bowl_at = place(Area { x: bx, y: y + tall / 2, w: 1, h: 1 })
+    let radius = (if full { 34.0 } else { 32.0 }) * scale
+    draw_blood_bowl(bowl_at.x, bowl_at.y, radius, b.bowl_fill, full && !calm, false, b.age - b.bowl_splash, b.bowl_drops, b.age, pulse, scale)
+    // While a place is chosen the plate beside it says the same.
+    if whole.has(mx, my) && !b.swearing {
+        let deeds = if vows.len() > 1 { std.text.join(["${rules.OATHS[v].name}: ${oath_brief(v, p.brought)}" for v in vows], "\n") } else { o.help.clone() }
+        b.tip = "Your blood oath${if vows.len() > 1 { "" } else { ": ${o.name}" }}\n${if full { "Ready! Press O or click to keep your oath. " } else { "The bowl fills as your squads fall. " }}${if vows.len() > 1 { "Choose one then:\n" } else { "" }}$deeds\nOnce a match, after losing squads worth $size points${if full { "" } else { " (${std.num.min(p.bowl, size)} so far)" }}. Uses no squad's turn."
+    }
+    y + tall + 8
+}
+
+/// The oath the player would keep now: the one they chose at the bowl, or the one the match began with.
+fn Battle.oath(b: Battle) -> u64 { b.vow ?? b.m.players[b.me].people }
+
+/// The button or the key: begins to choose a place, or keeps an oath that needs none.
+fn Battle.reach_for_bowl(mut b: Battle) {
+    let was = b.swearing
+    if !was { b.swearer = b.picked }
+    b.drop_choice()
+    b.wave_off()
+    b.known = b.m.known_to(b.team())
+    b.swearing = !was
+    b.find_vows()
+    // The second click settles a deed that needs no place.
+    b.vowed = was && rules.OATHS[b.oath()].aim is .Around
+}
+
+/// After the oath, kept or not, the squad that was picked before goes on, unless the player has picked another.
+fn Battle.pick_again(mut b: Battle, waiting: bool) {
+    if b.swearer is .None || b.swearing || b.vowed || waiting || !b.stage.still() { return }
+    let .Some(i) = std.mem.take(mut b.swearer) else { return }
+    if b.my_turn() && b.picked is .None && b.ready(i) { b.take_up(i) }
+}
+
+/// A click on the board that keeps no oath. Why a place won't do stands beside the mouse already, but an oath that needs
+/// none has nothing to say there.
+fn Battle.no_deed(mut b: Battle, s: rules.Spot) {
+    if rules.OATHS[b.oath()].aim is .Around { return b.deny("Click the bowl again to keep your oath, or press Esc", .Some(s)) }
+    b.stage.noises.push(Noise { name: "ui-error", x: b.x })
+}
+
+/// The places where the oath can be kept.
+fn Battle.find_vows(mut b: Battle) {
+    b.vows.clear()
+    if !b.swearing || !(rules.OATHS[b.oath()].aim is .Ground) { return }
+    for y in 0..b.m.board.h { for x in 0..b.m.board.w { if b.m.can_swear(b.me, b.oath(), rules.Spot { x, y }, b.known) { b.vows.push(rules.Spot { x, y }) } } }
+}
+
+/// Where the oath would be kept if the player clicked now.
+fn Battle.oath_place(b: Battle, under: Option<rules.Spot>) -> Option<rules.Spot> {
+    let s = under?
+    let at = if rules.OATHS[b.oath()].aim is .Friend { s } else { rules.Spot { floor: 0, ..s } }
+    if b.m.can_swear(b.me, b.oath(), at, b.known) { .Some(at) } else { .None }
+}
+
+/// Why the oath can't be kept at a place.
+fn Battle.oath_trouble(b: Battle, s: rules.Spot) -> str {
+    let o = rules.OATHS[b.oath()]
+    if o.aim is .Friend { return "Choose one of your own squads" }
+    if o.people == "gnawers" { return "Choose open ground that is not close to an enemy base" }
+    if !b.m.sees_tile(b.team(), s.x, s.y) { return "You can't see that place now" }
+    match o.people { "orcs" => "None of your squads has acted yet", "dwarves" => "There is no room for a wall, or it would shut a shrine or base in", _ => "Choose another place" }
+}
+
+/// What the deed would touch, on the ground or on roofs.
+fn Battle.draw_oath(b: Battle, c: Camera, over: bool, line: f32) needs { raylib.RL, Lettering } {
+    let beat = 0.7 + 0.3 * std.f32.sin(b.stage.now * 5.0)
+    let aim = rules.OATHS[b.oath()].aim
+    if !(aim is .Ground) { for q in b.m.squads { if q.owner == b.me && q.hp > 0 { b.ring(c, over, line, q.at, glass(GOLD, beat)) } } }
+    // Everything else goes dark, which shows on wheat and roads as well as on grass.
+    if aim is .Ground {
+        let open: Vec<bool> = Vec.filled(b.m.board.tiles.len(), false)
+        for t in b.vows {
+            open[b.m.board.tile_index(t.x, t.y)] = true
+            if !over { paint(c.box(t.x.to_f32(), t.y.to_f32(), 1.0, 1.0), tint(GOLD, 40)) }
+        }
+        if over { b.draw_gloom(c, open) }
+    }
+    let .Some(s) = b.spot_under(c) else { return }
+    let .Some(at) = b.oath_place(.Some(s)) else {
+        if aim is .Ground { b.ring(c, over, line, rules.Spot { floor: 0, ..s }, glass(BAD, beat)) }
+        return
+    }
+    let touched: Vec<bool> = Vec.filled(b.m.board.tiles.len(), false)
+    for t in b.m.deed_tiles(b.me, b.oath(), at, b.known) { touched[b.m.board.tile_index(t.x, t.y)] = true }
+    // A house falls as a whole.
+    if rules.OATHS[b.oath()].people == "giants" {
+        for h in b.m.board.houses {
+            if !(b.m.board.tile(h.x, h.y).ground is .Building) { continue }
+            let whole = [t for t in 0..touched.len() if h.has((t % b.m.board.w.to_u64()).to_i32(), (t / b.m.board.w.to_u64()).to_i32())]
+            if whole.find_index({ t => touched[t] }) is .Some(_) { for t in whole { touched[t] = true } }
+        }
+    }
+    b.draw_area(c, over, touched, GOLD, (70.0 * beat).to_u8())
+    if rules.OATHS[b.oath()].people == "giants" {
+        // What will fall.
+        for t in 0..touched.len() {
+            let (x, y) = ((t % b.m.board.w.to_u64()).to_i32(), (t / b.m.board.w.to_u64()).to_i32())
+            if touched[t] && b.stage.tiles[t].hp > 0 && b.raised(x, y) == over { paint(c.box(x.to_f32(), y.to_f32(), 1.0, 1.0), tint(BAD, (80.0 * beat).to_u8())) }
+        }
+    }
+    for i in b.m.called(b.me, b.oath(), at) { b.ring(c, over, line, b.m.squads[i].at, glass(GOLD, beat)) }
+    b.ring(c, over, line, at, rgb(PAPER))
+}
+
+/// Darkens all but the `open` tiles, over whatever stands there. Crowns and roofs reach over their tiles, so the edge is
+/// soft, and a house is open as a whole.
+fn Battle.draw_gloom(b: Battle, c: Camera, move open: Vec<bool>) needs { raylib.RL } {
+    let board = b.m.board
+    for h in board.houses {
+        if !(board.tile(h.x, h.y).ground is .Building) { continue }
+        let whole: Vec<u64> = []
+        for y in h.y..h.y + h.h { for x in h.x..h.x + h.w { whole.push(board.tile_index(x, y)) } }
+        if whole.any({ t => open[t] }) { for t in whole { open[t] = true } }
+    }
+    let ink: fn(bool) -> raylib.Color = { dark => tint(0x000000, if dark { 80 } else { 0 }) }
+    let shut: fn(rules.Board, Vec<bool>, i32, i32) -> bool = { board, open, x, y => !board.has(x, y) || !open[board.tile_index(x, y)] }
+    for y in 0..board.h { for x in 0..board.w {
+        if !shut(board, open, x, y) { continue }
+        // Dark in the middle, and at a side only if it is dark beyond it, too.
+        for (dx, dy) in [(-1i32, -1i32), (1, -1), (-1, 1), (1, 1)] {
+            let (side, end) = (shut(board, open, x + dx, y), shut(board, open, x, y + dy))
+            let corner = side && end && shut(board, open, x + dx, y + dy)
+            let r = c.box(x.to_f32() + if dx > 0 { 0.5 } else { 0.0 }, y.to_f32() + if dy > 0 { 0.5 } else { 0.0 }, 0.5, 0.5)
+            let (left, right) = if dx < 0 { ((corner, side), (end, true)) } else { ((end, true), (corner, side)) }
+            let (tl, bl) = if dy < 0 { left } else { (left.1, left.0) }
+            let (tr, br) = if dy < 0 { right } else { (right.1, right.0) }
+            raylib.RL.DrawRectangleGradientEx(r, ink(tl), ink(bl), ink(br), ink(tr))
+        }
+    } }
+}
+
+fn Battle.ring(b: Battle, c: Camera, over: bool, line: f32, s: rules.Spot, ink: raylib.Color) needs { raylib.RL } { if b.raised(s.x, s.y) == over && b.shows(s) { frame(c.spot(s), line, ink) } }
+
+/// The name of the deed, across the board.
+fn Battle.draw_decree(b: Battle, room: Sheet) needs { raylib.RL, Lettering } {
+    let .Some((p, born)) = b.stage.decree else { return }
+    let age = b.stage.now - born
+    let who = b.m.players[p].people
+    if who == rules.NO_OATH { return }
+    let name = if b.stage.names[p] == "You" { "You keep your oath" } else { "${b.stage.names[p]} keeps the oath of the ${oath_people(rules.OATHS[who].people)}" }
+    decree_band(room, age, DECREE_TIME, name, rules.OATHS[who].name)
+}
+
+/// Whether the banner of a turn, of an oath or of a wave is on the board, or about to be.
+fn Battle.heralding(b: Battle) -> bool {
+    b.banner_up() || b.stage.decree is .Some((_, born)) && b.stage.now - born <= DECREE_TIME || b.stage.wave is .Some((_, _, born)) && b.stage.now - born <= WAVE_TIME
+}
+
+/// Whether the name of an oath or of a wave is at the top, where the words about a blow would be.
+fn Battle.decreed(b: Battle) -> bool {
+    let up: fn(f32, f32) -> bool = { age, time => age >= 0.0 && age <= time }
+    b.stage.decree is .Some((_, born)) && up(b.stage.now - born, DECREE_TIME) || b.stage.wave is .Some((_, _, born)) && up(b.stage.now - born, WAVE_TIME)
+}
+
+/// Where that name may be, at its widest, on a screen `wide` units across: no mark for a fight goes there.
+fn Battle.decree_place(b: Battle, wide: i32) -> Option<Area> {
+    let w = std.num.min(900, wide)
+    if b.decreed() { .Some(Area { x: (wide - w) / 2, y: b.band + TOP, w, h: DECREE_H + 20 }) } else { .None }
+}
+
+test "the name of an oath keeps its place at the top while it stands there" {
+    provide { std.sys.Host } {
+        let b = open_field(test_book()?)?
+        assert b.decree_place(1280) is .None
+        b.stage.decree = .Some((1, b.stage.now))
+        assert b.decree_place(1280) is .Some(a) && a.x == 190 && a.y <= TOP + 12 && a.y + a.h >= TOP + 12 + DECREE_H
+        assert b.decree_place(800) is .Some(a) && a.x == 0 && a.w == 800
+        b.stage.now += DECREE_TIME + 0.1
+        assert b.decree_place(1280) is .None
+    }
+}
+
+/// Whether the banner that opens a round stands. That of somebody else's turn makes room for their deeds.
+fn Battle.banner_up(b: Battle) -> bool {
+    let (now, was) = (b.stage.now, b.banner)
+    let deed = b.stage.decree is .Some((_, born)) && born > was && born <= now || b.stage.wave is .Some((_, _, born)) && born > was && born <= now
+    b.opening && b.announced == .Some(b.m.goes) && !b.waved_off && now - was <= b.banner_time() && !b.m.over && !b.telling && (b.ours() || !deed)
+}
+
+/// Seconds in which great news has been read, if something greater comes.
+const READ_TIME: f32 = 1.5
+
+/// One piece of news at a time: the banner first, then an oath, then a wave. What has to wait begins when the one before is gone.
+fn Battle.line_up(mut b: Battle) {
+    let now = b.stage.now
+    let (began, free) = if b.banner_up() { (b.banner, b.banner + b.banner_time()) } else { (now, now) }
+    if b.stage.decree is .Some((p, born)) && now - born <= DECREE_TIME {
+        if born < free && free > now { b.stage.decree = .Some((p, if began - born > READ_TIME { -99.0 } else { free })) }
+        if b.stage.decree is .Some((_, born)) && born >= 0.0 {
+            if free == now { began = born }
+            free = born + DECREE_TIME
+        }
+    }
+    // The banner of its round isn't up yet, so the name of a wave doesn't show for a moment before it.
+    if b.reel.is_empty() && !b.placing && !b.m.over && b.told_round != b.m.round && b.stage.wave is .Some((n, side, born)) && now - born <= WAVE_TIME { return b.stage.wave = .Some((n, side, now + 0.1)) }
+    if b.stage.wave is .Some((n, side, born)) && now - born <= WAVE_TIME && born < free && free > now { b.stage.wave = .Some((n, side, if began - born > READ_TIME { -99.0 } else { free })) }
+}
+
+/// The player gets on with it, so all news goes at once. What the map does next stays on its sign.
+fn Battle.wave_off(mut b: Battle) {
+    b.waved_off = true
+    if b.stage.decree is .Some((p, _)) { b.stage.decree = .Some((p, -99.0)) }
+    if b.stage.wave is .Some((n, side, _)) { b.stage.wave = .Some((n, side, -99.0)) }
+}
+
+/// When the oath and the wave on the board began to be told.
+fn Battle.told_at(b: Battle) -> (f32, f32) { (if b.stage.decree is .Some((_, t)) { t } else { -1.0 }, if b.stage.wave is .Some((_, _, t)) { t } else { -1.0 }) }
+
+test "the banner, an oath and a wave stand one after another, and a click sends them all away" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let b = Battle { placing: false, telling: false, ..Battle.new(rules.Match.new(board, book, rules.Setup { armies: [[0], [0]], teams: [0, 1], seed: 4, people: [0] }), 0, ["You", "Red"], mut std.rand.seeded(1)) }
+        if b.m.turn != 0 { b.m.end_turn() }
+        b.m.round = 2
+        // The player's squads are in the view, so nothing has to slide first.
+        b.half = (99.0, 99.0)
+        b.stage.now = 50.0
+        b.stage.decree = .Some((1, 49.5))
+        b.stage.wave = .Some((1, .None, 49.8))
+        b.announce()
+        assert b.ours() && b.banner_up()
+        for _ in 0..3u64 { b.line_up() }
+        let end = 50.0 + b.banner_time()
+        assert b.told_at() == (end, end + DECREE_TIME) && b.heralding()
+        // Each has its whole time, and only then is it quiet.
+        b.stage.now = end + 0.1
+        b.line_up()
+        assert !b.banner_up() && b.told_at() == (end, end + DECREE_TIME) && b.heralding()
+        b.stage.now = end + DECREE_TIME + WAVE_TIME + 0.1
+        b.line_up()
+        assert !b.heralding()
+        // What has been read already doesn't come back after the banner.
+        b.announced = .None
+        b.told_round = 0
+        b.stage.decree = .Some((1, b.stage.now - 2.0))
+        b.announce()
+        b.line_up()
+        assert b.banner_up() && b.told_at().0 < 0.0
+        b.stage.decree = .Some((1, b.stage.now))
+        b.wave_off()
+        assert !b.heralding() && b.told_at() == (-99.0, -99.0)
+    }
+}
+
+/// How tall the plate with great news is.
+const DECREE_H: i32 = 116
+
+/// A plate at the top of the board with great news in two lines.
+fn decree_band(room: Sheet, age: f32, time: f32, over: str, news: str) needs { raylib.RL, Lettering } {
+    if age < 0.0 || age > time { return }
+    let clear = std.f32.min(std.f32.min(age * 5.0, 1.0), (time - age) * 2.0)
+    let wide = std.num.max(carved_width(news, 48), carved_width(over, 24)) + 130
+    // High up, because the camera brings the deed itself to the middle.
+    let a = Area { x: (room.w - wide) / 2, y: TOP + 12, w: wide, h: DECREE_H }
+    cover(Lettering.paints().slate, a.inset(6), glass(0xffffff, clear))
+    fill(a.inset(6), glass(0x3a0806, clear * 0.75))
+    border(GOLD_FRAME, a, 32, glass(0xffffff, clear))
+    let middle = a.x + wide / 2
+    engrave(over, middle - carved_width(over, 24) / 2, a.y + 18, 24, PAPER, clear)
+    engrave(news, middle - carved_width(news, 48) / 2, a.y + 46, 48, GOLD, clear)
+}
+
+/// Plays a deed: its name, its sound, and the ground as it changes.
+fn Stage.keep(mut s: Stage, m: rules.Match, player: u64, at: Option<rules.Spot>) {
+    let who = m.players[player].people
+    s.decree = .Some((player, s.now))
+    s.shake = 0.7
+    s.busy = s.now + 0.9
+    let people = if who == rules.NO_OATH { "" } else { rules.OATHS[who].people }
+    let cloud: Cloud = match people {
+        "dwarves" => .Rubble
+        "wood-elves" => .Roots
+        "water-elves" | "tidefolk" => .Splash
+        "mountain-elves" => .Shards
+        "gnawers" => .Dust
+        "orcs" => .Curse
+        "hive" => .Web
+        "sporelings" => .Spores
+        "giants" => .Dust
+        "undead" | "vampires" => .Curse
+        "clockmakers" => .Sparks
+        "avians" => .Feathers
+        _ => .Light
+    }
+    let (x, y) = home(at ?? rules.Spot { x: m.board.w / 2, y: m.board.h / 2 })
+    s.noise(0.0, "oath-$people", x)
+    // Everyone sees the land change, wherever it is.
+    for t in 0..s.tiles.len() {
+        if s.tiles[t] == m.board.tiles[t] { continue }
+        let (i, j) = ((t % m.board.w.to_u64()).to_i32(), (t / m.board.w.to_u64()).to_i32())
+        let late = 0.15 + chance(t.to_u32()) * 0.5
+        s.at(late + 0.1, .Ground { x: i, y: j, tile: m.board.tiles[t] })
+        s.wreck(late, if m.board.tiles[t].hp < s.tiles[t].hp { debris(s.tiles[t]) } else { cloud }, i, j)
+    }
+    if who != rules.NO_OATH && rules.OATHS[who].aim is .Around {
+        // It has no place: each of their squads feels it.
+        for i in 0..s.actors.len() {
+            let a = s.actors[i]
+            if m.squads[i].owner != player || a.clear <= 0.0 || a.fighters.is_empty() { continue }
+            let late = 0.4 * chance(i.to_u32() * 7)
+            s.puff(late, .Ring, a.x, a.y, 0.9, 0.7)
+            s.puff(late, cloud, a.x, a.y - 0.2, 1.1, 1.0)
+        }
+    }
+    let .Some(_) = at else { return }
+    s.focus = .Some((x, y))
+    let reach = m.deed_reach(player, who)
+    s.puff(0.0, .Ring, x, y, reach.to_f32() + 0.8, 0.9)
+    if people == "giants" { s.cracks.push((x, y, reach.to_f32() + 0.6, s.now)) }
+    if !(people is "ryole" | "mountain-elves" | "orcs" | "ryole-beasts" | "undead" | "vampires" | "giants" | "avians") { return }
+    for dy in -reach..reach + 1 {
+        for dx in -reach..reach + 1 {
+            let late = chance((dy * 9 + dx + 40).to_u32()) * 0.5
+            let (px, py) = (x + dx.to_f32(), y + dy.to_f32())
+            if people == "ryole" { s.puff(late + 0.1, .Fire, px, py, 0.8, 0.6) } else if people is "mountain-elves" | "undead" { s.puff(late, .Smoke, px, py - 0.2, 1.1, 1.6) } else if people == "vampires" { s.puff(late + 0.1, .Blood, px, py - 0.2, 0.9, 0.9) } else if people == "giants" { s.puff(late, .Dust, px, py, 1.1, 1.2) }
+            s.puff(late, cloud, px, py - 0.2, 0.8, if cloud is .Feathers { 1.8 } else { 0.9 })
+        }
+    }
+}
+
+/// A fallen squad stands again.
+fn Stage.rise(mut s: Stage, m: rules.Match, i: u64) {
+    let (x, y) = home(m.squads[i].at)
+    let brood = m.players[m.squads[i].owner].people < rules.NO_OATH && rules.OATHS[m.players[m.squads[i].owner].people].people == "hive"
+    s.puff(0.0, if brood { .Web } else { .Light }, x, y - 0.2, 1.0, 1.0)
+    s.puff(0.0, .Dust, x, y, 0.9, 0.9)
+    s.noise(0.0, if brood { "tunnel" } else { "rally-horn" }, x)
+    s.focus = .Some((x, y))
+    s.busy = s.now + 0.4
+}
+
+test "every people's deed is shown as the match says" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("twin-towers", std.sys.Fs.read_text("data/maps/twin-towers.txt")?)?
+        let kept: Vec<bool> = Vec.filled(rules.OATHS.len(), false)
+        for n in 0..rules.OATHS.len() {
+            // A people meets another, until both have kept their oath or the match is over. The first fallen fill the bowl.
+            let people = [n % rules.OATHS.len(), (n + 5) % rules.OATHS.len()]
+            let armies = [[u for u in 0..book.units.len() if book.units[u].faction == rules.OATHS[p].people] for p in people]
+            let m = rules.Match.new(board, book, rules.Setup { armies, teams: [0, 1], seed: n + 1, bowl: 1 })
+            let bots = [rules.Bot.new(m, n + p, .Normal) for p in 0..2u64]
+            let s = Stage.new(m, ["You", "They"])
+            while !m.over && !(m.players[0].sworn && m.players[1].sworn) {
+                // Whoever can keep their oath does, beside one of their squads and good for something or not.
+                let known = m.known_to(m.players[m.turn].team)
+                let near = if m.brims(m.turn) { [q.at for q in m.squads if q.owner == m.turn && q.hp > 0 && m.can_swear(m.turn, m.players[m.turn].people, q.at, known)] } else { [] }
+                if near.is_empty() { bots[m.turn].play(mut m)? } else { m.follow(.Swear { at: near[0], oath: .None })? }
+                let sworn = m.orders[m.orders.len() - 1] is .Swear { .. }
+                let _ = s.absorb(mut m, book, rules.EVERYONE, [])
+                if !sworn {
+                    s.skip(m, book, rules.EVERYONE)
+                    continue
+                }
+                kept[m.players[m.turn].people] = true
+                let began = s.now
+                while !s.still() {
+                    s.play(m, book, rules.EVERYONE, 0.05)
+                    assert s.now - began < 9.0
+                }
+                assert s.tiles == m.board.tiles
+                for i in 0..m.squads.len() { if m.squads[i].hp > 0 { assert s.actors[i].seen && s.actors[i].hp == m.squads[i].hp && s.actors[i].at == m.squads[i].at } }
+            }
+        }
+        assert [o for o in 0..kept.len() if !kept[o]] == []
+    }
+}
+
+/// A faction's name inside a sentence, after "the": small letters, except the two that are names.
+fn oath_people(id: str) -> str { if id is "vampires" | "clockmakers" { title(id) } else { id.replace("-", " ") } }
+
+test "the renamed factions keep their ids and read by their new names" {
+    assert title("") == ""
+    assert title("vampires") == "Bloodsworn" && title("clockmakers") == "Cogs" && title("wood-elves") == "Wood elves"
+    assert oath_people("clockmakers") == "Cogs" && oath_people("wood-elves") == "wood elves"
+    assert rules.LANDS[14] == "vampires" && rules.LANDS[17] == "clockmakers"
+}
+
+test "another oath chosen at the bowl is the one that is kept" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let b = Battle { placing: false, telling: false, ..Battle.new(rules.Match.new(board, book, rules.Setup { armies: [[0, 1], [0, 1]], teams: [0, 1], seed: 4, people: [0], first: .Some(0) }), 0, ["You", "Red"], mut std.rand.seeded(1)) }
+        // The old blood needs no place, the white wind does.
+        let (blood, wind): (u64, u64) = (10, 5)
+        b.m.players[0].people = blood
+        b.m.players[0].vows = (1u32 << blood.to_u32()) | (1u32 << wind.to_u32())
+        b.m.players[0].bowl = b.m.bowl_size(0)
+        b.reach_for_bowl()
+        assert b.swearing && b.oath() == blood && b.vows.is_empty()
+        // A click on the board says what is waited for.
+        b.no_deed(b.m.squads[0].at)
+        assert b.swearing && b.denied is .Some(d) && d.0.contains("bowl")
+        b.denied = .None
+        b.vow = .Some(wind)
+        b.find_vows()
+        b.no_deed(b.m.squads[0].at)
+        assert b.denied is .None
+        assert b.oath() == wind && !b.vows.is_empty() && b.oath_place(.Some(b.m.squads[0].at)) is .Some(_)
+        // Changing one's mind and coming back keeps the choice.
+        b.reach_for_bowl()
+        b.reach_for_bowl()
+        assert b.swearing && !b.vowed && b.oath() == wind
+        b.m.follow(.Swear { at: b.m.squads[0].at, oath: b.vow })?
+        assert b.m.players[0].people == wind && b.m.players[0].sworn
+    }
+}

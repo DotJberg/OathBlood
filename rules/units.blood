@@ -1,0 +1,401 @@
+namespace rules
+
+/// A mistake in a data file, with the line to fix.
+@derive(Eq, Show)
+pub struct BadData { pub file: str, pub line: u64, pub why: str }
+
+// A stat stored as text is an index into one of these tables.
+pub const CLASSES: [str; 6] = ["light", "heavy", "cavalry", "monster", "flyer", "engine"]
+pub const CAVALRY: u64 = 2
+/// The same, as one speaks of many.
+pub const FOES: [str; 6] = ["light troops", "heavy troops", "cavalry", "monsters", "flyers", "engines"]
+/// Too big for the door of a house.
+pub const MONSTER: u64 = 3
+pub const FLYER: u64 = 4
+pub const ENGINE: u64 = 5
+/// The match-up column after the last class.
+pub const STRUCTURE: u64 = 6
+const COLUMNS: u64 = 7
+
+pub const ATTACKS: [str; 5] = ["blade", "spear", "arrow", "siege", "magic"]
+pub const ARROW: u64 = 2
+/// Lobbed over walls, and too heavy to move and fire in one turn.
+pub const SIEGE: u64 = 3
+
+const GAITS: [str; 4] = ["foot", "hoof", "wheel", "fly"]
+pub const FOOT: u64 = 0
+pub const HOOF: u64 = 1
+pub const WHEEL: u64 = 2
+pub const FLY: u64 = 3
+
+/// `block` stops a share of every arrow. The others soak up damage before health: `ward` comes back after
+/// a turn without being hit, `shell` never does, and `tide` comes back at the start of a turn beside water.
+pub const SHIELDS: [str; 5] = ["none", "block", "ward", "shell", "tide"]
+pub const BLOCK: u64 = 1
+pub const WARD: u64 = 2
+pub const SHELL: u64 = 3
+pub const TIDE: u64 = 4
+
+// Abilities: a unit has two at most, and at most one of them is a skill. Traits always work. Keen ears come on top of
+// the two, because they change no blow.
+pub const TRAITS: [str; 39] = [
+    "aim", "ambush", "blink", "bloodscent", "brace", "bulwark", "burn", "burst", "charge", "chill"
+    "climb", "clockwork", "drain", "dread", "forestwalk", "frenzy", "hollow", "keeper", "leader", "mend"
+    "nimble", "overwatch", "pierce", "regrow", "rooted", "sapper", "shieldwall", "skirmish"
+    "splash", "sporing", "steady", "stealth", "swarm", "swim", "swoop", "thorns", "trample", "venom", "keen-ears"
+]
+/// What each trait does, in the same order, short enough for a unit card.
+pub const TRAIT_HELP: [str; 39] = [
+    "ignores half cover"
+    "hits 40% harder at enemies who didn't see where it came from, in place of what Stealth would add"
+    "passes walls, water and enemies, and doesn't have to stop next to enemies"
+    "hits 25% harder at anyone who is already hurt"
+    "strikes first when cavalry, a monster, a dragon or a squad with Charge attacks it"
+    "ranged attacks do 20% less to friends beside it, but not to itself"
+    "sets forests, crops, hedges and crates on fire and powder off, and forests don't cover its target"
+    "explodes when it falls, for 25 damage to everyone beside it, friends too"
+    "hits 10% harder per tile from where its go began, up to 40%"
+    "whoever it attacks or strikes back at moves at half speed in its next go"
+    "climbs over walls, and hills and rubble don't slow it"
+    "Dread and poison do nothing to it and it can't be shaken, but it moves 1 tile less with no keeper within 4 tiles"
+    "heals itself by a third of the health it takes from others"
+    "enemies beside it do 15% less damage"
+    "forests cost 1 move"
+    "for each one who falls, the rest hit 10% harder, up to 50%"
+    "arrows do 40% less to it, and it can't be poisoned"
+    "clockwork within 4 tiles of it runs at full speed"
+    "it and friends within 3 tiles hit 10% harder"
+    "heals friends beside it by 12% every round"
+    "doesn't have to stop next to enemies"
+    "if it didn't attack, it shoots the first enemy to walk within its range, but not one who leaps or tunnels there. An eye beside its seal shows that it can"
+    "ignores armour"
+    "heals 12% every round, but not after a hit or poison"
+    "on spores it takes 15% less damage and heals 10% every round"
+    "does its full damage to structures"
+    "takes 15% less damage beside a friend"
+    "its target can't strike back, but Brace still strikes first at cavalry"
+    "also does 40% to everyone beside the target, friends too"
+    "when its go ends, spores grow under it and beside it"
+    "takes 20% less damage if it hasn't moved"
+    "hidden anywhere until an enemy is within 2 tiles. An attack shows only the tile it was made from, and hits ${STEALTH_BONUS}% harder if nobody of theirs saw it before"
+    "hits 20% harder for each friend beside its target, not 10%, and counts 3 at most"
+    "crosses water"
+    "flies up to 2 tiles back after it attacks. Its move ends there, also if it attacked first"
+    "melee attackers take a fifth of the damage back"
+    "doesn't have to stop next to enemies, and walks through walls, hedges and houses, which fall"
+    "poisons whoever it attacks or strikes back at: 10% of their full health when the next round begins, and no Regrow or ward comes back then"
+    "hears where a fight is, but not who is in it, as far away as it moves in two goes"
+]
+pub const AIM: u64 = 1 << 0
+pub const AMBUSH: u64 = 1 << 1
+pub const BLINK: u64 = 1 << 2
+pub const BLOODSCENT: u64 = 1 << 3
+pub const BRACE: u64 = 1 << 4
+pub const BULWARK: u64 = 1 << 5
+pub const BURN: u64 = 1 << 6
+pub const BURST: u64 = 1 << 7
+pub const CHARGE: u64 = 1 << 8
+pub const CHILL: u64 = 1 << 9
+pub const CLIMB: u64 = 1 << 10
+pub const CLOCKWORK: u64 = 1 << 11
+pub const DRAIN: u64 = 1 << 12
+pub const DREAD: u64 = 1 << 13
+pub const FORESTWALK: u64 = 1 << 14
+pub const FRENZY: u64 = 1 << 15
+pub const HOLLOW: u64 = 1 << 16
+pub const KEEPER: u64 = 1 << 17
+pub const LEADER: u64 = 1 << 18
+pub const MEND: u64 = 1 << 19
+pub const NIMBLE: u64 = 1 << 20
+pub const OVERWATCH: u64 = 1 << 21
+pub const PIERCE: u64 = 1 << 22
+pub const REGROW: u64 = 1 << 23
+pub const ROOTED: u64 = 1 << 24
+pub const SAPPER: u64 = 1 << 25
+pub const SHIELDWALL: u64 = 1 << 26
+pub const SKIRMISH: u64 = 1 << 27
+pub const SPLASH: u64 = 1 << 28
+pub const SPORING: u64 = 1 << 29
+pub const STEADY: u64 = 1 << 30
+pub const STEALTH: u64 = 1 << 31
+pub const SWARM: u64 = 1 << 32
+pub const SWIM: u64 = 1 << 33
+pub const SWOOP: u64 = 1 << 34
+pub const THORNS: u64 = 1 << 35
+pub const TRAMPLE: u64 = 1 << 36
+pub const VENOM: u64 = 1 << 37
+pub const KEEN_EARS: u64 = 1 << 38
+
+/// What a skill is pointed at.
+@derive(Copy, Eq, Show)
+pub enum Aim {
+    Around
+    Friend
+    Enemy
+    Ground
+    /// One of the four directions, told by the tile beside the unit on that side.
+    Way
+}
+
+/// An ability that is used in place of an attack and then needs `rest` turns to come back.
+pub struct Skill { pub name: str, pub help: str, pub aim: Aim, pub range: i32, pub rest: i32 }
+
+pub const NO_SKILL: u64 = 0
+pub const RALLY: u64 = 1
+pub const WARCRY: u64 = 2
+pub const SNARE: u64 = 3
+pub const FIRESTORM: u64 = 4
+pub const SURGE: u64 = 5
+pub const BARRIER: u64 = 6
+pub const SMOKE: u64 = 7
+pub const TUNNEL: u64 = 8
+pub const LEAP: u64 = 9
+pub const SHOVE: u64 = 10
+pub const FORTIFY: u64 = 11
+pub const VOLLEY: u64 = 12
+pub const DEADEYE: u64 = 13
+pub const FLURRY: u64 = 14
+pub const GATE: u64 = 15
+pub const HEX: u64 = 16
+pub const RAISE: u64 = 17
+pub const WIND: u64 = 18
+pub const BLOOM: u64 = 19
+pub const BREATH: u64 = 20
+/// By the numbers above. A range of 0 means the reach of the unit's own weapon.
+pub const SKILLS: [Skill; 21] = [
+    Skill { name: "none", help: "", aim: .Around, range: 0, rest: 0 }
+    Skill { name: "rally", help: "friends within 2 tiles hit 25% harder in their next go", aim: .Around, range: 2, rest: 3 }
+    Skill { name: "warcry", help: "enemies within 2 tiles do 30% less damage until their next go ends", aim: .Around, range: 2, rest: 3 }
+    Skill { name: "snare", help: "an enemy within 3 tiles can't move in its next go, but not twice in a row. It needs a clear way", aim: .Enemy, range: 3, rest: 3 }
+    Skill { name: "firestorm", help: "does 70% to everyone on and beside a tile you see within 4, friends too, and burns forests", aim: .Ground, range: 4, rest: 3 }
+    Skill { name: "surge", help: "heals a friend within 3 tiles by 40%, through walls too", aim: .Friend, range: 3, rest: 2 }
+    Skill { name: "barrier", help: "a friend within 3 tiles soaks up the next 30 damage, whenever it comes. It works through walls. A second one only fills up the first", aim: .Friend, range: 3, rest: 2 }
+    Skill { name: "smoke", help: "it and the friends beside it are hidden, each until its next go, unless an enemy comes within 2 tiles", aim: .Around, range: 1, rest: 3 }
+    Skill { name: "tunnel", help: "uses up the whole go, and comes up on open ground within 8 tiles", aim: .Ground, range: 8, rest: 3 }
+    Skill { name: "leap", help: "instead of walking, jumps over anything to an enemy as far as it moves, even if it is chilled, and hits 25% harder", aim: .Enemy, range: 4, rest: 3 }
+    Skill { name: "shove", help: "throws an enemy within 2 tiles back by 2 and hurts it by 15 if something is in the way, but no engine and no single great creature. It needs a clear way", aim: .Enemy, range: 2, rest: 2 }
+    Skill { name: "fortify", help: "raises a low wall on a free tile beside it and takes 20% less damage until its next go", aim: .Ground, range: 1, rest: 2 }
+    Skill { name: "volley", help: "does 70% to a squad and everyone beside it, friends too", aim: .Enemy, range: 0, rest: 3 }
+    Skill { name: "deadeye", help: "one attack 50% harder that ignores armour and cover", aim: .Enemy, range: 0, rest: 3 }
+    Skill { name: "flurry", help: "attacks twice, each time 30% weaker", aim: .Enemy, range: 0, rest: 3 }
+    Skill { name: "gate", help: "brings a friend from within 8 tiles, through walls too, to a free tile beside it", aim: .Friend, range: 8, rest: 3 }
+    Skill { name: "hex", help: "an enemy within 4 tiles loses its armour and shield until its next go ends. It works through walls", aim: .Enemy, range: 4, rest: 3 }
+    Skill { name: "raise", help: "your cheapest fallen squad stands up beside it at half strength and has its goes from the next round on", aim: .Around, range: 0, rest: 3 }
+    Skill { name: "wind", help: "a clockwork squad of yours within 3 tiles that has already acted may act again", aim: .Friend, range: 3, rest: 3 }
+    Skill { name: "bloom", help: "spores grow within 2 tiles of a place you see within 4 and poison the enemies on them", aim: .Ground, range: 4, rest: 3 }
+    Skill { name: "breath", help: "does 70% to everyone in a cone 3 tiles long, friends too, but walls, houses, hills, hedges and trees stop it", aim: .Way, range: 3, rest: 3 }
+]
+
+@derive(Copy, std.Json)
+pub struct Stats {
+    pub cost: i32
+    /// Fighters in a full squad, and the health of each.
+    pub size: i32
+    pub health: i32
+    /// Health of a full squad.
+    pub hp: i32
+    /// Taken off every blow that lands.
+    pub armour: i32
+    /// Which of `SHIELDS` it carries, and how strong it is.
+    pub guard: u64
+    pub shield: i32
+    pub class: u64
+    pub moves: i32
+    pub gait: u64
+    pub attack: u64
+    /// Damage of one blow, and the blows each fighter strikes.
+    pub damage: i32
+    pub blows: i32
+    pub near: i32
+    pub far: i32
+    pub sight: i32
+    pub traits: u64
+    pub skill: u64
+}
+
+pub fn Stats.has(s: Stats, trait_bit: u64) -> bool { s.traits & trait_bit != 0 }
+/// Whether nothing on the way stops it.
+pub fn Stats.passes(s: Stats) -> bool { s.gait == FLY || s.has(BLINK) }
+/// Whether it can take shrines and bases. Flyers and engines can't.
+pub fn Stats.holds(s: Stats) -> bool { s.gait != FLY && s.class != ENGINE }
+/// What it can soak up before its health suffers.
+pub fn Stats.soak(s: Stats) -> i32 { if s.guard == BLOCK { 0 } else { s.shield } }
+
+pub struct UnitType { pub id: str, pub faction: str, pub role: str, pub stats: Stats }
+
+/// Everything read from `units.txt` and `matchups.txt`.
+/// `levels` is how rare each unit is, from `levels.txt`: see `parse_levels`. Only recruiting asks for it.
+pub struct Book { pub units: Vec<UnitType>, pub matchups: Vec<i32>, pub levels: Vec<u64> = [] }
+
+pub fn Book.find(b: Book, id: str) -> Option<u64> {
+    for i in 0..b.units.len() {
+        if b.units[i].id == id { return .Some(i) }
+    }
+    .None
+}
+
+/// Percent of its power an attack does to a class (or to `STRUCTURE`).
+pub fn matchup(table: [i32], attack: u64, class: u64) -> i32 { table[attack * COLUMNS + class] }
+
+/// Splits a line into words. Comments and blank lines give none.
+pub fn words(line: str) -> Vec<str> {
+    if line.trim().starts_with("#") { return [] }
+    [w.trim() for w in line.split(" ") if !w.trim().is_empty()]
+}
+
+fn index_in(names: [str], word: str) -> Option<u64> {
+    for i in 0..names.len() {
+        if names[i] == word { return .Some(i) }
+    }
+    .None
+}
+
+pub fn parse_units(text: str) -> Vec<UnitType> fails { BadData } {
+    let out: Vec<UnitType> = []
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1
+        let w = words(raw)
+        if w.is_empty() { continue }
+        if w.len() != 16 { fail bad("units.txt", line, "expected 16 columns, found ${w.len()}") }
+        for u in out {
+            if u.id == w[0] { fail bad("units.txt", line, "${w[0]} is listed twice") }
+        }
+        let span = w[13].split("-")
+        if span.len() != 2 { fail bad("units.txt", line, "range must look like 2-4") }
+        // Damage is one number, or damage and blows as in 12x3.
+        let hits = w[12].split("x")
+        let shield = w[7].split(":")
+        let traits: u64 = 0
+        let skill = NO_SKILL
+        if w[15] != "-" {
+            let names = w[15].split(",")
+            if names.len() > (if names.contains("keen-ears") { 3 } else { 2 }) { fail bad("units.txt", line, "a unit has two abilities at most") }
+            for name in names {
+                if SKILLS.find_index({ k => k.name == name }) is .Some(k) && k != NO_SKILL {
+                    if skill != NO_SKILL { fail bad("units.txt", line, "a unit has one skill at most") }
+                    skill = k
+                } else {
+                    let bit: u64 = 1
+                    traits = traits | (bit << lookup("units.txt", line, "ability", TRAITS, name)?)
+                }
+            }
+        }
+        let size = number("units.txt", line, w[4], 1)?
+        let health = number("units.txt", line, w[5], 1)?
+        let stats = Stats {
+            cost: number("units.txt", line, w[3], 1)?
+            size, health, hp: size * health
+            armour: number("units.txt", line, w[6], 0)?
+            guard: if w[7] == "-" { 0 } else { lookup("units.txt", line, "shield", SHIELDS, shield[0])? }
+            shield: if w[7] == "-" { 0 } else { number("units.txt", line, shield.get_cloned(1) ?? "", 1)? }
+            class: lookup("units.txt", line, "class", CLASSES, w[8])?
+            moves: number("units.txt", line, w[9], 1)?
+            gait: lookup("units.txt", line, "gait", GAITS, w[10])?
+            attack: lookup("units.txt", line, "attack", ATTACKS, w[11])?
+            damage: number("units.txt", line, hits[0], 1)?
+            blows: if hits.len() > 1 { number("units.txt", line, hits[1], 1)? } else { 1 }
+            near: number("units.txt", line, span[0], 1)?
+            far: number("units.txt", line, span[1], 1)?
+            sight: number("units.txt", line, w[14], 1)?
+            traits, skill
+        }
+        // Rules that ask for one and rules that ask for the other must never disagree.
+        if (stats.class == FLYER) != (stats.gait == FLY) { fail bad("units.txt", line, "flyers fly, and nobody else does") }
+        if stats.skill is FIRESTORM | VOLLEY && stats.far == 1 { fail bad("units.txt", line, "${w[0]} needs a range for that skill") }
+        if stats.has(AMBUSH | CHARGE) && stats.far > 1 { fail bad("units.txt", line, "ambush and charge are for melee") }
+        if stats.has(SWOOP) && stats.gait != FLY { fail bad("units.txt", line, "only flyers swoop") }
+        if stats.size > 12 { fail bad("units.txt", line, "a squad has 12 fighters at most") }
+        if stats.far < stats.near { fail bad("units.txt", line, "range must go from near to far") }
+        out.push(UnitType { id: w[0].clone(), faction: w[1].clone(), role: w[2].clone(), stats })
+    }
+    if out.is_empty() { fail bad("units.txt", line, "no units") }
+    out
+}
+
+pub fn parse_matchups(text: str) -> Vec<i32> fails { BadData } {
+    let out: Vec<i32> = []
+    let line: u64 = 0
+    for raw in text.lines() {
+        line += 1
+        let w = words(raw)
+        if w.is_empty() { continue }
+        let row = out.len() / COLUMNS
+        if w.len() != COLUMNS + 1 || row >= ATTACKS.len() || w[0] != ATTACKS[row] {
+            fail bad("matchups.txt", line, "expected the rows blade, spear, arrow, siege, magic with $COLUMNS numbers each")
+        }
+        for i in 1..w.len() { out.push(number("matchups.txt", line, w[i], 0)?) }
+    }
+    if out.len() != ATTACKS.len() * COLUMNS { fail bad("matchups.txt", line, "a row is missing") }
+    out
+}
+
+fn bad(file: str, line: u64, why: str) -> BadData { BadData { file: file.clone(), line, why: why.clone() } }
+
+fn number(file: str, line: u64, word: str, min: i32) -> i32 fails { BadData } {
+    let n = std.num.parse_i64(word) catch { _ => fail bad(file, line, "$word is not a whole number") }
+    if n < min.to_i64() || n > 9999 { fail bad(file, line, "$word must be from $min to 9999") }
+    n.to_i32()
+}
+
+fn lookup(file: str, line: u64, what: str, names: [str], word: str) -> u64 fails { BadData } {
+    let .Some(i) = index_in(names, word) else { fail bad(file, line, "unknown $what $word") }
+    i
+}
+
+pub fn factions(book: Book) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in book.units {
+        if !out.contains(u.faction) { out.push(u.faction.clone()) }
+    }
+    out
+}
+
+/// A random army that spends as many points as it can, from one faction or from all.
+pub fn draft(mut rng: std.rand.Rng, book: Book, faction: Option<str>, points: i32) -> Vec<u64> {
+    let copies = [if faction is .Some(f) && u.faction != f { 0u64 } else { MOST_ALIKE } for u in book.units]
+    draft_from(mut rng, book, copies, points)
+}
+
+/// The most one squad may cost. A lone giant would win a small battle.
+pub fn heaviest(points: i32) -> i32 { points * 3 / 5 }
+
+/// The most all flyers and engines of an army may cost together. Whole armies of them can't be caught.
+pub fn loosest(points: i32) -> i32 { points * 3 / 5 }
+
+/// The most squads of a unit in one army.
+pub const MOST_ALIKE: u64 = 3
+/// Whoever costs this much comes once. Two of the biggest win a rout before an ordinary army has hurt one of them enough.
+pub const ONCE_FROM: i32 = 300
+pub fn Stats.dragon(s: Stats) -> bool { s.skill == BREATH }
+/// How many squads of this unit an army may have, however many a player owns. All dragons count as one unit.
+pub fn Stats.most(s: Stats) -> u64 { if s.dragon() || s.cost >= ONCE_FROM { 1 } else { MOST_ALIKE } }
+/// The squads of an army that count as the same unit as this one.
+pub fn alike(book: Book, army: Vec<u64>, u: u64) -> u64 { [v for v in army if v == u || book.units[u].stats.dragon() && book.units[v].stats.dragon()].len() }
+/// The first unit an army has too many squads of.
+pub fn too_alike(book: Book, army: Vec<u64>) -> Option<u64> { army.find({ u => alike(book, army, u) > book.units[u].stats.most() }) }
+
+/// What the squads that can't take shrines or bases cost together.
+pub fn loose(book: Book, army: Vec<u64>) -> i32 {
+    let sum: i32 = 0
+    for u in army {
+        if !book.units[u].stats.holds() { sum += book.units[u].stats.cost }
+    }
+    sum
+}
+
+/// The same, with only so many copies of each unit to choose from.
+pub fn draft_from(mut rng: std.rand.Rng, book: Book, copies: Vec<u64>, points: i32) -> Vec<u64> requires copies.len() == book.units.len() {
+    let army: Vec<u64> = []
+    let stock = copies.clone()
+    let left = points
+    loop {
+        let room = loosest(points) - loose(book, army)
+        let pool = [u for u in 0..stock.len() if stock[u] > 0 && alike(book, army, u) < book.units[u].stats.most() && book.units[u].stats.cost <= std.num.min(left, heaviest(points)) && (book.units[u].stats.holds() || book.units[u].stats.cost <= room)]
+        if pool.is_empty() { return army }
+        let pick = pool[rng.below(pool.len())]
+        left -= book.units[pick].stats.cost
+        stock[pick] -= 1
+        army.push(pick)
+    }
+}

@@ -1,0 +1,793 @@
+namespace game
+
+// The Play screen: which map, which objective, against whom, with which army.
+
+/// The maps in the order of their history. Maps this list doesn't know come last.
+const HISTORY: [str; 33] = [
+    "First Landing", "Crossroads", "The Gate of Ryole", "The Long Wall", "Border Fort", "The High Nests", "The Iron Door", "The Giants' Table", "The Palm Stone"
+    "The Council Ring", "Four Rivers", "The Great Fair", "The Wedding at Low Ferry", "The Long Peace", "The Jungle Toll", "The Red House", "Rat Market", "The Hatching"
+    "The Kings' War", "The Broken Seal", "The Quarry", "The Drowning", "The Wet Year", "The Long Barrow", "Old Kingdom", "The Stopped Clock", "Twin Towers", "The Burning of Greenhold", "The Swarm Fields", "The Causeway", "The Old Well", "The Last Shrine", "The Thirteenth Night"
+]
+
+fn chapter(b: rules.Board) -> u64 {
+    for i in 0..HISTORY.len() {
+        if HISTORY[i] == b.name { return i }
+    }
+    HISTORY.len()
+}
+
+fn roman(n: u64) -> str {
+    let steps: [(u64, str); 9] = [(100, "C"), (90, "XC"), (50, "L"), (40, "XL"), (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
+    let out = ""
+    let left = n
+    for s in steps {
+        while left >= s.0 {
+            out.push(s.1)
+            left -= s.0
+        }
+    }
+    out
+}
+
+/// About how many minutes a match takes, to the nearest five. Simulated matches need a minute for each hundred
+/// points on the board when people play them. The computer needs a fifth of that for its own turns.
+fn usual_minutes(points: i32, players: u64, people: i32) -> i32 {
+    let each = points / 100
+    let time = each * people + each * (players.to_i32() - people) / 5
+    std.num.max((time + 2) / 5 * 5, 5)
+}
+
+/// The army size closest to what a map is made for.
+fn size_for(b: rules.Board) -> i32 {
+    b.points
+}
+
+/// What a map does by itself: the round and the news. A symmetrical map does the same in several places at once.
+fn coming_to(b: rules.Board) -> Vec<(i32, str)> {
+    let out: Vec<(i32, str)> = []
+    for e in b.happenings {
+        if out.find_index({ c => c.0 == e.round && c.1 == e.text }) is .None { out.push((e.round, e.text.clone())) }
+    }
+    out
+}
+
+fn goal_name(g: rules.Goal) -> str { match g { .Shrines => "Shrines", .Base => "Base", .Rout => "Rout", .Siege => "Siege", .Waves => "Waves" } }
+fn goal_icon(g: rules.Goal) -> i32 { match g { .Shrines => I_SHRINE, .Base => I_FLAG, .Rout => I_SKULL, .Siege => I_KEEP, .Waves => I_FLAME } }
+
+/// How many will play at a table as it is now: a match starts without its open and closed places.
+fn seated(chairs: Vec<online.Chair>) -> u64 { std.num.max(online.sitting(chairs), 2) }
+
+/// The players of the match that is being chosen.
+fn App.players(a: App) -> u64 {
+    let places = a.board().starts.len()
+    if a.line.table.is_empty() { places } else { std.num.min(seated(a.line.table[0].chairs()), places) }
+}
+
+fn goal_rule(g: rules.Goal, b: rules.Board, teams: bool, players: u64) -> str {
+    match g {
+        .Waves => "Together, hold it against ${b.waves()} waves"
+        .Siege => "Take the keep, or hold it ${b.siege_rounds()} rounds"
+        .Shrines => "Hold the most shrines ${rules.shrine_goal(players)} times"
+        // With four places it is always two against two.
+        .Base => if b.starts.len() > 2 { "Two teams: hold an enemy base" } else { "Hold an enemy base for ${rules.base_goal(2)} rounds" }
+        .Rout => if players > 2 && !teams { "Deal the most damage first" } else { "Destroy the enemy" }
+    }
+}
+
+/// How much damage wins a rout among several, for under the mouse, or nothing for the other objectives.
+fn goal_tip(g: rules.Goal, points: i32, teams: bool, players: u64) -> str {
+    if g is .Rout && players > 2 && !teams { "Rout\nWhoever first deals damage worth ${points * rules.rout_share(players) / 100} points wins. A little less will do if every army is smaller than $points points." } else { "" }
+}
+
+/// Why the room can't play on this map, or nothing: everybody in it needs a place, the computers too.
+fn App.too_small(a: App, b: rules.Board) -> Option<str> { if a.line.table.is_empty() { .None } else { online.too_many(a.line.table[0].chairs(), b.starts.len()) } }
+
+/// Choices that a map changed: what it made of each, and what the player had chosen.
+struct Bent { goal: Option<(rules.Goal, rules.Goal)> = .None, points: Option<(i32, i32)> = .None, teams: Option<(bool, bool)> = .None }
+
+/// The player's own choice if the map allows it, otherwise the `other`. Then `bent` keeps the choice for the next map,
+/// unless the player has chosen anew since.
+fn bend<T: Copy + Eq>(mut bent: Option<(T, T)>, now: T, other: T, allows: T -> bool) -> T {
+    let own = if bent is .Some((made, was)) && made == now { was } else { now }
+    let made = if allows(own) { own } else { other }
+    bent = if made == own { .None } else { .Some((made, own)) }
+    made
+}
+
+/// Goes to a map and keeps every choice it allows. What it doesn't allow becomes what it is best for.
+fn App.choose_map(mut a: App, i: u64) {
+    a.map = i
+    let b = a.boards[i].clone()
+    let (teams, goal) = (a.teams, a.goal)
+    a.teams = bend(mut a.bent.teams, teams, false, { t => !t || b.starts.len() == 4 })
+    a.goal = bend(mut a.bent.goal, goal, b.modes[0].goal, { g => b.mode(g) is .Some(_) })
+    a.fit_size()
+}
+
+/// An army size the map is made for.
+fn App.fit_size(mut a: App) {
+    let sizes = a.board().sizes.clone()
+    let now = a.points
+    if !sizes.is_empty() { a.points = bend(mut a.bent.points, now, sizes[0], { n => sizes.contains(n) }) }
+}
+
+/// Goes to one of these maps, unless one of them is chosen already: the first with a place for everybody.
+fn App.choose_among(mut a: App, shown: Vec<u64>) {
+    if shown.contains(a.map) && a.too_small(a.board()) is .None { return }
+    a.choose_map(shown.find({ i => a.too_small(a.boards[i]) is .None }) ?? return)
+}
+
+fn size_words(b: rules.Board) -> str {
+    let out = ""
+    let sizes = sizes_of(b)
+    for i in 0..sizes.len() {
+        let join = if i == 0 { "" } else if i + 1 == sizes.len() { " or " } else { ", " }
+        out.push("$join${sizes[i]}")
+    }
+    out
+}
+
+/// The army sizes of a map, the smallest first. Its file begins with the one it is best for.
+fn sizes_of(b: rules.Board) -> Vec<i32> { [n for n in SIZES if b.sizes.contains(n)] }
+
+/// Whether this screen has been there for a moment. Whoever pressed Enter on the one before, once more in a hurry, doesn't mean this one.
+fn App.settled_in(a: App) -> bool { a.now - a.since > 1.0 }
+
+/// Goes to the Play screen. Whoever has no army on the table gets the one of the last match, or else a saved one that fits.
+fn App.open_play(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    a.go(.Play)
+    if a.same || a.spent() > 0 { return }
+    a.recall_last_army()
+    if a.army_problem().is_empty() { return }
+    if a.ready_army() is .Some(i) { a.take_army(i) }
+}
+
+/// The first saved army made for the size of the match that can go into it.
+fn App.ready_army(a: App) -> Option<u64> {
+    let own = a.mine.copies(a.book)
+    a.armies.find_index({ r => r.points == a.points && r.cost(a.book) <= a.points && not_owned(a.book, r.counts(a.book), own) is .None })
+}
+
+/// The match has another size now. An empty table, or a saved army that nobody has changed, makes way for a saved one of
+/// the new size, if there is one.
+fn App.resized(mut a: App) {
+    if a.same || a.unsaved() { return }
+    let other = a.picked is .Some(i) && i < a.armies.len() && a.armies[i].points != a.points
+    if (other || a.spent() == 0) && a.ready_army() is .Some(n) { a.take_army(n) }
+}
+
+fn App.play_screen(mut a: App, mut kit: Kit) needs { raylib.RL, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    // The host of a room is here to change its match, and goes back there.
+    let hosting = !a.line.table.is_empty()
+    let size = a.points
+    // In a room everybody knows what the host brought.
+    defer if !hosting && a.points != size { a.resized() }
+    if a.header(if hosting { "Change the match" } else { "Play" }, mut kit) {
+        if !hosting { return a.go(.Menu) }
+        // Nothing changes, so the choices are the room's again.
+        a.take_terms(a.line.table[0].game.clone(), a.line.table[0].attacks())
+        return a.go(.Lobby)
+    }
+    let all = content(1480)
+    let x = all.x + 250
+    if hosting { a.friends = true } else {
+        if tab(Area { x, y: 18, w: 260, h: 44 }, "The computer", !a.friends) { a.friends = false }
+        if tab(Area { x: x + 260, y: 18, w: 200, h: 44 }, "Friends", a.friends) { a.friends = true }
+    }
+    let side: i32 = 384
+    let list = Area { x: all.x, y: all.y, w: 348, h: all.h }
+    a.map_list(list)
+    let middle = Area { x: list.x + list.w + 16, y: all.y, w: all.w - list.w - side - 32, h: all.h }
+    map_sheet(a.board(), a.map, a.friends, a.teams || a.goal is .Waves, middle)
+    let right = Area { x: middle.x + middle.w + 16, y: all.y, w: side, h: all.h }
+    panel(right)
+    let y = a.terms_of_play(right.x + 22, right.y + 20, side - 44)
+    if a.friends { a.with_friends(right, y) } else { a.with_computers(right, y) }
+}
+
+const KINDS_OF_MAPS: [str; 5] = ["All", "Duels", "Four", "Sieges", "Waves"]
+
+fn listed(b: rules.Board, kind: u64) -> bool {
+    let siege = b.mode(.Siege) is .Some(_)
+    let waves = b.waves() > 0
+    match kind { 0 => true, 1 => b.starts.len() == 2 && !siege && !waves, 2 => b.starts.len() == 4 && !waves, 3 => siege, _ => waves }
+}
+
+/// The maps as chapters, each with its board.
+fn App.map_list(mut a: App, at: Area) needs { raylib.RL, Lettering } {
+    panel(at)
+    let kind = choices(Area { x: at.x + 14, y: at.y + 14, w: at.w - 28, h: 34 }, [k.clone() for k in KINDS_OF_MAPS], a.listed)
+    // Those without a place for everybody in the room are grey and come last. A click shows them all the same, and the
+    // room doesn't take them.
+    let every = [i for i in 0..a.boards.len() if listed(a.boards[i], kind)]
+    let shown = [i for i in every if a.too_small(a.boards[i]) is .None]
+    for i in every { if a.too_small(a.boards[i]) is .Some(_) { shown.push(i) } }
+    if kind != a.listed {
+        a.listed = kind
+        a.maps = Scroll {}
+        a.choose_among(shown)
+    }
+    let inner = Area { x: at.x + 14, y: at.y + 58, w: at.w - 26, h: at.h - 72 }
+    let tall: i32 = 92
+    let moved: i32 = 0
+    if raylib.RL.IsKeyPressed(raylib.KEY_DOWN) { moved = 1 }
+    if raylib.RL.IsKeyPressed(raylib.KEY_UP) { moved = -1 }
+    if moved != 0 && !shown.is_empty() && Lettering.sheet().awake {
+        let place = (shown.find_index({ i => i == a.map }) ?? 0).to_i32() + moved
+        if place >= 0 && place < shown.len().to_i32() {
+            a.choose_map(shown[place.to_u64()])
+            a.maps.show(inner, place * tall, place * tall + tall)
+        }
+    }
+    // Coming here, the chosen map is in view: a new player's first one is not at the top.
+    if a.maps.y < 0.0 {
+        a.maps.y = 0.0
+        if shown.find_index({ i => i == a.map }) is .Some(p) { a.maps.show(inner, p.to_i32() * tall, p.to_i32() * tall + tall) }
+    }
+    let up = a.maps.clip(inner, shown.len().to_i32() * tall)
+    for n in 0..shown.len() {
+        let i = shown[n]
+        let y = inner.y + n.to_i32() * tall - up
+        if y + tall < inner.y || y > inner.y + inner.h { continue }
+        let row = Area { x: inner.x, y, w: inner.w - 14, h: tall - 6 }
+        let lit = i == a.map
+        let (over, hit) = touched(row)
+        let unfit = a.too_small(a.boards[i])
+        let grey = unfit is .Some(_)
+        if over && unfit is .Some(why) { a.tip = "${a.boards[i].name}\n$why" }
+        slab(if lit { BONE } else if over { STONE_OVER } else { STONE_OFF }, row)
+        let b = a.boards[i]
+        let picture = Area { x: row.x + 8, y: row.y + 7, w: 72, h: 72 }
+        cover(Lettering.paints().vellum, picture, WHITE)
+        chart(b, flag_hues(a.friends, a.teams || a.goal is .Waves), picture.inset(3))
+        if hit { a.choose_map(i) }
+        if grey { fill(picture, raylib.Color { a: 150, ..rgb(0x1c1712) }) }
+        let ink = if lit { SEPIA } else if grey { ASLEEP } else { PAPER }
+        let soft = if lit { FADED } else if grey { ASLEEP } else { DIM }
+        let lines = carved_lines(b.name, row.w - 100, 22)
+        let top = row.y + if lines.len() > 1 { 8 } else { 18 }
+        for l in lines {
+            carve(l, row.x + 92, top, 22, ink)
+            top += 22
+        }
+        text("${roman(i + 1)}   ${b.starts.len()} players, ${size_words(b)} points", row.x + 92, top + 3, 16, soft)
+    }
+    unclip()
+}
+
+/// Breaks words in the game's capitals into lines of at most `w` units.
+fn carved_lines(s: str, w: i32, size: i32) -> Vec<str> needs { raylib.RL, Lettering } {
+    let out: Vec<str> = [""]
+    for word in s.split(" ") {
+        let last = out.len() - 1
+        let longer = if out[last].is_empty() { word.clone() } else { "${out[last]} $word" }
+        if out[last].is_empty() || carved_width(longer, size) <= w { out[last] = longer } else { out.push(word.clone()) }
+    }
+    out
+}
+
+/// A map on parchment with its story.
+fn map_sheet(b: rules.Board, i: u64, friends: bool, allies: bool, at: Area) needs { raylib.RL, Lettering } {
+    parchment(at)
+    let x = at.x + 40
+    let w = at.w - 80
+    let events = coming_to(b)
+    let story = wrap(b.story, w, 20)
+    // The board takes what the words leave.
+    let words = story.len().to_i32() * 24 + if events.is_empty() { 0 } else { 34 + events.len().to_i32() * 40 }
+    let size = carved_lines(b.name, w, 38)
+    let y = at.y + 32
+    for l in size {
+        carve_centred(l, at.x + at.w / 2, y, 38, SEPIA)
+        y += 38
+    }
+    let players = b.starts.len()
+    centred("${if i < HISTORY.len() { "Chapter ${roman(i + 1)}   -   " } else { "" }}$players players   -   ${size_words(b)} points", at.x + at.w / 2, y + 2, 16, FADED)
+    y += 30
+    let room = std.num.max(at.y + at.h - 38 - words - 14 - y, 120)
+    let side = std.num.min(room, w)
+    // Wide boards would leave empty parchment above and below.
+    let tall = std.num.min(side, w * b.h / b.w)
+    chart(b, flag_hues(friends, allies), Area { x, y, w, h: tall })
+    y += tall + 14
+    for l in story {
+        text(l, x, y, 20, SEPIA)
+        y += 24
+    }
+    if events.is_empty() { return }
+    y += 10
+    for e in events {
+        text("Round ${e.0}", x, y, 16, BLOOD)
+        y = std.num.max(paragraph(e.1, x + 74, y, w - 74, 16, SEPIA), y + 20) + 2
+    }
+}
+
+/// The most objectives a map has.
+const OBJECTIVES: i32 = 3
+
+/// Objective, size and sides, each always in the same place. Returns the height below them.
+fn App.terms_of_play(mut a: App, x: i32, y: i32, w: i32) -> i32 needs { raylib.RL, Lettering } {
+    let below = y
+    let players = a.board().starts.len()
+    carve("Objective", x, below, 22, GOLD)
+    below += 28
+    let modes = a.board().modes.clone()
+    for m in modes {
+        let g = m.goal
+        let row = Area { x, y: below, w, h: 37 }
+        let (mx, my) = mouse()
+        if row.has(mx, my) { a.tip = goal_tip(g, a.points, a.paired(g), a.players()) }
+        if choice_row(row, goal_icon(g), goal_name(g), goal_rule(g, a.board(), a.paired(g), a.players()), a.goal == g, a.too_small(a.board()) is .Some(_)) { a.goal = g }
+        below += 39
+    }
+    // Fewer objectives leave their places empty, so nothing below moves when the map or the objective changes.
+    below += 3 + (OBJECTIVES - modes.len().to_i32()) * 39
+    a.points = size_row(a.board(), a.points, Area { x, y: below, w, h: 34 })
+    below += 39
+    // Holding out takes longer than winning.
+    text("about ${usual_minutes(if a.goal is .Waves { a.points * 3 / 2 } else { a.points }, players, if a.friends { players.to_i32() } else { 1 })} minutes", x, below + 10, 16, DIM)
+    if a.same_switch(Area { x: x + w - SAME, y: below, w: SAME, h: 38 }) {
+        a.same = !a.same
+        a.draw = .None
+    }
+    below += 43
+    if a.goal is .Siege {
+        a.attacks = choices(Area { x, y: below, w, h: 38 }, ["You defend", "You attack"], if a.attacks { 1 } else { 0 }) == 1
+    } else if a.goal is .Waves {
+        text("The waves", x, below + 8, 20, PAPER)
+        a.horde = choices(Area { x: x + 114, y: below, w: w - 114, h: 34 }, [l.clone() for l in LEVELS], a.horde)
+    } else if players == 4 && !(a.goal is .Base) {
+        a.teams = choices(Area { x, y: below, w, h: 38 }, ["Free for all", "Two teams"], if a.teams { 1 } else { 0 }) == 1
+    }
+    below + 43
+}
+
+/// The army size: a choice among those the map is made for, or only its number when there is one.
+fn size_row(b: rules.Board, now: i32, at: Area) -> i32 needs { raylib.RL, Lettering } {
+    let sizes = sizes_of(b)
+    text("Army size", at.x, at.y + (at.h - 20) / 2, 20, PAPER)
+    if sizes.len() == 1 {
+        text("${sizes[0]} points", at.x + 114, at.y + (at.h - 20) / 2, 20, DIM)
+        return sizes[0]
+    }
+    sizes[choices(Area { x: at.x + 114, w: at.w - 114, ..at }, ["$n" for n in sizes], sizes.find_index({ n => n == now }) ?? 0)]
+}
+
+/// How wide the switch for the same units is.
+const SAME: i32 = 196
+
+/// Whether everyone builds from the same units. True when it was clicked.
+fn App.same_switch(mut a: App, at: Area) -> bool needs { raylib.RL, Lettering } {
+    let (mx, my) = mouse()
+    if at.has(mx, my) { a.tip = "Same units for all\nChance draws about 20 kinds of squads, and every army is built from those. Nobody needs to own them.${if a.friends { " They are drawn once every place is taken." } else { " Switch it off and on again to draw others." }}" }
+    icon_button(at, I_SCALES, "Same units for all", a.same, true)
+}
+
+/// The copies of each unit the player may use: those they own, or those drawn for a match with the same for all.
+fn App.stock(a: App) -> Vec<u64> {
+    if !a.drawn_units() { return a.mine.copies(a.book) }
+    if a.draw is .Some(number) { online.pool(a.book, number, a.points) } else { Vec.filled(a.counts.len(), 0) }
+}
+
+/// The saved armies are always the player's own.
+fn App.drawn_units(a: App) -> bool { a.same && !(a.screen is .Armies) }
+
+/// Puts the army away when it was chosen from other units than there are now.
+fn App.fresh_units(mut a: App) {
+    let source: Option<(Option<u64>, i32)> = if a.drawn_units() { .Some((a.draw, a.points)) } else { .None }
+    if source == a.chosen_from { return }
+    a.chosen_from = source
+    a.counts = Vec.filled(a.counts.len(), 0)
+    a.army_name = ""
+    a.picked = .None
+    a.settled()
+}
+
+/// An army for a computer player. It is chosen here and goes into the match as it is, so a saved or replayed match has the same.
+fn App.rival_army(mut a: App, level: rules.Level) -> Vec<u64> {
+    if a.same { return rules.draft_from(mut a.rng, a.book, a.stock(), a.points) }
+    // Nobody has measured what a keep or the waves ask for, so there the armies stay as they were.
+    if a.goal is .Siege | .Waves { return rules.draft(mut a.rng, a.book, if level is .Easy { .Some(rules.factions(a.book)[a.rng.below(rules.STARTING)].clone()) } else { .None }, a.points) }
+    let board = a.boards[a.map].clone()
+    rules.rival_army(mut a.rng, a.book, board, a.goal, a.points, level)
+}
+
+/// One of several things to choose, with what it means. A grey one can be looked at but not played.
+fn choice_row(at: Area, i: i32, name: str, help: str, lit: bool, grey: bool) -> bool needs { raylib.RL, Lettering } {
+    let (over, hit) = touched(at)
+    let (kind, sink) = stone_for(lit, true, over)
+    slab(kind, at)
+    let y = at.y + (at.h - 20) / 2 + sink
+    icon(i, at.x + 12, at.y + (at.h - 24) / 2 + sink, 24, if grey { ASLEEP } else if lit { BLOOD } else { DIM })
+    text(name, at.x + 46, y, 20, if lit { SEPIA } else if grey { ASLEEP } else { PAPER })
+    ending(help, at.x + at.w - 14, y + 2, 16, if lit { FADED } else if grey { ASLEEP } else { DIM })
+    hit
+}
+
+const LEVELS: [str; 3] = ["Easy", "Normal", "Hard"]
+
+/// The levels of the computer players: allies against the waves, opponents otherwise.
+fn App.computers(a: App) -> [u64; 3] { if a.goal is .Waves { a.allies } else { a.rivals } }
+
+fn level_of(n: u64) -> rules.Level { if n == 0 { .Easy } else if n == 1 { .Normal } else { .Hard } }
+fn place_of(l: rules.Level) -> u64 { match l { .Easy => 0, .Normal => 1, .Hard => 2 } }
+
+/// What to expect of a computer player, for under the mouse: how it plays, and what army it brings.
+fn App.level_words(a: App, l: rules.Level) -> str {
+    let plays = match l {
+        .Easy => "Easy\nMakes many mistakes and forgets about danger."
+        .Normal => "Normal\nPlays each squad well, but its squads arrive one by one."
+        .Hard => "Hard\nThinks whole rounds ahead, and about what the others could do then."
+    }
+    let any = a.goal is .Siege | .Waves
+    let brings = if a.same { "Its army comes from the same units as yours." } else { match l {
+        .Easy => "Brings one of the four starting factions."
+        .Normal => if any { "Brings squads of any faction." } else { "Brings a sensible army of one or two factions." }
+        .Hard => if any { "Brings squads of any faction." } else { "Picks an army that suits the map and the objective." }
+    } }
+    "$plays\n$brings"
+}
+
+test "the words for a level say what army comes" {
+    provide { std.sys.Host } {
+        let a = load()?
+        a.same = false
+        a.goal = .Rout
+        assert a.level_words(.Easy).contains("four starting factions") && a.level_words(.Hard).contains("suits the map")
+        a.goal = .Waves
+        assert a.level_words(.Easy).contains("four starting factions") && a.level_words(.Hard).contains("any faction")
+        a.same = true
+        for l in [rules.Level.Easy, .Normal, .Hard] { assert a.level_words(l).contains("same units as yours") }
+    }
+}
+
+/// The computer players, the clock and the army, and off it goes.
+fn App.with_computers(mut a: App, at: Area, y: i32) needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    if a.same && a.draw is .None { a.draw = .Some(a.rng.next()) }
+    let x = at.x + 22
+    let w = at.w - 44
+    let below = y
+    text("Turn time", x, below + 8, 20, PAPER)
+    a.clock = online.TIMERS[choices(Area { x: x + 92, y: below, w: w - 92, h: 34 }, clock_names(), online.TIMERS.find_index({ n => n == a.clock }) ?? 0)]
+    below += 38
+    // They come last, because their number depends on the map.
+    let rivals = a.board().starts.len() - 1
+    for i in 0..rivals {
+        // Seats take turns between the teams, so the second rival is on the player's side.
+        let friend = a.goal is .Waves || a.paired(a.goal) && i == 1
+        text(if a.goal is .Waves && rivals > 1 { "Ally ${i + 1}" } else if friend { "Your ally" } else if rivals == 1 { "Computer" } else { "Computer ${i + 1}" }, x, below + 8, 20, PAPER)
+        let levels = Area { x: x + 114, y: below, w: w - 114, h: 34 }
+        let now = choices(levels, [l.clone() for l in LEVELS], a.computers()[i])
+        let (mx, my) = mouse()
+        if levels.has(mx, my) { a.tip = a.level_words(level_of(std.num.min((mx - levels.x) * 3 / levels.w, 2).to_u64())) }
+        if a.goal is .Waves { a.allies[i] = now } else { a.rivals[i] = now }
+        below += 38
+    }
+    let foot = at.y + at.h - 22
+    let why = a.army_row(x, foot - 150, w)
+    // Once for each army: the first click only says that it is small.
+    let small = slight(a.total(), a.points)
+    let told = why.is_empty() && a.told == .Some((a.total(), a.points))
+    let ready = why.is_empty() && a.line.alone()
+    if big_button(Area { x, y: foot - 54, w, h: 54 }, if told { "Fight anyway" } else { "To battle" }, if told { "your army has $small" } else { why }, ready, 0.0) || ready && a.settled_in() && pressed(raylib.KEY_ENTER) {
+        if small.is_empty() || told { a.start_alone() } else { a.told = .Some((a.total(), a.points)) }
+    }
+}
+
+/// What the chosen army is called. One without a name goes by its squads, as a new saved army would.
+fn App.army_title(a: App) -> str {
+    if a.spent() == 0 { return "Your army" }
+    if a.army_name.trim().is_empty() { new_name(a.book, a.counts, a.armies) } else { a.army_name.clone() }
+}
+
+/// The army for the match, with a way to change it: a bright plate with a red seal once there is one. Returns why it
+/// won't do, or nothing. It is 88 units tall.
+fn App.army_row(mut a: App, x: i32, y: i32, w: i32) -> str needs { raylib.RL, Lettering } {
+    let spent = a.total()
+    let at = Area { x, y, w, h: 50 }
+    let none = a.spent() == 0
+    let why = a.army_problem()
+    if none {
+        well(at)
+        icon(I_FLAG, x + 13, y + 13, 24, ASLEEP)
+        carve("No army chosen", x + 52, y + 14, 22, GOLD)
+    } else {
+        let good = why.is_empty()
+        // One far below the limit gets no tick, and its number is as red as one above it.
+        let small = !slight(spent, a.points).is_empty()
+        slab(BONE, at)
+        let wax = Area { x: x + 6, y: y + 6, w: 38, h: 38 }
+        slab(if good && !small { WAX } else { STONE_OFF }, wax)
+        icon(if good && !small { I_CHECK } else { I_WARN }, wax.x + 7, wax.y + 7, 24, if good && !small { 0xfff1dc } else { GOLD })
+        text(if good { "You play" } else { "Doesn't fit" }, x + 54, y + 5, 16, if good { FADED } else { BLOOD })
+        ending("$spent of ${a.points}", x + w - 12, y + 5, 16, if spent > a.points || small { BLOOD } else { FADED })
+        // A long name shrinks first, and only then loses its end.
+        let (name, size) = slim(a.army_title(), w - 66, 22, 16)
+        carve(name, x + 54, y + 23 + (22 - size) / 2, size, SEPIA)
+    }
+    let half = (w - 8) / 2
+    let any = !a.same || a.draw is .Some(_)
+    if icon_button(Area { x, y: y + 54, w: half, h: 34 }, I_FLAG, if none { "Choose" } else { "Change" }, false, any) { a.draft() }
+    if icon_button(Area { x: x + half + 8, y: y + 54, w: half, h: 34 }, I_MIX, "Random", false, any) { a.random_army() }
+    why
+}
+
+/// Why the army can't go into the match, or nothing.
+fn App.army_problem(a: App) -> str {
+    let spent = a.spent()
+    if a.same && a.draw is .None { return "the units aren't drawn yet" }
+    if spent == 0 { return "choose an army first" }
+    if not_owned(a.book, a.counts, a.stock()) is .Some(why) { return why }
+    if spent > a.points { return "your army is ${a.total() - a.points} points too big" }
+    if rules.too_alike(a.book, a.army()) is .Some(u) { return if a.book.units[u].stats.dragon() { "only one dragon in an army" } else { "too many ${title(a.book.units[u].id)}" } }
+    if !online.affordable(a.book, a.army(), a.points) { return if rules.loose(a.book, a.army()) > rules.loosest(a.points) { "too many flyers and engines: 60% of an army at most" } else { "one squad is too heavy for this size" } }
+    if rules.extras_wrong(a.book, a.army(), a.extras, a.points) is .Some(_) { return "the extras don't fit: they cost ${rules.extras_cost(a.extras)} points" }
+    ""
+}
+
+/// A match against the computer, with everything already chosen. While another one waits, it asks first.
+fn App.start_alone(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+    if a.must_ask() { return }
+    if !a.open_table(false) { return }
+    let army = a.army()
+    let players = a.board().starts.len()
+    // The first seat is the player's own.
+    let drafts = [a.rival_army(if i == 0 { .Normal } else { level_of(a.computers()[i - 1]) }) for i in 0..players]
+    let b: Option<Battle> = .None
+    let levels = a.computers()
+    for t in mut a.line.table {
+        for i in 1..a.boards[a.map].starts.len() { t.set_place(i, .Computer(level_of(levels[i - 1]))) }
+        t.set_timer(a.clock)
+        t.bring_with(army, a.extras)
+        let (m, _) = t.start(a.book, drafts)
+        b = .Some(host_battle(mut t, move m, mut a.rng))
+    }
+    a.resumed = b
+}
+
+/// Opening a room for friends, or joining theirs. For the host of a room: bringing the new choices into it.
+fn App.with_friends(mut a: App, at: Area, y: i32) needs { raylib.RL, Lettering, Workshop, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let x = at.x + 22
+    let w = at.w - 44
+    fill(Area { x, y, w, h: 1 }, rgb(0x8a7458))
+    if !a.line.table.is_empty() {
+        let below = paragraph("Everybody keeps their place and clicks Ready again. Whoever's army doesn't fit any more has to change it.", x, y + 14, w, 16, PAPER) + 10
+        let why = a.too_small(a.board()) ?? ""
+        if big_button(Area { x, y: below, w, h: if why.is_empty() { 50 } else { 58 } }, "Use this in the room", why, why.is_empty(), 0.0) { a.change_match() }
+        let _ = paragraph(a.notice, x, below + 62, w, 16, GOLD)
+        return
+    }
+    a.server_row(Area { x, y: y + 12, w, h: 40 })
+    let below = paragraph(if a.relay.is_empty() { "Only needed for friends outside your home.${firewall_note()}" } else { "Friends join with the invite from your room." }, x, y + 58, w, 16, PAPER) + 8
+    let free = a.line.alone()
+    if big_button(Area { x, y: below, w, h: 50 }, "Open a room", "", free, 0.0) && a.open_table(true) { a.go(.Lobby) }
+    let low = std.num.max(at.y + at.h - 190, below + 76)
+    a.update_button(Area { x, y: low + 120, w, h: 32 })
+    fill(Area { x, y: low - 14, w, h: 1 }, rgb(0x8a7458))
+    carve("Join a friend", x, low, 22, GOLD)
+    let entry = Area { x, y: low + 30, w: w - 128, h: 44 }
+    let slip = if Lettering.sheet().awake { a.slip.words() } else { "" }
+    field(if slip.is_empty() { entry } else { a.slip.shaken(entry) }, short(a.code, w - 170, 20), "Paste the invite")
+    // What goes into the dialog on top doesn't belong in here too.
+    if Lettering.sheet().awake {
+        let invite = pasted()
+        if invite.is_empty() { a.slip.typed(mut a.code, 21, false) } else {
+            // An invite comes with a sentence and a server's address. Whoever pastes one wants in.
+            a.code = invite
+            if free { a.call() }
+        }
+    }
+    if button(Area { x: x + w - 120, y: low + 30, w: 120, h: 44 }, "Join", false, free && !a.code.is_empty()) || free && !a.code.is_empty() && pressed(raylib.KEY_ENTER) { a.call() }
+    let _ = paragraph(if slip.is_empty() { a.notice } else { slip }, x, low + 82, w, 16, if slip.is_empty() { GOLD } else { BAD })
+}
+
+test "a numeral for each chapter" {
+    assert roman(1) == "I" && roman(4) == "IV" && roman(9) == "IX" && roman(18) == "XVIII"
+}
+
+test "every map has its place in the history" {
+    provide { std.sys.Host } {
+        let n: u64 = 0
+        for f in std.sys.Fs.list("data/maps")? {
+            assert chapter(rules.parse_board(f.name, std.sys.Fs.read_text("data/maps/${f.name}")?)?) < HISTORY.len()
+            n += 1
+        }
+        assert n == HISTORY.len()
+    }
+}
+
+test "an easy computer player brings one starting faction, and the others bring any" {
+    provide { std.sys.Host } {
+        let a = load()?
+        let starting = rules.factions(a.book).slice(0, rules.STARTING)
+        let seen: Set<str> = Set.new()
+        for _ in 0..40 {
+            let army = a.rival_army(.Easy)
+            let faction = a.book.units[army[0]].faction.clone()
+            assert starting.contains(faction) && army.all({ u => a.book.units[u].faction == faction })
+            seen.insert(faction)
+        }
+        assert seen.len() == rules.STARTING
+        // A normal one brings two factions at most and a hard one three, both within the limits everyone has, and not always the same.
+        let hard: Set<Vec<u64>> = Set.new()
+        for _ in 0..10 {
+            let (normal, army) = (a.rival_army(.Normal), a.rival_army(.Hard))
+            let (from, three): (Set<str>, Set<str>) = (Set.new(), Set.new())
+            for u in normal { from.insert(a.book.units[u].faction.clone()) }
+            for u in army { three.insert(a.book.units[u].faction.clone()) }
+            assert from.len() <= 2 && three.len() <= 3 && a.game().takes(a.book, normal) && a.game().takes(a.book, army)
+            hard.insert(army)
+        }
+        assert hard.len() > 5
+    }
+}
+
+test "the words for an objective count who plays, not the places on the map" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("first-landing", std.sys.Fs.read_text("data/maps/first-landing.txt")?)?
+        assert board.starts.len() == 4
+        let ada = online.Chair { name: "Ada", human: true, free: false, closed: false, level: .None, ready: true, building: false, away: .None, team: 0, extras: 0 }
+        let chairs: Vec<online.Chair> = [ada.clone(), online.Chair { human: false, closed: true, ..ada.clone() }, ada.clone(), online.Chair { human: false, free: true, ..ada.clone() }]
+        assert seated(chairs) == 2 && seated([ada.clone()]) == 2 && seated([ada.clone(), ada.clone(), ada.clone(), ada]) == 4
+        for n in 2..5u64 {
+            assert goal_rule(.Shrines, board, false, n) == "Hold the most shrines ${rules.shrine_goal(n)} times"
+            assert goal_rule(.Rout, board, false, n) == (if n == 2 { "Destroy the enemy" } else { "Deal the most damage first" })
+            assert goal_tip(.Rout, 500, false, n).contains(if n == 4 { "750 points" } else if n == 3 { "625 points" } else { "" }) && goal_tip(.Rout, 500, false, 2).is_empty()
+        }
+        assert goal_rule(.Rout, board, true, 4) == "Destroy the enemy"
+    }
+}
+
+test "small matches are short" {
+    assert usual_minutes(500, 4, 4) == 20
+    assert usual_minutes(1000, 2, 1) == 10
+    assert usual_minutes(500, 4, 1) == 10
+}
+
+test "opening Play corrects an old army size for the chosen map" {
+    provide { std.sys.Host } {
+        let a = load()?
+        a.map = a.boards.find_index({ b => b.name == "First Landing" }) ?? return assert false
+        a.points = 2000
+        a.go(.Play)
+        assert a.points == 500
+        a.points = 3000
+        a.go(.Play)
+        assert a.points == 500
+        let board = a.boards.find({ b => b.sizes.len() > 1 }) ?? return assert false
+        a.map = a.boards.find_index({ b => b.name == board.name }) ?? return assert false
+        a.points = board.sizes[board.sizes.len() - 1]
+        a.go(.Play)
+        assert a.points == board.sizes[board.sizes.len() - 1]
+    }
+}
+
+test "a new player finds an army that fits on Play, before the first match and after it" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("play")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            a.mine = rules.Collection.begin(a.book, rules.factions(a.book)[0])
+            assert store(a.mine).is_empty()
+            a.first_army()
+            // The game is closed before the first match.
+            let b = load()?
+            b.open_play()
+            assert b.map == a.map && b.army() == a.army() && b.army_problem().is_empty()
+            // And after a match to its end, with another map before it in the list.
+            let h = History {}
+            h.keep(history_base() ?? "", Past { id: 1, ended: 0, map: b.board().name.clone(), goal: .Rout, points: b.points, rounds: 9, names: ["Ada", "Ben"], teams: [0, 1], me: 0, people: "", word: "Defeat" }, [])?
+            b.keep_last_army()
+            let c = load()?
+            c.open_play()
+            assert c.map == a.map && c.map > 0 && c.goal is .Rout && c.points == a.points && c.rivals[0] == 1 && c.army() == a.army() && c.army_problem().is_empty()
+            // The Enter that led here doesn't start the match.
+            assert !c.settled_in()
+            c.now += 1.1
+            assert c.settled_in()
+        }
+    }
+}
+
+test "a map offers its own rules, and every choice it allows is kept" {
+    provide { std.sys.Host } {
+        let a = load()?
+        a.goal = .Rout
+        for i in 0..a.boards.len() {
+            // Only what the last map allowed is known here, see the next test for the rest.
+            a.bent = Bent {}
+            let (goal, points) = (a.goal, a.points)
+            a.choose_map(i)
+            let b = a.board()
+            // Any map can be chosen from any other, and is ready to play.
+            assert a.map == i && b.mode(a.goal) is .Some(_) && b.sizes.contains(a.points)
+            assert a.goal == goal || b.mode(goal) is .None
+            assert a.points == points || !b.sizes.contains(points) && a.points == b.sizes[0]
+            // Every size a map has is one an army can be built for.
+            assert sizes_of(b).len() == b.sizes.len() && b.modes.len().to_i32() <= OBJECTIVES
+        }
+        a.map = a.boards.find_index({ b => b.sizes.len() == 2 && b.sizes[0] == 2000 }) ?? return assert false
+        assert size_words(a.board()) == "2000 or 3000"
+        // In order, whatever the file begins with.
+        a.map = a.boards.find_index({ b => b.sizes.len() == 2 && b.sizes[0] == 1000 && b.sizes[1] == 500 }) ?? return assert false
+        assert size_words(a.board()) == "500 or 1000"
+    }
+}
+
+test "looking at a map that doesn't allow the choices leaves them as they were" {
+    provide { std.sys.Host } {
+        let a = load()?
+        let four = a.boards.find_index({ b => b.starts.len() == 4 && b.sizes.len() > 1 && b.mode(.Rout) is .Some(_) && b.mode(.Shrines) is .Some(_) }) ?? return assert false
+        let siege = a.boards.find_index({ b => b.starts.len() == 2 && b.mode(.Siege) is .Some(_) && b.mode(.Rout) is .None && !b.sizes.contains(a.boards[four].sizes[1]) }) ?? return assert false
+        a.choose_map(four)
+        a.goal = .Rout
+        a.points = a.board().sizes[1]
+        a.teams = true
+        let mine = (a.goal, a.points, a.teams)
+        a.choose_map(siege)
+        assert a.goal is .Siege && !a.teams && a.points != mine.1
+        a.choose_map(siege)
+        a.choose_map(four)
+        assert (a.goal, a.points, a.teams) == mine
+        // What is chosen since then counts, one by one.
+        a.choose_map(siege)
+        a.goal = .Shrines
+        a.choose_map(four)
+        assert (a.goal, a.points, a.teams) == (.Shrines, mine.1, true)
+    }
+}
+
+test "another kind of map picks a map of that kind, at a size it is made for" {
+    provide { std.sys.Host } {
+        let a = load()?
+        a.map = a.boards.find_index({ b => b.name == "First Landing" }) ?? return assert false
+        a.points = 500
+        for kind in 1..KINDS_OF_MAPS.len() {
+            let shown = [i for i in 0..a.boards.len() if listed(a.boards[i], kind)]
+            a.choose_among(shown)
+            assert shown.contains(a.map) && a.board().sizes.contains(a.points)
+            let (map, points) = (a.map, a.points)
+            a.choose_among(shown)
+            assert a.map == map && a.points == points
+        }
+    }
+}
+
+test "the box of the chosen army says its name" {
+    provide { std.sys.Host } {
+        let a = load()?
+        for u in a.book.units { a.mine.owned.insert(u.id.clone(), 9) }
+        a.screen = .Play
+        a.fresh_units()
+        assert a.army_title() == "Your army"
+        a.random_army()
+        assert a.army_title() == RANDOM
+        a.army_name = ""
+        assert !a.army_title().is_empty() && a.army_title() != "Your army"
+    }
+}
+
+test "with the same units for all, an army comes from what was drawn" {
+    provide { std.sys.Host } {
+        let a = load()?
+        a.screen = .Play
+        a.same = true
+        a.fresh_units()
+        assert a.army_problem() == "the units aren't drawn yet"
+        a.draw = .Some(5)
+        a.fresh_units()
+        a.random_army()
+        let army = a.army()
+        assert a.army_problem().is_empty() && a.game().takes(a.book, army) && a.game().takes(a.book, a.rival_army(.Easy))
+        // The same draw keeps the army, another size or the player's own squads don't.
+        a.fresh_units()
+        assert a.army() == army
+        a.points += 1000
+        a.fresh_units()
+        assert a.army().is_empty()
+        a.random_army()
+        a.same = false
+        a.fresh_units()
+        assert a.army().is_empty() && a.stock() == a.mine.copies(a.book)
+    }
+}

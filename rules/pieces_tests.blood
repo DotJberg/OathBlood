@@ -1,0 +1,436 @@
+namespace rules
+
+// A squad's turn in pieces: its steps, its one attack, and paths drawn by hand.
+
+fn barred(m: Match, order: Order) -> bool {
+    let copy = m.clone()
+    try { copy.follow(order)?; false } catch { Illegal { .. } => true }
+}
+
+test "a squad walks, shoots and walks on, and no other squad of its player acts in between" {
+    let m = drawn(.Rout, "..........\n..........\n..........")?
+    let bow = m.add(T_BOW, 0, 0, 0, 0)
+    let foot = m.add(T_FOOT, 0, 0, 2, 0)
+    let foe = m.add(T_BOW, 1, 5, 0, 0)
+    m.act(bow, at(1, 0), .Some(.Squad(foe)))?
+    let known = m.known_to(0)
+    assert m.squads[bow].struck && !m.squads[bow].done && m.steps_left(bow, known) == 3 && m.chosen == .Some(bow)
+    assert barred(m, .Act { squad: bow, to: at(1, 0), target: .Some(.Squad(foe)), way: 0 })
+    // It is the squad of this go.
+    assert barred(m, .Act { squad: foot, to: at(1, 2), target: .None, way: 0 })
+    // Across the corner is one step, like a straight one.
+    m.act(bow, at(0, 1), .None)?
+    assert m.squads[bow].at == at(0, 1) && m.squads[bow].spent == 2 && !m.squads[bow].done && barred(m, .Act { squad: bow, to: at(3, 1), target: .None, way: 0 })
+    // With nothing left to do its go ends by itself, and the next player has theirs.
+    m.act(bow, at(2, 1), .None)?
+    assert m.squads[bow].done && m.chosen is .None && m.turn == 1
+    m.act(foe, at(5, 0), .None)?
+    // Going nowhere ends a go too.
+    assert m.turn == 0 && barred(m, .Act { squad: bow, to: at(0, 1), target: .None, way: 0 })
+    m.act(foot, at(0, 2), .None)?
+    assert m.round == 3 && barred(m, .Act { squad: foe, to: at(5, 1), target: .None, way: 0 })
+    // A new round: everyone is ready again.
+    assert m.steps_left(bow, known) == 4 && !m.squads[bow].struck && !m.squads[bow].done && !m.squads[foot].done
+}
+
+test "an enemy fighter holds whoever walks up to it, until it falls" {
+    let m = drawn(.Rout, "..........\n..........\n..........")?
+    let foot = m.add(T_FOOT, 0, 0, 0, 0)
+    let foe = m.add(T_FOOT, 1, 3, 0, 0)
+    let _ = m.add(T_FOOT, 1, 9, 2, 0)
+    m.act(foot, at(2, 0), .None)?
+    assert !m.squads[foot].done && m.steps_left(foot, m.known_to(0)) == 0
+    assert barred(m, .Act { squad: foot, to: at(1, 0), target: .None, way: 0 })
+    m.squads[foe].hp = 1
+    m.act(foot, at(2, 0), .Some(.Squad(foe)))?
+    assert m.squads[foe].hp == 0 && m.steps_left(foot, m.known_to(0)) == 2 && !m.squads[foot].done
+    m.act(foot, at(4, 0), .None)?
+    assert m.squads[foot].at == at(4, 0) && m.squads[foot].done
+    // While the enemy stands, the blow ends the go: there is nothing more to do.
+    let held = drawn(.Rout, "..........")?
+    let a = held.add(T_FOOT, 0, 0, 0, 0)
+    let b = held.add(T_OGRE, 1, 3, 0, 0)
+    held.act(a, at(2, 0), .Some(.Squad(b)))?
+    assert held.squads[b].hp > 0 && held.squads[a].done && held.turn == 1
+}
+
+test "siege moves or fires, and a leap takes the place of the walk" {
+    let m = drawn(.Rout, "..........\n..........\n..........")?
+    let siege = m.add(T_SIEGE, 0, 0, 0, 0)
+    let frog = m.add(T_FROG, 0, 3, 2, 0)
+    let foe = m.add(T_BOW, 1, 5, 0, 0)
+    // Someone else, so the match goes on when the bows are felled.
+    let _ = m.add(T_FOOT, 1, 9, 2, 0)
+    let walked = m.clone()
+    m.plays(siege, at(0, 0), .Some(.Squad(foe)))?
+    assert m.squads[siege].done
+    walked.plays(siege, at(1, 0), .None)?
+    assert !walked.squads[siege].done && barred(walked, .Act { squad: siege, to: at(1, 0), target: .Some(.Squad(foe)), way: 0 })
+    m.plays(frog, at(3, 2), .Some(.Skill(at(5, 0))))?
+    assert m.squads[frog].done && m.squads[frog].at.steps_to(at(5, 0)) == 1
+}
+
+test "a drawn path is walked tile by tile, and only a possible one" {
+    let m = drawn(.Rout, "......\n..#...\n......")?
+    let foot = m.add(T_FOOT, 0, 1, 1, 0)
+    let _ = m.add(T_BOW, 1, 5, 2, 0)
+    let known = m.known_to(0)
+    let around = way_of([at(1, 1), at(1, 2), at(2, 2), at(3, 2), at(3, 1)])
+    let path = m.trace(foot, around, known) ?? []
+    assert [m.board.spot(c) for c in path] == [at(3, 1), at(3, 2), at(2, 2), at(1, 2)]
+    m.follow(.Act { squad: foot, to: at(3, 1), target: .None, way: around })?
+    assert m.squads[foot].at == at(3, 1) && m.squads[foot].spent == 4 && m.squads[foot].origin == at(1, 1)
+    let fresh = drawn(.Rout, "......\n..#...\n......")?
+    let one = fresh.add(T_FOOT, 0, 1, 1, 0)
+    let bad: Vec<Vec<Spot>> = [[at(1, 1), at(2, 1)], [at(1, 1), at(1, 0), at(1, 1)], [at(1, 1), at(0, 1), at(0, 0), at(1, 0), at(2, 0), at(3, 0)]]
+    for way in bad {
+        assert fresh.trace(one, way_of(way), known) is .None
+    }
+    // Leaps, steps up where there is no house, and numbers that mean nothing.
+    assert way_of([at(1, 1), at(3, 1)]) == 0 && barred(fresh, .Act { squad: one, to: at(1, 0), target: .None, way: 7 }) && barred(fresh, .Act { squad: one, to: at(1, 0), target: .None, way: 5 })
+    assert barred(fresh, .Act { squad: one, to: at(0, 0), target: .None, way: way_of([at(1, 1), at(1, 0)]) })
+}
+
+test "a drawn path keeps out of an overwatch that the shortest one walks into" {
+    let m = drawn(.Rout, "........\n........\n........\n........\n........")?
+    let foot = m.add(T_FOOT, 0, 0, 4, 0)
+    // It shoots four tiles far, which is every tile from the fourth column on.
+    let guard = m.add(T_GUARD, 1, 7, 0, 0)
+    let around = way_of([at(0, 4), at(1, 4), at(2, 4)])
+    let safe = m.clone()
+    safe.follow(.Act { squad: foot, to: at(2, 4), target: .None, way: around })?
+    assert safe.squads[foot].hp == 100
+    m.follow(.Act { squad: foot, to: at(3, 3), target: .None, way: way_of([at(0, 4), at(1, 4), at(2, 4), at(3, 3)]) })?
+    assert m.squads[foot].hp < 100 && m.squads[guard].has(FIRED)
+}
+
+test "pieces of a walk are taken back together, but not once one of them showed something" {
+    let m = drawn(.Rout, "....................\n....................")?
+    let foot = m.add(T_FOOT, 0, 6, 0, 0)
+    // Friends who have looked at everything around already.
+    for x in [2i32, 5, 8, 11] { let _ = m.add(T_FOOT, 0, x, 1, 0) }
+    let _ = m.add(T_FOOT, 1, 19, 0, 0)
+    m.act(foot, at(7, 0), .None)?
+    m.act(foot, at(8, 0), .None)?
+    assert m.takes_back(m.turn) == .Some(foot)
+    m.follow(.TakeBack)?
+    assert m.squads[foot].at == at(6, 0) && m.squads[foot].spent == 0 && m.steps_left(foot, m.known_to(0)) == 4
+    let far = m.squads.len() - 2
+    m.act(far, at(12, 1), .None)?
+    assert m.takes_back(m.turn) is .None
+}
+
+test "whoever runs into a hidden enemy walks no farther and may still strike" {
+    let m = drawn(.Rout, "..........")?
+    let foot = m.add(T_FOOT, 0, 0, 0, 0)
+    let cat = m.add(T_CAT, 1, 3, 0, 0)
+    m.act(foot, at(4, 0), .None)?
+    assert m.squads[foot].at == at(2, 0) && !m.squads[foot].done && m.squads[foot].has(HALTED)
+    m.act(foot, at(2, 0), .Some(.Squad(cat)))?
+    assert m.squads[cat].hp < 100 && m.squads[foot].done
+}
+
+test "a charge counts how far it came, not how long it danced" {
+    let m = drawn(.Rout, "..........\n..........")?
+    let horse = m.add(T_HORSE, 0, 2, 0, 0)
+    let foe = m.add(T_BOW, 1, 5, 0, 0)
+    let straight = m.damage(horse, at(4, 0), m.swing(horse, at(4, 0), foe), foe)
+    m.act(horse, at(0, 0), .None)?
+    m.act(horse, at(2, 0), .None)?
+    assert m.squads[horse].spent == 4 && m.run(horse, at(4, 0)) == 2
+    assert m.damage(horse, at(4, 0), m.swing(horse, at(4, 0), foe), foe) == straight
+}
+
+test "computer players shoot and step back out of reach" {
+    let m = drawn(.Rout, "................\n................\n................")?
+    // Two on each side: with one each, whoever goes last in a round goes first in the next, and stepping back hardly helps.
+    for k in 0..2i32 { let _ = m.add(T_BOW, 0, 5 - k, k, 0) }
+    for k in 0..2i32 { let _ = m.add(T_FOOT, 1, 10 + k, k, 0) }
+    for p in 0..2u64 { m.players[p].brought = 200 }
+    let b = Bot.new(m, 1, .Hard)
+    while m.turn == 0 { b.play(mut m)? }
+    assert m.squads[2].hp + m.squads[3].hp < 200
+    for bow in 0..2u64 { for foe in 2..4u64 { assert m.squads[bow].at.steps_to(m.squads[foe].at) > 4 } }
+}
+test "the forecast follows a giant's drawn way, through a house or around it" {
+    let m = drawn(.Rout, ".....\n.22..\n.....")?
+    let g = m.add(T_GIANT, 0, 0, 1, 0)
+    // Somebody who sees into the house.
+    let _ = m.add(T_FOOT, 0, 2, 2, 0)
+    let foe = m.add(T_FOOT, 1, 2, 1, 0)
+    let through: Vec<Spot> = [at(0, 1), at(1, 1), at(1, 0), at(2, 0)]
+    let around: Vec<Spot> = [at(0, 1), at(0, 0), at(1, 0), at(2, 0)]
+    for way in [through.clone(), around.clone()] {
+        let f = m.forecast(g, at(2, 0), foe, NO_SKILL, way_of(way))
+        let then = m.clone()
+        then.follow(.Act { squad: g, to: at(2, 0), target: .Some(.Squad(foe)), way: way_of(way) })?
+        let lost = m.squads[foe].hp + m.squads[foe].shield - then.squads[foe].hp - then.squads[foe].shield
+        assert f.hit.0 <= lost && lost <= f.hit.1
+    }
+    assert m.forecast(g, at(2, 0), foe, NO_SKILL, way_of(through)).hit != m.forecast(g, at(2, 0), foe, NO_SKILL, way_of(around)).hit
+    // What it breaks can't be taken back.
+    assert m.prospect(g, through.slice(1, 4), m.known_to(0)).news == .Some(0)
+}
+
+test "stepping out of sight and back is no ambush" {
+    let m = drawn(.Rout, "..........\n..........")?
+    let cat = m.add(T_CAT, 0, 2, 0, 0)
+    let foe = m.add(T_BOW, 1, 4, 0, 0)
+    assert m.sees(1, cat)
+    m.act(cat, at(1, 0), .None)?
+    assert !m.sees(1, cat) && m.noticed(1, cat, at(3, 0)) && m.swing(cat, at(3, 0), foe).bonus == 0
+    // One that set out hidden still ambushes after a piece of its walk.
+    let far = drawn(.Rout, "..........\n..........")?
+    let sly = far.add(T_CAT, 0, 0, 0, 0)
+    let prey = far.add(T_BOW, 1, 4, 0, 0)
+    far.act(sly, at(1, 0), .None)?
+    assert !far.noticed(1, sly, at(3, 0)) && far.swing(sly, at(3, 0), prey).bonus == AMBUSH_BONUS
+}
+
+test "a gate is no charge" {
+    let m = drawn(.Rout, "............\n............")?
+    let horse = m.add(T_HORSE, 0, 2, 0, 0)
+    let porter = m.add(T_PORTER, 0, 8, 1, 0)
+    let foe = m.add(T_BOW, 1, 9, 0, 0)
+    m.plays(horse, at(1, 0), .None)?
+    m.plays(porter, at(8, 1), .Some(.Skill(at(1, 0))))?
+    let here = m.squads[horse].at
+    assert here.steps_to(at(8, 1)) == 1 && m.squads[horse].spent == 1 && m.swing(horse, here, foe).walked == 0
+}
+
+test "run-down clockwork gets no more steps by walking to its keeper, and its way says so" {
+    let m = drawn(.Rout, "............\n............")?
+    let tin = m.add(T_TIN, 0, 0, 0, 0)
+    let _ = m.add(T_KEY, 0, 6, 0, 0)
+    let _ = m.add(T_BOW, 1, 11, 1, 0)
+    let known = m.known_to(0)
+    assert m.steps_left(tin, known) == 3 && m.prospect(tin, [at(1, 0), at(2, 0), at(3, 0)], known).left == 0
+    m.act(tin, at(3, 0), .None)?
+    assert m.wound_up(tin, at(3, 0)) && m.steps_left(tin, m.known_to(0)) == 0
+    m.end_turn()
+    assert m.steps_left(tin, m.known_to(0)) == 4
+}
+
+/// Two squads each, far from each other, and player 0 has the go.
+fn pairs_apart() -> (Match, [u64; 4]) fails { BadData } {
+    let m = drawn(.Rout, "............\n............\n............")?
+    let all = [m.add(T_FOOT, 0, 0, 0, 0), m.add(T_FOOT, 0, 0, 2, 0), m.add(T_FOOT, 1, 11, 0, 0), m.add(T_FOOT, 1, 11, 2, 0)]
+    (m, all)
+}
+
+fn refuses(m: Match, player: u64, order: Order) -> bool {
+    let copy = m.clone()
+    try { copy.follow_from(player, order)?; false } catch { Illegal { .. } => true }
+}
+
+test "an order out of turn is refused, and done for the round lets all the others stay" {
+    let (m, s) = pairs_apart()?
+    let step = Order.Act { squad: s[2], to: at(10, 0), target: .None, way: 0 }
+    assert refuses(m, 1, step) && refuses(m, 1, .EndTurn) && refuses(m, 1, .TakeBack)
+    m.follow_from(0, .Act { squad: s[0], to: at(1, 0), target: .None, way: 0 })?
+    // The squad of this go, and no other. Ending the go ends only its own.
+    assert refuses(m, 0, .Act { squad: s[1], to: at(1, 2), target: .None, way: 0 }) && refuses(m, 1, step)
+    m.follow_from(0, .EndTurn)?
+    assert m.turn == 1 && m.squads[s[0]].done && !m.squads[s[1]].done && m.goes_left(0) == 1
+    // With no squad chosen it is for all that are left.
+    m.follow_from(1, .EndTurn)?
+    assert m.turn == 0 && m.squads[s[2]].done && m.squads[s[3]].done && m.goes_left(1) == 0 && m.round == 2
+    m.follow_from(0, .EndTurn)?
+    assert m.round == 3 && m.goes_left(0) == 2 && m.goes_left(1) == 2
+}
+
+test "when time is up the squad of the go stops, and whoever chose none is passed over once and stays the second time" {
+    let (m, s) = pairs_apart()?
+    m.act(s[0], at(1, 0), .None)?
+    m.follow(.TimeUp)?
+    assert m.turn == 1 && m.squads[s[0]].done && !m.squads[s[1]].done
+    m.follow(.TimeUp)?
+    assert m.turn == 0 && m.goes_left(1) == 2
+    m.act(s[1], at(1, 2), .None)?
+    m.follow(.EndTurn)?
+    // The second time in a round without an order the rest of them stay, so the others don't wait for nothing.
+    assert m.turn == 1 && m.round == 2
+    m.follow(.TimeUp)?
+    assert m.round == 3 && m.squads[s[2]].at == at(11, 0)
+    // A new round counts anew.
+    let first = m.turn
+    m.follow(.TimeUp)?
+    assert m.round == 3 && m.turn != first && m.goes_left(first) == 2
+}
+
+test "an oath is kept in one's own go, before or after the squad acts, and doesn't use the go up" {
+    let (m, s) = pairs_apart()?
+    m.players[0].people = SAURIANS
+    m.players[0].bowl = m.bowl_size(0)
+    m.squads[s[0]].hp = 10
+    assert m.brims(0) && refuses(m, 1, .Swear { at: at(0, 0), oath: .None })
+    let before = m.clone()
+    before.follow_from(0, .Swear { at: at(0, 0), oath: .None })?
+    assert before.turn == 0 && before.chosen is .None && before.goes_left(0) == 2
+    m.act(s[0], at(1, 0), .None)?
+    m.follow_from(0, .Swear { at: at(1, 0), oath: .None })?
+    assert m.turn == 0 && m.chosen == .Some(s[0]) && m.squads[s[0]].hp > 10 && !m.squads[s[0]].done
+}
+
+test "what hampers a squad in its own go lasts through its next go as well" {
+    let (m, s) = pairs_apart()?
+    m.act(s[0], at(1, 0), .None)?
+    m.mark(s[0], SLOWED)
+    m.mark(s[2], SLOWED)
+    m.idle_round()?
+    // The go it came in doesn't count: that would be no hindrance at all.
+    assert m.squads[s[0]].has(SLOWED) && !m.squads[s[2]].has(SLOWED)
+    m.idle_round()?
+    assert !m.squads[s[0]].has(SLOWED)
+}
+
+test "a guest's view has the order of the goes, how many each player has left, and only their own side's chosen squad" {
+    let (m, s) = pairs_apart()?
+    let blank = drawn(.Rout, "............\n............\n............")?
+    m.act(s[0], at(1, 0), .None)?
+    let mine = sent(m, blank, 0, blank.board)?
+    let theirs = sent(m, blank, 1, blank.board)?
+    assert mine.order == m.order && theirs.order == m.order && mine.turn == 0 && theirs.turn == 0
+    assert mine.chosen == .Some(s[0]) && theirs.chosen is .None
+    m.end_turn()
+    let later = sent(m, blank, 1, blank.board)?
+    assert later.goes_left(0) == 1 && later.goes_left(1) == 2 && later.turn == 1 && later.goes == mine.goes + 1
+}
+
+test "a diagonal counts as one, for steps, for shots and on a drawn way" {
+    let m = drawn(.Rout, ".......\n.......\n.......\n.......\n.......\n.......")?
+    assert at(0, 0).steps_to(at(4, 4)) == 4 && at(0, 0).steps_to(at(5, 2)) == 5 && at(3, 1).steps_to(at(2, 2)) == 1
+    let foot = m.add(T_FOOT, 0, 0, 0, 0)
+    let _ = m.add(T_FOOT, 1, 6, 5, 0)
+    let known = m.known_to(0)
+    let r = m.reach(foot, known)
+    assert r.cost[m.board.cell(at(4, 4))] == 4 && r.cost[m.board.cell(at(4, 0))] == 4 && r.cost[m.board.cell(at(5, 5))] == -1
+    // Among equally short ways it takes the straight one, and no zigzag.
+    assert [m.board.spot(c) for c in r.path(m.board.cell(at(4, 0)))] == [at(4, 0), at(3, 0), at(2, 0), at(1, 0)]
+    assert [m.board.spot(c) for c in r.path(m.board.cell(at(4, 4)))] == [at(4, 4), at(3, 3), at(2, 2), at(1, 1)]
+    // An archer reaches four tiles in every direction, and the tile at its corner is too near.
+    let bow = m.stats[T_BOW]
+    assert m.can_hit(bow, at(0, 5), at(4, 1), 0) && m.can_hit(bow, at(0, 5), at(4, 5), 0) && !m.can_hit(bow, at(0, 5), at(5, 1), 0) && !m.can_hit(bow, at(0, 5), at(1, 4), 0)
+    let way = way_of([at(0, 0), at(1, 1), at(2, 1), at(3, 2)])
+    assert [m.board.spot(c) for c in m.trace(foot, way, known) ?? []] == [at(3, 2), at(2, 1), at(1, 1)]
+    m.follow(.Act { squad: foot, to: at(3, 2), target: .None, way })?
+    assert m.squads[foot].at == at(3, 2) && m.squads[foot].spent == 3
+}
+
+test "nobody squeezes past a corner on foot, but a blow reaches around one" {
+    // One wall beside the step is enough to stop it, and so is a hedge, a rock or deep water.
+    for thing in ["#", "h", "o", "~"] {
+        let m = drawn(.Rout, "....\n.$thing..\n....")?
+        let foot = m.add(T_FOOT, 0, 0, 1, 0)
+        let eagle = m.add(T_EAGLE, 0, 2, 1, 0)
+        let foe = m.add(T_FOOT, 1, 1, 0, 0)
+        let known = m.known_to(0)
+        assert m.reach(foot, known).cost[m.board.cell(at(1, 2))] == 2 && m.trace(foot, way_of([at(0, 1), at(1, 2)]), known) is .None
+        // Whoever flies doesn't care, and a blow goes around the corner.
+        assert m.reach(eagle, known).cost[m.board.cell(at(1, 2))] == 1
+        assert m.board.next_to(at(0, 1), at(1, 0)) && m.can_attack(foot, at(0, 1), .Squad(foe), known)
+    }
+    // Slow ground beside the step is no corner: a wood, a hill.
+    for thing in ["f", "^", "."] {
+        let m = drawn(.Rout, "....\n.$thing..\n....")?
+        let foot = m.add(T_FOOT, 0, 0, 1, 0)
+        assert m.reach(foot, m.known_to(0)).cost[m.board.cell(at(1, 2))] == 1
+    }
+    // Between two walls whose corners touch nobody walks, strikes or is thrown. A hedge is as good as a wall there.
+    let hedged = drawn(.Rout, "....\n..h.\n.#..\n....")?
+    assert !hedged.board.next_to(at(2, 2), at(1, 1)) && hedged.board.next_to(at(1, 1), at(2, 0))
+    let m = drawn(.Rout, "......\n..#...\n.#....\n......\n......\n......")?
+    let tide = m.add(T_TIDE, 0, 2, 2, 0)
+    let foe = m.add(T_FOOT, 1, 1, 1, 0)
+    let known = m.known_to(0)
+    assert m.reach(tide, known).cost[m.board.cell(at(1, 1))] == -1 && !m.board.next_to(at(2, 2), at(1, 1)) && !m.can_attack(tide, at(2, 2), .Squad(foe), known)
+    // Thrown across a corner it lands two tiles off. Against a corner it stays, and that hurts.
+    m.jump(foe, at(3, 3))
+    m.shove(tide, at(2, 2), foe)
+    assert m.squads[foe].at == at(5, 5) && m.squads[foe].hp == 100
+    m.jump(tide, at(4, 2))
+    m.jump(foe, at(3, 1))
+    m.shove(tide, at(4, 2), foe)
+    assert m.squads[foe].at == at(3, 1) && m.squads[foe].hp == 100 - SHOVE_DAMAGE
+}
+
+test "nobody slips between two enemies who stand corner to corner" {
+    let m = drawn(.Rout, ".....\n.....\n.....\n.....")?
+    let foot = m.add(T_FOOT, 0, 1, 1, 0)
+    let eagle = m.add(T_EAGLE, 0, 0, 0, 0)
+    // Archers, who hold nobody that walks past them.
+    let one = m.add(T_BOW, 1, 2, 1, 0)
+    let two = m.add(T_BOW, 1, 1, 2, 0)
+    let known = m.known_to(0)
+    assert m.reach(foot, known).cost[m.board.cell(at(2, 2))] == 3 && m.trace(foot, way_of([at(1, 1), at(2, 2)]), known) is .None
+    assert barred(m, .Act { squad: foot, to: at(2, 2), target: .None, way: way_of([at(1, 1), at(2, 2)]) })
+    assert m.reach(eagle, known).cost[m.board.cell(at(2, 2))] == 2
+    // One of them alone leaves the corner open, and so does a friend in the place of the other.
+    m.jump(two, at(4, 3))
+    assert m.reach(foot, m.known_to(0)).cost[m.board.cell(at(2, 2))] == 1
+    m.jump(eagle, at(1, 2))
+    assert m.reach(foot, m.known_to(0)).cost[m.board.cell(at(2, 2))] == 1
+    m.jump(eagle, at(0, 0))
+    // Two that it doesn't know of stop it all the same: it stays where it is, as when it walks into one.
+    m.jump(two, at(1, 2))
+    let blind: Vec<bool> = [true, true, false, false]
+    assert m.trace(foot, way_of([at(1, 1), at(2, 2)]), blind) is .Some(_)
+    let _ = m.walk(foot, [m.board.cell(at(2, 2))])
+    assert m.squads[foot].at == at(1, 1) && m.squads[one].hp == 100
+}
+
+test "doors, windows and stairs are used straight, and a blow goes through them straight" {
+    // A house of one floor: the door is in front on the left, at (2, 1), and windows are in front and behind.
+    let m = drawn(.Rout, "......\n..11..\n......\n......")?
+    let foot = m.add(T_FOOT, 0, 1, 2, 0)
+    let foe = m.add(T_FOOT, 1, 2, 1, 0)
+    let known = m.known_to(0)
+    assert m.board.crossing(at(2, 2), at(2, 1)) is .Door && m.board.crossing(at(3, 2), at(3, 1)) is .Climb
+    // From the tile at the corner of the door nobody strikes in, and nobody walks in without the step before the door.
+    assert !m.board.next_to(at(1, 2), at(2, 1)) && !m.can_attack(foot, at(1, 2), .Squad(foe), known) && m.can_attack(foot, at(2, 2), .Squad(foe), known)
+    m.jump(foe, at(5, 3))
+    let r = m.reach(foot, m.known_to(0))
+    assert r.cost[m.board.cell(at(2, 1))] == 2 && r.cost[m.board.cell(at(3, 1))] == 3
+    // Around the corner of the house the way is not cut short either.
+    assert r.cost[m.board.cell(at(1, 0))] == 2 && r.cost[m.board.cell(at(2, 0))] == 3
+    // Under one roof the rooms are open to each other, across the corner too.
+    let n = drawn(.Rout, "......\n..22..\n..22..\n......")?
+    let up = n.add(T_FOOT, 0, 2, 1, 1)
+    let near = n.add(T_FOOT, 1, 3, 2, 1)
+    assert n.board.next_to(Spot { x: 2, y: 1, floor: 1 }, Spot { x: 3, y: 2, floor: 1 }) && n.can_attack(up, n.squads[up].at, .Squad(near), n.known_to(0))
+    // The stairs are in the back corner on the left, and only on their tile does anyone change floors.
+    n.jump(near, at(5, 3))
+    let r = n.reach(up, n.known_to(0))
+    assert r.cost[n.board.cell(at(2, 1))] == 1 && r.cost[n.board.cell(at(3, 2))] == 2 && r.cost[n.board.cell(Spot { x: 3, y: 2, floor: 1 })] == 1
+    assert way_of([Spot { x: 2, y: 1, floor: 1 }, at(3, 2)]) == 0
+}
+
+test "on no map does a step across a corner lead where nobody could walk straight" {
+    provide { std.sys.Host } {
+        let wrong: Vec<str> = []
+        for b in all_maps()? {
+            for gait in [FOOT, HOOF, WHEEL] {
+                let steps = [step_cost(t, gait, false) for t in b.tiles]
+                let far = b.flood([b.starts[0].base], steps, b.corners(steps), true)
+                // The same with straight steps only, as it was before a diagonal counted as one.
+                let seen = Vec.filled(steps.len(), false)
+                let next: Vec<u64> = [b.tile_index(b.starts[0].base.x, b.starts[0].base.y)]
+                seen[next[0]] = true
+                let k: u64 = 0
+                while k < next.len() {
+                    let p = b.spot(next[k] * FLOORS.to_u64())
+                    k += 1
+                    for side in STRAIGHT {
+                        let q = Spot { x: p.x + side.0, y: p.y + side.1 }
+                        if !b.has(q.x, q.y) || seen[b.tile_index(q.x, q.y)] || steps[b.tile_index(q.x, q.y)] >= NO_WAY || b.hurdle(p, q) >= FAR_AWAY { continue }
+                        seen[b.tile_index(q.x, q.y)] = true
+                        next.push(b.tile_index(q.x, q.y))
+                    }
+                }
+                let leaks = [t for t in 0..steps.len() if (far[t] < FAR_AWAY) != seen[t]]
+                if !leaks.is_empty() { wrong.push("${b.name}: ${leaks.len()} tiles for gait $gait, the first at ${b.spot(leaks[0] * FLOORS.to_u64()).x},${b.spot(leaks[0] * FLOORS.to_u64()).y}") }
+            }
+        }
+        assert std.text.join(wrong, "; ") == ""
+    }
+}

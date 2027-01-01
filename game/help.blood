@@ -1,0 +1,252 @@
+namespace game
+
+// The rules on nine pages, the shortest first, over any screen, in a battle too. Numbers come from the rules themselves, so they can't go stale.
+
+const PAGES: [str; 9] = ["Basics", "Winning", "Turns", "Match-ups", "Ground", "Shields and effects", "Abilities", "Skills", "Oaths"]
+
+fn Kit.pages(mut k: Kit, book: rules.Book) needs { raylib.RL, Lettering } {
+    curtain()
+    let room = Lettering.sheet()
+    let (w, h) = (std.num.min(room.w - 40, 1240), std.num.min(room.h - 40, 860))
+    let at = Area { x: (room.w - w) / 2, y: (room.h - h) / 2, w, h }
+    panel(at)
+    if icon_button(Area { x: at.x + w - 74, y: at.y + 20, w: 50, h: 46 }, I_CROSS, "", false, true) { k.help = false }
+    // Each tab gets the room its name needs, and the same share of the rest.
+    let long: i32 = 0
+    for p in PAGES { long += carved_width(p, 22) }
+    let spare = (w - 130 - long) / PAGES.len().to_i32()
+    let x = at.x + 28
+    for i in 0..PAGES.len() {
+        let wide = carved_width(PAGES[i], 22) + spare
+        if tab(Area { x, y: at.y + 20, w: wide, h: 46 }, PAGES[i], k.page == i) { k.page = i }
+        x += wide
+    }
+    if pressed(raylib.KEY_RIGHT) || pressed(raylib.KEY_TAB) { k.page = (k.page + 1) % PAGES.len() }
+    if pressed(raylib.KEY_LEFT) { k.page = (k.page + PAGES.len() - 1) % PAGES.len() }
+    let leaf = Area { x: at.x + 22, y: at.y + 78, w: w - 44, h: h - 100 }
+    parchment(leaf)
+    let a = leaf.inset(34)
+    match k.page {
+        0 => help_basics(a)
+        1 => help_winning(a)
+        2 => help_turns(a)
+        3 => help_matchups(book, a)
+        4 => help_ground(a)
+        5 => help_shields(a)
+        6 => help_gifts(a, 0, rules.TRAITS.len())
+        7 => help_gifts(a, rules.TRAITS.len(), GIFTS)
+        _ => k.help_oaths(book, a)
+    }
+}
+
+/// Entries with a heading, in columns that fill up evenly. Letters shrink only when the page would run over.
+fn entries(a: Area, list: Vec<(i32, str, str)>, columns: i32) needs { raylib.RL, Lettering } {
+    let size: i32 = if flow(a, list, columns, 20, false) <= a.y + a.h { 20 } else { 16 }
+    let _ = flow(a, list, columns, size, true)
+}
+
+/// Puts each entry where there is most room. Returns how far down they reach.
+fn flow(a: Area, list: Vec<(i32, str, str)>, columns: i32, size: i32, seen: bool) -> i32 needs { raylib.RL, Lettering } {
+    let step = a.w / columns
+    let low: Vec<i32> = Vec.filled(columns.to_u64(), a.y)
+    for e in list {
+        let c: u64 = 0
+        for n in 1..low.len() {
+            if low[n] < low[c] { c = n }
+        }
+        let (x, y) = (a.x + c.to_i32() * step, low[c])
+        low[c] = y + (if size < 20 { 40 } else { 44 }) + wrap(e.2, step - 70, size).len().to_i32() * (size + size / 5)
+        if !seen { continue }
+        // What helps is green, and has a star for those who see no green.
+        icon(e.0, x, y, 28, if e.0 == I_STAR { 0x4a6a1e } else { BLOOD })
+        carve(e.1, x + 38, y, 24, SEPIA)
+        let _ = paragraph(e.2, x + 38, y + 29, step - 70, size, SEPIA)
+    }
+    let most: i32 = 0
+    for n in low { most = std.num.max(most, n) }
+    most
+}
+
+/// All that a first match needs. The other pages have the rest.
+fn help_basics(a: Area) needs { raylib.RL, Lettering } {
+    let list: [(i32, str, str); 4] = [
+        (I_BOOT, "Move", "Click one of your squads. The pale tiles are as far as it can go. Click one to choose it, and once more to walk there.")
+        (I_SWORDS, "Attack", "Point at an enemy: a box shows what your attack would do and what comes back. Click to attack. Each squad attacks once a round.")
+        (I_HOURGLASS, "End your turn", "You play one squad, then the next player plays one. Your turn ends when that squad can do nothing more, or click the big red button.")
+        (I_SHRINE, "Win", "The bar at the top says what this match is about. Point at it to read how to win. In a match for shrines, stand on a shrine when a round ends to take it, and hold more of them than anyone else.")
+    ]
+    let step = (a.h - 40) / list.len().to_i32()
+    for n in 0..list.len() {
+        let y = a.y + n.to_i32() * step
+        icon(list[n].0, a.x, y, 56, BLOOD)
+        carve(list[n].1, a.x + 84, y, 38, SEPIA)
+        let _ = paragraph(list[n].2, a.x + 84, y + 46, std.num.min(a.w - 84, 900), 24, SEPIA)
+    }
+    text("F1 opens these pages at any time, in a match too. The other pages tell you more.", a.x, a.y + a.h - 24, 20, FADED)
+}
+
+fn help_turns(a: Area) needs { raylib.RL, Lettering } {
+    entries(a, [
+        (I_HOURGLASS, "Your turn", "You play one squad, then the next player plays one, until all squads have played. Then a new round begins, and whoever began the last one begins it last. A squad has its moves and one attack or skill, in any order and in parts: move a little, shoot, move on. Your first order chooses the squad. The bar at the top shows whose turn it is and how many squads each player has left. Point at an enemy before you attack: a box shows the damage, the reasons, and what comes back.")
+        (I_LENS, "Your path", "Click a tile to take the shortest path, or drag from the squad across the tiles to draw your own. A step across a corner counts as one, like a straight one, and so does range. Nobody squeezes past the corner of a wall, a house, rocks, a hedge or deep water. An eye on the path marks where the squad first sees new ground. From there on you can't take the move back. A red arrow marks where an enemy on overwatch would shoot.")
+        (I_SWORDS, "Fighting", "Only soldiers who are still standing strike back, so attack first and attack together. Every other friend beside the target adds ${rules.FLANK_BONUS}% damage. Beside means all eight tiles around.")
+        (I_BOOT, "Holding a line", "A squad that moves beside an enemy who fights hand to hand must stop there, unless it flies. It can move on when that enemy falls or is thrown back. So a front line protects the squads behind it.")
+        (I_EYE, "Fog", "You see what your squads see. They look in straight lines: over low things, and through doors and windows into the nearest rooms. Walls, rocks, hedges, forests, hills and buildings block the view until something breaks them. Squads in forests and tall crops stay hidden until you are within ${rules.FIND_RANGE} tiles or they attack. Squads with Stealth hide anywhere: an attack shows only the tile it was made from, and from hiding it hits ${rules.STEALTH_BONUS}% harder. A question mark shows where an enemy went out of sight. Crossed swords with rings show where a squad with Keen ears heard a fight.")
+    ], 2)
+}
+
+fn help_winning(a: Area) needs { raylib.RL, Lettering } {
+    entries(a, [
+        (I_SHRINE, "Shrines", "Stand on a shrine when a round ends and it is yours, until an enemy stands there when one ends. To win, hold more shrines than anyone else when a round ends: ${rules.shrine_goal(2)} times in a duel, ${rules.shrine_goal(4)} times with more players. Each shrine you hold also gives ${rules.SHRINE_HEALS} health a round to your squad that needs it most, whatever the objective. Flyers and engines can't take shrines.")
+        (I_FLAG, "Bases", "Keep a squad on an enemy base for ${rounds(rules.base_goal(2))} in a duel, or ${rounds(rules.base_goal(4))} with more players. Then they are out.")
+        (I_KEEP, "Siege", "One side holds a keep. The other side must take it before the last round is over: stand on the keep when a round begins, and still when it ends.")
+        (I_FLAME, "Waves", "You and your friends hold one shrine against ${rules.HORDE}. It comes in waves, every ${rules.WAVE_EVERY} rounds, and each wave is stronger. The shrine falls the way a keep does. Beat the last wave, or hold out until the last round is over.")
+        (I_SKULL, "Rout", "With two sides: destroy the enemy army. An army with less than ${rules.FLEE_PERCENT}% of its points left flees. With three sides: be the first to deal damage worth ${rules.rout_share(3)}% of the largest army, or ${rules.rout_share(4)}% with four.")
+        (I_COIN, "Coins", "The winner of a match gets ${rules.WINNER_PAY} coins and one more for every ${rules.POINTS_A_COIN} points of an army, a winner in a team three quarters of that, and a loser half. A match lost before round ${rules.FULL_PAY_ROUND} pays less. Recruiting costs ${rules.ANY_BOX} coins. An extra copy of a unit brings ${rules.TRADE_PAY}. An army may have ${rules.MOST_ALIKE} squads of one kind, if you own that many, but only one of a kind that costs ${rules.ONCE_FROM} points or more, and only one dragon.")
+    ], 2)
+}
+
+fn help_matchups(book: rules.Book, a: Area) needs { raylib.RL, Lettering } {
+    text("How much of its damage each weapon does to each kind of target.", a.x, a.y, 20, FADED)
+    let first: i32 = 170
+    let step = (a.w - first) / 7
+    for c in 0..7u64 {
+        carve_centred(if c == rules.STRUCTURE { "Structures" } else { title(rules.CLASSES[c]) }, a.x + first + c.to_i32() * step + step / 2, a.y + 38, 24, SEPIA)
+    }
+    for r in 0..rules.ATTACKS.len() {
+        let y = a.y + 74 + r.to_i32() * 46
+        icon(attack_icon(r), a.x, y + 7, 28, BLOOD)
+        carve(title(rules.ATTACKS[r]), a.x + 40, y + 7, 24, SEPIA)
+        for c in 0..7u64 {
+            let n = rules.matchup(book.matchups, r, c)
+            let cell = Area { x: a.x + first + c.to_i32() * step + 3, y, w: step - 6, h: 42 }
+            fill(cell, if n >= 110 { tint(0x5d7d2c, 150) } else if n <= 75 { tint(0xa8432e, 130) } else { tint(0x8a6a3a, 50) })
+            centred(if n == 0 { "never" } else { "$n%" }, cell.x + cell.w / 2, y + 10, 20, SEPIA)
+        }
+    }
+    let low = Area { y: a.y + 318, h: a.h - 318, ..a }
+    entries(low, [
+        (I_CUIRASS, "Armour", "Armour is taken off every blow, but a third of the blow always gets through. So many small blows do little against armour. Big blows are wasted on small soldiers, because one blow fells one soldier at most.")
+        (I_BOW, "Clear shots", "Arrows fly in straight lines, the way squads see: over low things, and through windows into the nearest rooms. A squad right behind a building can only be shot from a tower close by.")
+        (I_SPEAR, "Spears, riders and monsters", "Squads with Brace strike first when cavalry, a monster, a dragon or a squad with Charge attacks them.")
+        (I_STAR, "What adds up", "A leader within ${rules.LEADER_RANGE} tiles adds ${rules.LEADER_BONUS}% damage. Arrows from higher ground do ${rules.HEIGHT_BONUS}% more.")
+        (I_MIX, "Luck", "Luck changes the damage by up to ${rules.LUCK}%, up or down. Attacks never miss.")
+        (I_BOULDER, "Siege", "A siege engine moves or shoots in a turn, never both, and it doesn't strike back. Its shots fly over walls.")
+    ], 3)
+}
+
+fn help_ground(a: Area) needs { raylib.RL, Lettering } {
+    let (half, full) = ("${rules.HALF_COVER}%", "${rules.FULL_COVER}%")
+    let rows: Vec<(str, rules.Tile, str, str)> = [
+        ("Open ground", rules.Tile { ground: .Plain }, "", "")
+        ("Road", rules.Tile { ground: .Road }, "", "wheels roll well here")
+        ("Forest", rules.Tile { ground: .Forest }, "$half inside", "blocks the view and hides squads in it")
+        ("Hill", rules.Tile { ground: .Hill }, "", "see farther, and arrows hit harder downhill")
+        ("Low wall", rules.Tile { ground: .LowWall }, "$half behind it", "no cover against a squad on a hill")
+        ("Rubble", rules.Tile { ground: .Rubble }, "$half in or behind it", "")
+        ("Carts, crates", rules.Tile { ground: .Crates }, "$half behind them", "can be smashed and burnt")
+        ("Powder", rules.Tile { ground: .Powder }, "$half behind it", "any hit or fire blows it up: ${rules.POWDER_DAMAGE} damage within a tile")
+        ("Rocks", rules.Tile { ground: .Rocks }, "$full behind them", "can't be destroyed")
+        ("Trench", rules.Tile { ground: .Trench }, "$full inside", "no cover against a squad on a hill")
+        ("Hedge", rules.Tile { ground: .Hedge }, "", "blocks the view, and burns")
+        ("Tall crops", rules.Tile { ground: .Crops }, "", "hide squads in them, and burn")
+        ("Building", rules.Tile { ground: .Building, floors: 2 }, "$full inside", "one squad on each tile of each floor, upper floors see far")
+        ("Wall", rules.Tile { ground: .Wall }, "$full behind it", "can be destroyed")
+        ("Spores", rules.Tile { ground: .Plain, spores: true }, "", "sporelings with Rooted heal and stand firm on them")
+        ("Ford", rules.Tile { ground: .Ford }, "", "")
+        ("Deep water", rules.Tile { ground: .Water }, "", "only for swimmers and flyers")
+        ("Marsh", rules.Tile { ground: .Marsh }, "", "")
+        ("Bridge", rules.Tile { ground: .Bridge }, "", "can be destroyed, with every squad on it")
+    ]
+    let columns: [(str, i32); 6] = [("Ground", 44), ("Cover", 200), ("On foot", 420), ("Hooves", 520), ("Wheels", 620), ("Good to know", 720)]
+    for c in columns { carve(c.0, a.x + c.1, a.y, 24, SEPIA) }
+    let step = std.num.min((a.h - 40 - 100) / rows.len().to_i32(), 38)
+    for i in 0..rows.len() {
+        let r = rows[i]
+        let y = a.y + 36 + i.to_i32() * step
+        if i % 2 == 0 { fill(Area { x: a.x - 6, y, w: a.w + 12, h: step }, tint(0x8a6a3a, 40)) }
+        let size = std.num.min(step - 2, 28)
+        let tile = Area { x: a.x + 2 + (28 - size) / 2, y: y + (step - size) / 2, w: size, h: size }
+        fill(tile, tint(0x7d8a4e, 70))
+        map_symbol(symbol_of(r.1, 3) ?? 19, tile)
+        outline(tile, 1, tint(FADED, 170))
+        let line = y + (step - 22) / 2
+        text(r.0, a.x + 44, line, 20, SEPIA)
+        text(if r.2.is_empty() { "none" } else { r.2 }, a.x + 200, line, 20, if r.2.is_empty() { FADED } else { BLOOD })
+        for g in 0..3u64 {
+            let cost = if r.1.ground is .Wall { rules.NO_WAY } else { rules.step_cost(r.1, g, false) }
+            text(if cost >= rules.NO_WAY { "blocked" } else if cost == 1 { "1 move" } else { "$cost moves" }, a.x + 420 + g.to_i32() * 100, line, 20, if cost >= rules.NO_WAY { FADED } else { SEPIA })
+        }
+        text(short(r.3, a.w - 720, 20), a.x + 720, line, 20, SEPIA)
+    }
+    let y = a.y + 36 + rows.len().to_i32() * step + 14
+    let _ = paragraph("Cover stops part of every ranged attack. It only counts against shots that cross it: walk around a wall and its cover is gone. Light squads get all of it. Heavy squads get $half at most. Cavalry, monsters and engines get cover only from walls, rocks and buildings, and only $half. Flyers never have cover. Siege shots fly over walls. Buildings have a door in front, windows in front and behind that squads on foot can climb through, and solid sides.", a.x, y, a.w, 20, SEPIA)
+}
+
+/// One of the map's symbols in an area of parchment.
+fn map_symbol(s: i32, a: Area) needs { raylib.RL, Lettering } { stamp(Lettering.paints().sheet, chart_from(s), a, WHITE) }
+
+fn help_shields(a: Area) needs { raylib.RL, Lettering } {
+    let list: Vec<(i32, str, str)> = [
+        (I_SHIELD, "Block", "Stops part of the damage from arrows, every time. Mostly humans and dwarves carry one.")
+        (I_WARD, "Ward", "Soaks up damage before health does. It is full again after a round without a hit or poison.")
+        (I_TIDE, "Tide", "Soaks up damage, and comes back at the start of a round beside water.")
+        (I_SHELL, "Shell", "Soaks up damage once, and never comes back.")
+    ]
+    entries(a, list, 2)
+    let effects: Vec<(i32, str, str)> = [(I_STAR, "Barrier", "Soaks up damage until it is used up.")]
+    for e in EFFECTS { effects.push((if e.good { I_STAR } else { I_WARN }, e.name.clone(), "${title(e.help)}.")) }
+    let y = std.num.max(flow(a, list, 2, 20, false), a.y + a.h / 3)
+    fill(Area { y, h: 1, ..a }, tint(FADED, 120))
+    carve("Effects on a squad", a.x, y + 14, 28, BLOOD)
+    entries(Area { y: y + 56, h: a.y + a.h - y - 56, ..a }, effects, 3)
+}
+
+fn help_gifts(a: Area, from: u64, to: u64) needs { raylib.RL, Lettering } {
+    let skills = from > 0
+    text(if skills { "A skill replaces the attack in that round. A squad may move first, except with Leap and Tunnel. After that the skill rests." } else { "These always work. A squad has two abilities at most, and Keen ears come on top." }, a.x, a.y, 20, FADED)
+    let columns: i32 = 2
+    let n = to - from
+    let each = (n.to_i32() + columns - 1) / columns
+    let step = (a.h - 34) / each
+    let wide = a.w / columns
+    // The text begins after the longest name.
+    let names: i32 = 0
+    for g in from..to { names = std.num.max(names, carved_width(gift_name(g), 22) + 18) }
+    let order = gifts_in_order()
+    let size: i32 = if skills && step >= 60 { 20 } else { 16 }
+    let told = [wrap("${gift_help(g)}${if skills { ". Rests ${rules.SKILLS[g - from + 1].rest} rounds" } else { "" }}.", wide - names - 16, size) for g in order.slice(from, to)]
+    for c in 0..columns {
+        let rows = (c * each).to_u64()..std.num.min((c * each + each).to_u64(), n)
+        // Where the rows are low, one with a second line gets its room from all the others in the column.
+        let more: i32 = 0
+        for i in rows { if step < 2 * (size + 2) { more += (told[i].len().to_i32() - 1) * (size + 2) } }
+        let y = a.y + 34
+        for i in rows {
+            let x = a.x + c * wide
+            carve(gift_name(order[from + i]), x, y, 22, BLOOD)
+            for l in 0..told[i].len() { text(told[i][l], x + names, y + 1 + l.to_i32() * (size + 2), size, SEPIA) }
+            y += step - more / each + if more > 0 { (told[i].len().to_i32() - 1) * (size + 2) } else { 0 }
+        }
+    }
+}
+
+fn Kit.help_oaths(mut k: Kit, book: rules.Book, a: Area) needs { raylib.RL, Lettering } {
+    let y = paragraph("The blood of your fallen squads fills your bowl. It is full when you have lost squads worth ${rules.BOWL}% of your army. Then, once in the match, you can keep an oath: that of the faction that makes up most of your army, or of another one with ${rules.OATH_SHARE}% of its points. ${if rules.LATE_OATHS { "You choose it when the bowl is full." } else { "You choose it with the army." }} It uses up no squad's turn. A drop beside a player's name shows that their bowl is full. Click a seal to read its oath.", a.x, a.y, a.w, 20, SEPIA) + 12
+    let step = a.w / 9
+    let wax = oath_waxes(book)
+    for o in 0..rules.OATHS.len() {
+        let at = Area { x: a.x + o.to_i32() % 9 * step, y: y + o.to_i32() / 9 * 96, w: step - 6, h: 92 }
+        let (over, hit) = touched(at)
+        if hit { k.oath = o }
+        if over || o == k.oath { fill(at, tint(0x8a6a3a, if o == k.oath { 110 } else { 50 })) }
+        seal(wax[o], Area { x: at.x + at.w / 2 - 30, y: at.y + 4, w: 60, h: 60 }, 0, WHITE)
+        centred(title(rules.OATHS[o].people), at.x + at.w / 2, at.y + 68, 16, if o == k.oath { BLOOD } else { SEPIA })
+    }
+    y += 212
+    let o = rules.OATHS[k.oath]
+    seal(wax[k.oath], Area { x: a.x, y, w: 110, h: 110 }, 0, WHITE)
+    carve(o.name, a.x + 134, y, 38, BLOOD)
+    text(title(o.people), a.x + 134, y + 42, 20, FADED)
+    let _ = paragraph(o.help, a.x + 134, y + 72, a.w - 134, 24, SEPIA)
+}

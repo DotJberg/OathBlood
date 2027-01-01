@@ -1,0 +1,142 @@
+namespace game
+
+// The signs for the way of the picked squad: doors, windows and stairs, where it first sees new ground, who shoots at
+// it, the cover it will have, and the moves that are left. None lies on another: each has the place where it belongs,
+// or the nearest free one.
+
+/// What a sign shows: a picture on a round or a shield-shaped plate, cover, or the moves that are left.
+enum Shown { Round(i32, u32), Plaque(i32, u32), Cover(i32), Left }
+
+/// A sign, where it belongs, and the way it goes first to make room: along the side of a tile, or across.
+struct Waymark { what: Shown, at: raylib.Rectangle, along: (f32, f32) }
+
+/// The nearest place to `want` that shares nothing with `taken`, looking `along` before the other directions.
+fn free_place(want: raylib.Rectangle, along: (f32, f32), taken: Vec<raylib.Rectangle>) -> raylib.Rectangle {
+    let step = 0.25 * std.f32.min(want.width, want.height)
+    let (u, v) = along
+    for n in 0..40 {
+        for (dx, dy) in [(u, v), (-u, -v), (v, u), (-v, -u), (0.7f32, 0.7f32), (-0.7, 0.7), (0.7, -0.7), (-0.7, -0.7)] {
+            let at = rect(want.x + dx * step * n.to_f32(), want.y + dy * step * n.to_f32(), want.width, want.height)
+            if !taken.any({ t => shared(at, t) > 0.0 }) { return at }
+        }
+    }
+    want
+}
+
+/// All of them in their places. `scale` is that of the interface, `tag` the size of the words about the moves, and
+/// `taken` is what lies there already.
+fn Battle.waymarks(b: Battle, c: Camera, scale: f32, tag: (f32, f32), move taken: Vec<raylib.Rectangle>) -> Vec<Waymark> {
+    let way = b.shown_way
+    let n = way.len()
+    let .Some(i) = b.picked else { return [] }
+    if n < 2 { return [] }
+    let out: Vec<Waymark> = []
+    let r = std.f32.max(0.15 * c.tile, 10.0 * scale)
+    let mid: Vec<raylib.Vector2> = [c.at(s.x.to_f32() + 0.5, s.y.to_f32() + 0.5) for s in way]
+    let end = mid[n - 1]
+    // What the way leads through comes first, on the way itself.
+    for k in 1..n {
+        let what: Shown = match b.m.board.crossing(way[k - 1], way[k]) {
+            .Door => .Plaque(I_DOORWAY, 0x9a6a2c)
+            .Climb => .Plaque(I_CLIMB, 0x2f6f8a)
+            .StairsUp => .Plaque(I_UPSTAIRS, STAIRS_HUE)
+            .StairsDown => .Plaque(I_DOWNSTAIRS, STAIRS_HUE)
+            .Plain => continue
+        }
+        let at = point((mid[k - 1].x + mid[k].x) / 2.0, (mid[k - 1].y + mid[k].y) / 2.0)
+        out.push(Waymark { what, at: around(at, r), along: if way[k - 1].y == way[k].y && way[k - 1].x != way[k].x { (0.0, 1.0) } else { (1.0, 0.0) } })
+    }
+    // The cover at its end, each shield at its side.
+    let small = std.f32.max(0.15 * c.tile, 7.5 * scale)
+    let s = shields(b.m, way[n - 1], b.m.stats[b.m.squads[i].kind].class)
+    for k in 0..4 {
+        let (dx, dy) = COVER_SIDES[k]
+        if s.side[k] > 0 { out.push(Waymark { what: .Cover(s.side[k]), at: around(point(end.x + 0.44 * c.tile * dx.to_f32(), end.y + 0.44 * c.tile * dy.to_f32()), small), along: (dy.to_f32().abs(), dx.to_f32().abs()) }) }
+    }
+    if s.all > 0 { out.push(Waymark { what: .Cover(s.all), at: around(point(end.x - 0.32 * c.tile, end.y), small), along: (0.0, 1.0) }) }
+    out.push(Waymark { what: .Left, at: rect(end.x - tag.0 / 2.0, end.y + 0.2 * c.tile, tag.0, tag.1), along: (0.0, 1.0) })
+    let beside = 0.27 * c.tile
+    if b.prospect.news is .Some(k) && k + 1 < n { out.push(Waymark { what: .Round(I_EYE, 0x2b4a63), at: around(point(mid[k + 1].x + beside, mid[k + 1].y - beside), r), along: (1.0, 0.0) }) }
+    for k in b.prospect.shots { if k + 1 < n { out.push(Waymark { what: .Round(I_ARROW, SHOT_HUE), at: around(point(mid[k + 1].x - beside, mid[k + 1].y - beside), r), along: (1.0, 0.0) }) } }
+    if b.lurks(i, way[n - 1]) is .Some(hidden) { out.push(Waymark { what: .Round(if hidden { I_SHUT_EYE } else { I_EYE }, if hidden { 0x3d6b2f } else { 0xa8401f }), at: around(point(end.x + beside, end.y - beside), r), along: (1.0, 0.0) }) }
+    let taken = move taken
+    for m in mut out {
+        m.at = free_place(m.at, m.along, taken)
+        // With room for their black rims.
+        let rim = 2.0 * scale
+        taken.push(rect(m.at.x - rim, m.at.y - rim, m.at.width + 2.0 * rim, m.at.height + 2.0 * rim))
+    }
+    out
+}
+
+/// The colour of the sign for a shot from overwatch.
+const SHOT_HUE: u32 = 0x8c1f16
+
+fn round_sign(at: raylib.Vector2, r: f32, sign: i32, hue: u32) needs { raylib.RL, Lettering } {
+    raylib.RL.DrawRing(at, 0.0, r + 1.5, 0.0, 360.0, 24, tint(0x120c06, 220))
+    raylib.RL.DrawRing(at, 0.0, r, 0.0, 360.0, 24, rgb(hue))
+    snip(icon_from(sign), around(at, 0.75 * r), rgb(PAPER))
+}
+
+fn Battle.draw_waymarks(b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let n = b.shown_way.len()
+    let .Some(i) = b.picked else { return }
+    if n < 2 || !b.calm() || b.placing { return }
+    let scale = Lettering.sheet().scale
+    // The numbers of the floors, and the badges and bars close by.
+    let taken: Vec<raylib.Rectangle> = []
+    for h in 0..b.m.board.houses.len() { for t in b.tabs(c, h) { taken.push(t) } }
+    let end = b.shown_way[n - 1]
+    for k in 0..b.stage.actors.len() {
+        let a = b.stage.actors[k]
+        if a.clear < 0.3 || a.fighters.is_empty() || !b.shows(a.at) || k != i && a.at.steps_to(end) > 2 { continue }
+        let (p, size) = (c.foot(a), c.seal())
+        taken.push(rect(p.x - 0.6 * size, p.y - 0.6 * size, 0.6 * size + if k == i { OPEN * c.tile } else { 0.6 * size }, 1.2 * size))
+    }
+    let words = "${b.prospect.left} left"
+    let sure = b.drawing || b.to is .Some(_)
+    for m in b.waymarks(c, scale, (span(words, 16) + 12.0 * scale, 20.0 * scale), taken) {
+        let r = m.at.width / 2.0
+        let at = point(m.at.x + r, m.at.y + r)
+        match m.what {
+            .Plaque(sign, hue) => shield_sign(at, r, sign, hue)
+            .Cover(percent) => shield_mark(at, r, percent, 1.0)
+            .Round(sign, hue) => round_sign(at, r, sign, hue)
+            .Left => {
+                paint(m.at, tint(0x120c06, if sure { 225 } else { 170 }))
+                write(words, m.at.x + 6.0 * scale, m.at.y + 2.0 * scale, 16, rgb(if sure { GOLD } else { PAPER }))
+            }
+        }
+    }
+}
+
+test "the signs on the way into a house never cover each other, however far the view is" {
+    provide { std.sys.Host } {
+        let rows = "......\n......\n.222..\n.222..\n......\n......"
+        let board = rules.parse_board("x", "name: X\npoints: 100\nmode: rout\nstart: 0 0 1 1 0 0\nstart: 5 5 1 1 5 5\nmap:\n$rows")?
+        let book = test_book()?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[book.find("night-archers") ?? 0], [0]], teams: [0, 1], seed: 1 })
+        let i = m.squads.find_index({ q => q.owner == 0 }) ?? 9
+        let ends = [(rules.Spot { x: 1, y: 1 }, rules.Spot { x: 1, y: 2 }), (rules.Spot { x: 2, y: 4 }, rules.Spot { x: 2, y: 3 }), (rules.Spot { x: 1, y: 1 }, rules.Spot { x: 1, y: 2, floor: 1 })]
+        for (from, to) in ends {
+            m.set_at(m.squads[i].at, -1)
+            m.squads[i].at = from
+            m.set_at(from, i.to_i32())
+            m.relook(0)
+            let b = Battle { placing: false, ..Battle.new(m.clone(), 0, ["You", "Red"], mut std.rand.seeded(1)) }
+            b.pick(book, i)
+            b.to = .Some(to)
+            b.shown_way = b.planned(i, to)
+            assert b.shown_way.len() > 1
+            b.prospect = b.m.prospect(i, b.shown_way.slice(1, b.shown_way.len()), b.known)
+            // An eye and an arrow at the last step, the most there can be.
+            b.prospect.news = .Some(b.shown_way.len() - 2)
+            b.prospect.shots = [b.shown_way.len() - 2]
+            for tile in [30.0f32, 41.0, 60.0, 100.0, 175.0] { for scale in [1.0f32, 1.5, 2.0] {
+                let all = b.waymarks(Camera { x: 0.0, y: 0.0, tile, w: 1920.0, h: 1080.0 }, scale, (40.0 * scale, 20.0 * scale), [])
+                assert all.len() >= 5
+                for p in 0..all.len() { for q in p + 1..all.len() { assert shared(all[p].at, all[q].at) == 0.0 } }
+            } }
+        }
+    }
+}

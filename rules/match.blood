@@ -1,0 +1,2373 @@
+namespace rules
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Goal { Rout, Base, Shrines, Siege, Waves }
+
+/// The teams of a siege, and of friends against waves.
+pub const DEFENDERS: u64 = 0
+pub const ATTACKERS: u64 = 1
+
+/// After this many rounds the match is decided on score, then on what is left standing.
+pub const LAST_ROUND: i32 = 20
+/// In a rout, an army with less than this share of its points left flees the field.
+const FLEE_PERCENT: i32 = 25
+/// With more than two sides, a rout goes to whoever first deals damage worth one and a half times the largest army,
+/// or one and a quarter among three (a guess: three sides were never measured), so nobody can sit still and let the others wear each other down. With just the
+/// army's worth, people were through in three rounds. Health that was won back scores again when it is lost again.
+pub fn Match.rout_goal(m: Match) -> i32 {
+    let most: i32 = 0
+    for p in m.players { most = std.num.max(most, p.brought) }
+    most * rout_share(m.score.len()) / 500 * 5
+}
+/// Its hundredths of the largest army.
+pub fn rout_share(sides: u64) -> i32 { if sides > 3 { 150 } else { 125 } }
+/// Whether this rout is a race for points.
+pub fn Match.hunts(m: Match) -> bool { m.goal is .Rout && m.score.len() > 2 }
+/// Turns a team must start holding the most shrines. Longer in a duel, or whoever gets there first has won.
+pub fn shrine_goal(players: u64) -> i32 { if players == 2 { 5 } else { 3 } }
+/// Rounds one squad must stand on a base to take it.
+pub fn base_goal(players: u64) -> i32 { if players == 2 { 2 } else { 1 } }
+
+/// The same in this match. A keep falls after one round, because the clock is against whoever attacks it.
+pub fn Match.hold_goal(m: Match) -> i32 { if m.goal is .Siege | .Waves { 1 } else { base_goal(m.players.len()) } }
+/// Whoever defends a keep has only to last.
+pub fn Match.last_round(m: Match) -> i32 { m.last }
+pub fn Match.keep(m: Match) -> Spot { m.board.starts[0].base }
+pub fn Match.defends(m: Match, player: u64) -> bool { m.goal is .Siege | .Waves && m.players[player].team == DEFENDERS }
+/// Whose base a team takes by standing at `at`.
+pub fn Match.base_at(m: Match, team: u64, at: Spot) -> Option<u64> {
+    if !(m.goal is .Base | .Siege | .Waves) { return .None }
+    m.players.find_index({ p => p.playing && p.team != team && m.board.starts[p.start].base == at && (m.goal is .Base || p.team == DEFENDERS) })
+}
+
+/// Health that each shrine gives back at the start of a turn, to the squad of its holder that needs it most.
+pub const SHRINE_HEALS: i32 = 30
+
+pub const HALF_COVER: i32 = 25
+pub const FULL_COVER: i32 = 45
+const SHIELDWALL_GUARD: i32 = 15
+const STEADY_GUARD: i32 = 20
+const BULWARK_GUARD: i32 = 20
+const HOLLOW_GUARD: i32 = 40
+const ROOTED_GUARD: i32 = 15
+/// However well guarded, a squad still takes this share.
+const MOST_GUARD: i32 = 75
+const FLANK_BONUS: i32 = 10
+const CHARGE_BONUS: i32 = 10
+const HEIGHT_BONUS: i32 = 15
+const LEADER_BONUS: i32 = 10
+const LEADER_RANGE: i32 = 3
+const AMBUSH_BONUS: i32 = 40
+/// Percent on top for a stealthy squad that attacks from hiding.
+pub const STEALTH_BONUS: i32 = 25
+const BLOODSCENT_BONUS: i32 = 25
+const RALLY_BONUS: i32 = 25
+const WARCRY_PENALTY: i32 = 30
+const DREAD_PENALTY: i32 = 15
+/// Armour never stops more than two thirds of a blow.
+const ARMOUR_LEAVES: i64 = 3
+/// Healing and poison, in percent of a full squad.
+const REGROWN: i32 = 12
+const MENDING: i32 = 12
+const ROOTED_HEAL: i32 = 10
+const SURGE_HEAL: i32 = 40
+const POISON: i32 = 10
+/// A squad with drain heals its damage divided by this, and thorns send back the same way.
+const DRAIN_SHARE: i32 = 3
+pub const THORNS_SHARE: i32 = 5
+const BARRIER_SOAK: i32 = 30
+/// Each of the two blows of a flurry, in percent on top.
+const FLURRY_BONUS: i32 = -30
+const SPLASH_PERCENT: i32 = 40
+const VOLLEY_PERCENT: i32 = 70
+const BREATH_PERCENT: i32 = 70
+const BURST_DAMAGE: i32 = 25
+const FALL_DAMAGE: i32 = 30
+/// What powder does to every squad within a tile, and to every wall and house.
+pub const POWDER_DAMAGE: i32 = 40
+const POWDER_WRECK: i32 = 60
+/// Clockwork this far from a keeper runs down.
+pub const KEEPER_RANGE: i32 = 4
+const BLOOM_REACH: i32 = 2
+const SHOVE_STEPS: i32 = 2
+const SHOVE_DAMAGE: i32 = 15
+/// Share of its health a squad loses when the map changes under it.
+const SWEPT_PERCENT: i32 = 20
+/// A hidden squad is found by an enemy this close.
+const FIND_RANGE: i32 = 2
+/// How many tiles back whoever swoops gets after the blow.
+pub const SWOOP_BACK: i32 = 2
+/// Luck moves damage by this many percent either way.
+const LUCK: i32 = 10
+
+// Effects on a squad, all counted by its own goes. The first group protects or marks it and ends when its next go
+// begins, the second weakens, slows or helps it and ends when that go ends. Poison bites at the start of a round.
+pub const ROUSED: u32 = 1
+pub const VEILED: u32 = 2
+pub const MOVED: u32 = 4
+pub const FIRED: u32 = 8
+pub const POISONED: u32 = 16
+/// Behind the wall it has just raised.
+pub const DUG_IN: u32 = 1024
+/// Under the oath of the undead it takes half of every blow and can't fall.
+pub const DEATHLESS: u32 = 8192
+const UNTIL_TURN: u32 = 9246
+pub const COWED: u32 = 32
+pub const SNARED: u32 = 64
+pub const SLOWED: u32 = 128
+pub const SUNDERED: u32 = 256
+/// Just out of a snare, so another one doesn't hold.
+pub const FREED: u32 = 512
+/// It took back a move this turn. Once is enough: trying again and again would find hidden enemies.
+pub const RETRIED: u32 = 2048
+/// On the great hunt it moves farther.
+pub const HUNTING: u32 = 4096
+/// It walks no farther this turn: it ran into someone hidden, or did something that takes the place of a walk.
+pub const HALTED: u32 = 16384
+const UNTIL_END: u32 = 23521
+/// What others put on a squad to last through its next go: shaken, snared, slowed, sundered. One that comes in the
+/// squad's own go, from a blow struck back or a shot on its way, would be gone at once, so it lasts through the go
+/// after. `DUE` bits up from each is where that is noted.
+const LASTING: u32 = 480
+const DUE: u32 = 11
+/// What ends when a squad's go begins.
+const UNTIL_GO: u32 = UNTIL_TURN & ~POISONED
+
+@derive(Copy, Eq, std.Json)
+pub struct Squad {
+    pub kind: u64
+    pub owner: u64
+    pub at: Spot
+    pub hp: i32
+    /// What its shield can still soak up.
+    pub shield: i32 = 0
+    /// What a friend's barrier soaks up before the shield does. It stays until it is used up.
+    pub barrier: i32 = 0
+    /// It has had its go in this round.
+    pub done: bool = false
+    /// It has used its attack or its skill in this go.
+    pub struck: bool = false
+    /// The steps it has used in this go, and where it stood before the first of them.
+    pub spent: i32 = 0
+    pub origin: Spot = Spot { x: 0, y: 0 }
+    /// The teams that know where it is until its next go begins, one bit for each: those it attacked, those that saw
+    /// its breath or the wall it struck, and the great hunt. Nobody else learns of it.
+    pub hunted: u32 = 0
+    /// Those of them that learned of it since its last go began.
+    pub fresh: u32 = 0
+    /// The teams that know a squad with Stealth only by the place it attacked from: it ends as soon as it leaves that tile,
+    /// or when `hunted` would. Its own team's bit says that it attacked from there, which is all its player is told.
+    pub placed: u32 = 0
+    /// Damage taken since the round began.
+    pub lost: i32 = 0
+    pub effects: u32 = 0
+    /// Rounds until its skill is ready again.
+    pub wait: i32 = 0
+    /// How many rounds in a row it began on the same enemy base.
+    pub held: i32 = 0
+}
+
+pub fn Squad.has(s: Squad, effect: u32) -> bool { s.effects & effect != 0 }
+
+/// Whether it has done anything in this round.
+pub fn Squad.acted(s: Squad) -> bool { s.done || s.struck || s.spent > 0 }
+
+/// The fighters still standing.
+pub fn Squad.living(s: Squad, u: Stats) -> i32 { (s.hp + u.health - 1) / u.health }
+
+@derive(Copy, std.Json)
+pub struct Player {
+    pub team: u64
+    pub start: u64
+    pub playing: bool = true
+    pub brought: i32 = 0
+    /// Whose oath it is, a position in `OATHS`.
+    pub people: u64 = NO_OATH
+    /// The oaths this player may choose among when the bowl is full, a bit for each. 0 if the oath was settled before.
+    pub vows: u32 = 0
+    /// The points of its own that fell.
+    pub bowl: i32 = 0
+    /// The oath has been kept.
+    pub sworn: bool = false
+    /// What the army bought with its last points, see `EXTRAS`, and the squad that carries shields and banner.
+    pub extras: u32 = 0
+    pub carrier: Option<u64> = .None
+    /// The attacks that still have the best luck.
+    pub charms: i32 = 0
+}
+
+@derive(Copy, std.Json)
+pub struct Shrine { pub at: Spot, pub team: Option<u64> = .None }
+
+@derive(Copy, Eq, Show, std.Json)
+pub enum Target {
+    Squad(u64)
+    Tile(Spot)
+    /// Use the squad's skill on this place.
+    Skill(Spot)
+}
+
+/// A fight that a team only heard, and in which round.
+@derive(Copy, Eq, Show)
+pub struct Rumour { pub team: u64, pub at: Spot, pub round: i32 }
+
+/// Everything a player can tell the match to do.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Order {
+    Place { squad: u64, to: Spot }
+    /// Walks and then attacks. A squad may do this in pieces: its steps are for the whole go, and so is its one
+    /// attack. The first of them makes it the squad of this go. Going nowhere without a target ends the go. `way` is
+    /// the path from `way_of`, or 0 for the shortest.
+    Act { squad: u64, to: Spot, target: Option<Target>, way: u64 }
+    /// Undoes the last move, if it showed nothing new.
+    TakeBack
+    /// Keeps the player's blood oath: `oath` is a position in `OATHS`, or nothing for the one the match began with.
+    Swear { at: Spot, oath: Option<u64> }
+    /// Ends the go of the squad that has acted. With no squad chosen it means "done for the round": all the squads
+    /// this player has left stay where they are.
+    EndTurn
+    /// The clock ended the go. Only the host gives this one and the next.
+    TimeUp
+    /// This player is gone for good and their army goes with them.
+    Leave { player: u64 }
+}
+
+/// What happened, for the screen and the simulator. `teams` has one bit for each team that saw it.
+@derive(Copy, std.Json)
+pub enum Event {
+    Moved { squad: u64, from: Spot, to: Spot, teams: u32 }
+    /// It walked out of these teams' sight. `at` is the first place on its way where they no longer saw it.
+    Vanished { squad: u64, at: Spot, teams: u32 }
+    /// An order went wrong. `met` is whether a hidden enemy stood in the way, and not that the target was gone.
+    Ambushed { squad: u64, met: bool }
+    /// `soaked` is what the shield took, on top of `damage`. `at` is where the squad was hit, as it may walk on out of sight.
+    Hit { by: u64, squad: u64, at: Spot, damage: i32, soaked: i32, teams: u32 }
+    Struck { by: u64, at: Spot, damage: i32 }
+    Healed { squad: u64, amount: i32, teams: u32 }
+    Fell { squad: u64, teams: u32 }
+    Used { squad: u64, skill: u64, at: Spot, teams: u32 }
+    Burned { at: Spot }
+    /// A giant walked into a wall, a hedge or a house.
+    Trampled { at: Spot }
+    /// Squads fight out of these teams' sight, but within hearing. `at` is all they learn.
+    Heard { at: Spot, teams: u32 }
+    /// Powder went off.
+    Exploded { at: Spot }
+    /// A wave of the horde is on the map, from the north, east, south or west, or from all sides.
+    Came { wave: i32, side: Option<u64> }
+    /// A fallen squad stands again.
+    Rose { squad: u64, at: Spot, teams: u32 }
+    /// The blood of its fallen fills this player's bowl.
+    Brimmed { player: u64 }
+    /// A player keeps their oath. Where it happens, for those who can tell.
+    Swore { player: u64, at: Option<Spot> }
+    /// The map did something: a position in `Board.happenings`.
+    Happened { what: u64 }
+    Captured { player: u64 }
+    Fled { player: u64 }
+    Left { player: u64 }
+    OutOfTime { player: u64 }
+}
+
+@derive(Eq, Show)
+pub struct Illegal { pub why: str }
+
+/// A move that may be taken back: the squad, how it was before and after, and what its team knew then. `known` is
+/// empty in a guest's game, which only hears from the host that it may.
+struct Undo { squad: u64, was: Squad, now: Squad, sights: u64 = 0, known: Vec<bool> = [] }
+
+pub struct Match {
+    pub board: Board
+    pub stats: Vec<Stats>
+    pub matchups: Vec<i32>
+    pub goal: Goal
+    pub players: Vec<Player>
+    pub squads: Vec<Squad>
+    pub shrines: Vec<Shrine>
+    pub score: Vec<i32>
+    pub round: i32 = 1
+    priv last: i32 = LAST_ROUND
+    priv heals: i32 = SHRINE_HEALS
+    priv bowl: i32 = BOWL
+    /// How many squads each wave has. Only the host knows.
+    pub waves: Vec<u64> = []
+    /// Whose go it is: they play one squad, then the next player in `order` who has one left does.
+    pub turn: u64 = 0
+    /// The players in the order of their goes. Each round begins one place farther on.
+    pub order: Vec<u64> = []
+    /// The squad of this go, from its first order on. Until the go ends no other squad of that player can act.
+    pub chosen: Option<u64> = .None
+    /// How many goes have ended. A clock or a screen tells by it that a new go has begun, also when the same player
+    /// has the next one.
+    pub goes: u64 = 0
+    /// How often the clock has passed each player over in this round before they chose a squad.
+    priv passed: Vec<i32> = []
+    /// In a guest's game: how many squads the host says each player has left to play. It can't count hidden ones.
+    priv left: Vec<i32> = []
+    /// The players who are people, one bit for each. The rules are the same for them.
+    priv people: u32 = 0
+    pub over: bool = false
+    /// The winning team. `.None` after `over` is a draw.
+    pub winner: Option<u64> = .None
+    pub events: Vec<Event> = []
+    /// Every order so far. With the same setup they replay to the same match.
+    pub orders: Vec<Order> = []
+    /// The last move of each player, for as long as it may be taken back.
+    priv back: Vec<Undo> = []
+    /// Squad standing in each cell, or -1.
+    priv at: Vec<i32>
+    /// One flag for each team and tile.
+    priv seen: Vec<bool>
+    /// The same for spores: which of them a team has seen growing.
+    priv spored: Vec<bool>
+    priv leaders: Vec<u64>
+    priv rng: std.rand.Rng
+    /// For forecasts: the luck of one squad, and of everyone else, in place of chance.
+    priv rigged: Option<(u64, i32, i32)> = .None
+    /// In a trial match of a computer player: the points of each army it doesn't know the place of. Empty in a real one.
+    priv unseen: Vec<i32> = []
+    /// There, luck is always the same.
+    priv steady: bool = false
+    /// The squad whose attack has the best luck just now, because of a lucky charm.
+    priv lucky: Option<u64> = .None
+    /// What is in sight from where, so trials work it out only once.
+    priv views: Views = Views {}
+    /// Goes up with every change to the ground.
+    priv terrain: i32 = 0
+    /// The squads that fell, each with a team that saw it. Computer players know of no other deaths.
+    priv mourned: Set<(u64, u64)> = Set.new()
+    /// The fights of this round and the one before that a team only heard. Computer players go and look.
+    priv rumours: Vec<Rumour> = []
+}
+
+@derive(std.Json)
+pub struct Setup {
+    pub goal: Goal = .Rout
+    /// The unit types each player brings, as positions in the book.
+    pub armies: Vec<Vec<u64>>
+    /// The extras of each army, see `EXTRAS`. None for those left out.
+    pub extras: Vec<u32> = []
+    /// The team of each player, counted from 0.
+    pub teams: Vec<u64>
+    pub seed: u64
+    /// The players who are people, by number.
+    pub people: Vec<u64> = []
+    /// Who has the first go, where a lesson needs that. Otherwise chance decides.
+    pub first: Option<u64> = .None
+    /// Only trial matches and lessons change these.
+    pub heals: i32 = SHRINE_HEALS
+    /// 0 for a match without blood oaths.
+    pub bowl: i32 = BOWL
+    /// Against waves the last army is the horde, and this is how many squads each wave has.
+    pub waves: Vec<u64> = []
+}
+
+/// Starts a match with everyone deployed. Start positions are random.
+pub fn Match.new(board: Board, book: Book, setup: Setup) -> Match requires setup.armies.len() == setup.teams.len() && setup.armies.len() <= board.sides(setup.goal) {
+    let rng = std.rand.seeded(setup.seed)
+    let starts = [i for i in 0..board.starts.len()]
+    for i in 1..starts.len() {
+        let j = rng.below(i + 1)
+        let held = starts[i]
+        starts[i] = starts[j]
+        starts[j] = held
+    }
+    if setup.goal is .Siege { starts = sides_of(starts, setup.teams) }
+    let teams: u64 = 0
+    for t in setup.teams { teams = std.num.max(teams, t + 1) }
+    let people: u32 = 0
+    for p in setup.people { if p < setup.teams.len() { people = people | (1u32 << p.to_u32()) } }
+    let shrines: Vec<Shrine> = []
+    for i in 0..board.tiles.len() {
+        if board.tiles[i].ground is .Shrine { shrines.push(Shrine { at: board.spot(i * FLOORS.to_u64()), team: if setup.goal is .Waves { .Some(DEFENDERS) } else { .None } }) }
+    }
+    let m = Match {
+        board: board.clone()
+        stats: [u.stats for u in book.units]
+        matchups: book.matchups.clone()
+        goal: setup.goal
+        people
+        order: turn_order(setup.seed, setup.teams, setup.first)
+        passed: Vec.filled(setup.teams.len(), 0)
+        heals: setup.heals
+        bowl: setup.bowl
+        waves: setup.waves.clone()
+        last: if setup.goal is .Waves { board.wave_rounds() } else if setup.goal is .Siege && board.siege_rounds() > 0 { board.siege_rounds() } else { LAST_ROUND }
+        // The horde has no home, and all friends have the same.
+        players: [Player { team: setup.teams[p], start: starts.get_cloned(p) ?? 0, ..if setup.goal is .Waves && p + 1 == setup.armies.len() { Player { team: 0, start: 0 } } else { vowed(book, setup.armies[p], setup.extras.get_cloned(p) ?? 0) } } for p in 0..setup.teams.len()]
+        squads: []
+        shrines
+        score: Vec.filled(teams, 0)
+        at: Vec.filled(board.cells(), -1)
+        seen: Vec.filled(teams * board.tiles.len(), false)
+        spored: Vec.filled(teams * board.tiles.len(), false)
+        leaders: []
+        rng
+    }
+    for p in 0..setup.armies.len() {
+        m.deploy(p, setup.armies[p])
+        let extras = setup.extras.get_cloned(p) ?? 0
+        if extras != 0 && !m.horde(p) { m.equip(p, extras, if carrier(book, setup.armies[p]) is .Some(c) { .Some(setup.armies[p][c]) } else { .None }) }
+    }
+    for t in 0..teams { m.relook(t) }
+    m.turn = m.first_from(0) ?? 0
+    m
+}
+
+/// Sets the luck of the order apart from the luck of the match.
+const ORDER_LUCK: u64 = 7
+
+/// The order of the goes: by chance, and the sides alternate as far as they can.
+fn turn_order(seed: u64, teams: Vec<u64>, first: Option<u64>) -> Vec<u64> {
+    let rng = std.rand.seeded(std.rand.splitmix_word(seed, ORDER_LUCK))
+    let players = [p for p in 0..teams.len()]
+    rng.shuffle(mut players)
+    if first is .Some(f) && players.find_index({ p => p == f }) is .Some(n) {
+        players[n] = players[0]
+        players[0] = f
+    }
+    let sides: Vec<u64> = []
+    for p in players { if !sides.contains(teams[p]) { sides.push(teams[p]) } }
+    let out: Vec<u64> = []
+    while out.len() < players.len() {
+        for t in sides {
+            if players.find_index({ p => teams[p] == t && !out.contains(p) }) is .Some(n) { out.push(players[n]) }
+        }
+    }
+    out
+}
+
+/// Whether a player still has a squad to play in this round.
+pub fn Match.has_go(m: Match, player: u64) -> bool { m.players[player].playing && m.squads.any({ s => s.owner == player && s.hp > 0 && !s.done }) }
+
+/// How many squads a player still has to play in this round.
+pub fn Match.goes_left(m: Match, player: u64) -> i32 { if !m.left.is_empty() { return m.left[player] }; [s for s in m.squads if s.owner == player && s.hp > 0 && !s.done].len().to_i32() }
+
+/// The first player with a squad to play, from this place in the order on.
+fn Match.first_from(m: Match, place: u64) -> Option<u64> {
+    let n = m.order.len()
+    for step in 0..n {
+        let p = m.order[(place + step) % n]
+        if m.has_go(p) { return .Some(p) }
+    }
+    .None
+}
+
+/// The start of each player in a siege: the first half of them belongs to the defenders.
+fn sides_of(starts: Vec<u64>, teams: Vec<u64>) -> Vec<u64> {
+    let left = starts.clone()
+    let out: Vec<u64> = []
+    for t in teams {
+        let n = left.find_index({ s => (s < starts.len() / 2) == (t == DEFENDERS) }) ?? 0
+        out.push(left.remove(n) ?? 0)
+    }
+    out
+}
+
+/// Puts melee squads nearest the middle of the map, then archers, then siege. An army too big for
+/// its zone spills out around its base. A person's squads fill the houses last, where they are hard to see.
+fn Match.deploy(mut m: Match, player: u64, army: Vec<u64>) {
+    let start = m.board.starts[m.players[player].start]
+    let middle = Spot { x: m.board.w / 2, y: m.board.h / 2 }
+    let zone: Vec<Spot> = []
+    let around: Vec<Spot> = []
+    for y in 0..m.board.h {
+        for x in 0..m.board.w {
+            let s = Spot { x, y }
+            if m.zone_of(s) is .Some(z) {
+                if z == m.players[player].start { zone.push(s) }
+            } else {
+                around.push(s)
+            }
+        }
+    }
+    // Ties go to chance, so no corner of the map is favoured.
+    m.rng.shuffle(mut zone)
+    m.rng.shuffle(mut around)
+    zone.sort_by { a, b => a.steps_to(middle).cmp(b.steps_to(middle)) }
+    if m.person(player) {
+        let indoors = [s for s in zone if m.board.tile(s.x, s.y).ground is .Building]
+        zone.retain { s => !(m.board.tile(s.x, s.y).ground is .Building) }
+        for s in indoors { zone.push(s) }
+    }
+    around.sort_by { a, b => a.steps_to(start.base).cmp(b.steps_to(start.base)) }
+    for s in around { zone.push(s) }
+    let ranked = army.clone()
+    ranked.sort_by { a, b => m.back_rank(a).cmp(m.back_rank(b)) }
+    if m.horde(player) {
+        // They live when their wave comes.
+        for kind in army {
+            if m.stats[kind].has(LEADER) { m.leaders.push(m.squads.len()) }
+            m.squads.push(Squad { kind, owner: player, at: start.base, hp: 0 })
+            m.players[player].brought += m.stats[kind].cost
+        }
+        return
+    }
+    for kind in ranked {
+        let .Some(spot) = m.first_free(zone, kind) else { continue }
+        let i = m.squads.len()
+        m.squads.push(Squad { kind, owner: player, at: spot, hp: m.stats[kind].hp, shield: m.stats[kind].soak() })
+        m.set_at(spot, i.to_i32())
+        m.players[player].brought += m.stats[kind].cost
+        if m.stats[kind].has(LEADER) { m.leaders.push(i) }
+    }
+}
+
+fn Match.back_rank(m: Match, kind: u64) -> i32 { std.num.max(m.stats[kind].far - 1, 0) }
+
+fn Match.first_free(m: Match, spots: Vec<Spot>, kind: u64) -> Option<Spot> {
+    for s in spots {
+        if m.squad_at(s) is .None && m.stands(m.stats[kind], s) { return .Some(s) }
+    }
+    .None
+}
+
+/// The start zone a tile belongs to.
+pub fn Match.zone_of(m: Match, s: Spot) -> Option<u64> {
+    for i in 0..m.board.starts.len() {
+        let z = m.board.starts[i]
+        if s.x >= z.x && s.y >= z.y && s.x < z.x + z.w && s.y < z.y + z.h { return .Some(i) }
+    }
+    .None
+}
+
+/// Moves a squad inside its owner's zone before the first round, swapping with a squad already there.
+pub fn Match.place(mut m: Match, i: u64, to: Spot) fails { Illegal } {
+    if i >= m.squads.len() || !m.board.holds(to) { fail illegal("there is no such squad or place") }
+    let s = m.squads[i]
+    if m.orders.find_index({ o => !(o is .Place { .. } | .Leave { .. }) }) is .Some(_) { fail illegal("the match has begun") }
+    if m.zone_of(to) != .Some(m.players[s.owner].start) { fail illegal("that is outside your starting area") }
+    if !m.stands(m.stats[s.kind], to) { fail illegal("this squad can't stand on that ground") }
+    if m.squad_at(to) is .Some(j) {
+        if !m.stands(m.stats[m.squads[j].kind], s.at) { fail illegal("those two can't swap") }
+        m.squads[j].at = s.at
+        m.set_at(s.at, j.to_i32())
+    } else {
+        m.set_at(s.at, -1)
+    }
+    m.squads[i].at = to
+    m.set_at(to, i.to_i32())
+    m.relook(m.players[s.owner].team)
+    m.orders.push(.Place { squad: i, to })
+}
+
+fn illegal(why: str) -> Illegal { Illegal { why: why.clone() } }
+
+// ---- Looking things up ----
+
+pub fn Match.squad_at(m: Match, s: Spot) -> Option<u64> {
+    let i = m.at[m.board.cell(s)]
+    if i < 0 { .None } else { .Some(i.to_u64()) }
+}
+
+fn Match.set_at(mut m: Match, s: Spot, squad: i32) {
+    let c = m.board.cell(s)
+    m.at[c] = squad
+}
+
+pub fn Match.team_of(m: Match, i: u64) -> u64 { m.players[m.squads[i].owner].team }
+
+/// The bit of a squad's team.
+fn Match.side(m: Match, i: u64) -> u32 { 1u32 << m.team_of(i).to_u32() }
+
+/// Lets these teams know where a squad is until its next go, or with Stealth until it leaves that tile.
+fn Match.betray(mut m: Match, i: u64, teams: u32) {
+    let s = m.squads[i]
+    let sly = m.stats[s.kind].has(STEALTH)
+    let teams = if sly { teams | m.side(i) } else { teams }
+    m.squads[i] = Squad { hunted: if sly { s.hunted } else { s.hunted | teams }, placed: if sly { s.placed | teams } else { 0 }, fresh: s.fresh | teams, ..s }
+}
+
+/// Whether a unit type can end its move at `s`.
+pub fn Match.stands(m: Match, u: Stats, s: Spot) -> bool {
+    u.stands_on(m.board.tile(s.x, s.y), s.floor)
+}
+
+fn Stats.stands_on(u: Stats, t: Tile, floor: i32) -> bool { (floor == 0 || floor < t.floors) && u.stays(t) }
+
+/// What a happening makes of one of its tiles, or nothing if that one stays as it is.
+fn Match.becomes(m: Match, e: Happening, x: i32, y: i32) -> Option<Tile> {
+    let old = m.board.tile(x, y)
+    let base = m.board.starts.find_index({ z => z.base.x == x && z.base.y == y }) is .Some(_)
+    if base || old.ground is .Shrine || e.tile.ground is .Stumps && !(old.ground is .Forest) { return .None }
+    // What burns or falls down keeps its shape.
+    .Some(if e.tile.ground is .Stumps | .Rubble { Tile { house: old.house, ..e.tile } } else { e.tile })
+}
+
+/// Whether a happening will sweep a squad away and hurt it if it stays where it is.
+pub fn Match.will_sweep(m: Match, what: u64, i: u64) -> bool {
+    let e = m.board.happenings[what]
+    let s = m.squads[i]
+    if s.at.x < e.x || s.at.x >= e.x + e.w || s.at.y < e.y || s.at.y >= e.y + e.h { return false }
+    m.becomes(e, s.at.x, s.at.y) is .Some(t) && !m.stats[s.kind].stands_on(t, s.at.floor)
+}
+
+/// Stands for someone who sees the whole board, in place of a team. A match that is over hides nothing.
+pub const EVERYONE: u64 = 31
+
+pub fn Match.sees_tile(m: Match, team: u64, x: i32, y: i32) -> bool { team == EVERYONE || m.seen[team * m.board.tiles.len() + m.board.tile_index(x, y)] }
+
+/// Whether a team knows where a squad is. Forests, crops, stealth and smoke hide it until someone comes close. In a
+/// house it is seen through the windows of its room. Nobody can stand on a base without its owner knowing.
+pub fn Match.sees(m: Match, team: u64, i: u64) -> bool {
+    let s = m.squads[i]
+    team == EVERYONE || m.players[s.owner].team == team || ((s.hunted | s.placed) >> team.to_u32()) & 1 == 1 || m.would_see(team, s)
+}
+
+/// Whether a squad is hidden where it stands until someone comes close.
+fn Match.hides(m: Match, s: Squad) -> bool {
+    let u = m.stats[s.kind]
+    u.has(STEALTH) || s.has(VEILED) || u.gait != FLY && m.board.tile(s.at.x, s.at.y).ground is .Forest | .Crops
+}
+
+/// Whether a team sees a squad that is about to go to `to`, or would where it set out. Stepping out of sight and back is
+/// no ambush. Who knows only the place of its last attack loses it with the first step.
+fn Match.noticed(m: Match, team: u64, i: u64, to: Spot) -> bool {
+    let now = m.started(i)
+    let s = Squad { placed: if to == now.at { now.placed } else { 0 }, ..now }
+    ((s.hunted | s.placed) >> team.to_u32()) & 1 == 1 || team == m.team_of(i) || m.would_see(team, s) || m.would_see(team, Squad { at: s.start(), ..s })
+}
+
+/// Whether a squad's own player knows that it gave itself away at `at`: it attacked from there, or a great hunt is on.
+fn Match.given_away(m: Match, i: u64, at: Spot) -> bool {
+    // Where it stands it is as it is now. Anywhere else it would be in its go, with the old blow forgotten.
+    let s = if at == m.squads[i].at { m.squads[i] } else { m.started(i) }
+    (s.hunted | if at == s.at { s.placed } else { 0 }) & m.side(i) != 0
+}
+
+/// Whether a squad with Stealth is hidden at `at`, as far as its own player can tell. An enemy they don't see may have
+/// found it all the same: to say so would give that enemy away.
+pub fn Match.hidden_at(m: Match, i: u64, at: Spot) -> bool {
+    let team = m.team_of(i)
+    if m.given_away(i, at) || m.based_at(at).any({ t => t != team }) { return false }
+    let s = Squad { at, ..m.squads[i] }
+    let known = m.known_to(team)
+    [j for j in 0..known.len() if known[j] && m.team_of(j) != team && m.finds(m.squads[j], s, true)].is_empty()
+}
+
+/// Whether a team would see an enemy squad like this one if it stood where `s` says.
+pub fn Match.would_see(m: Match, team: u64, s: Squad) -> bool {
+    if m.based_at(s.at).contains(team) { return true }
+    let u = m.stats[s.kind]
+    let ground = m.board.tile(s.at.x, s.at.y).ground
+    let hides = m.hides(s)
+    if !hides && !(ground is .Building) {
+        if m.sees_tile(team, s.at.x, s.at.y) { return true }
+        if u.gait != FLY { return false }
+    }
+    for f in m.squads {
+        if f.hp > 0 && m.players[f.owner].team == team && m.finds(f, s, hides) { return true }
+    }
+    false
+}
+
+/// The teams that have a base here. The horde has none.
+fn Match.based_at(m: Match, at: Spot) -> Vec<u64> { [m.players[q].team for q in 0..m.players.len() if m.players[q].playing && !m.horde(q) && m.board.starts[m.players[q].start].base == at] }
+
+/// Whether one squad sees another by itself.
+fn Match.finds(m: Match, f: Squad, s: Squad, hides: bool) -> bool { m.spots(f, s.at, m.stats[s.kind].gait == FLY, hides) }
+
+/// Whether a squad would see someone at `at` by itself. Under the same roof it sees its own floor and hears the others.
+fn Match.spots(m: Match, f: Squad, at: Spot, high: bool, hides: bool) -> bool {
+    let steps = f.at.steps_to(at)
+    if m.board.indoors(f.at, at) { return steps <= FIND_RANGE || !hides && f.at.floor == at.floor }
+    steps <= (if hides { FIND_RANGE } else { m.sight_of(f) }) && m.board.obstacle(f.at, at, m.board.head(f.at, m.stats[f.kind].gait == FLY), m.board.head(at, high), !high) is .None
+}
+
+/// Whether walking there would have shown someone that the team could not have seen before, wherever they hide. That
+/// nobody was there is news too. `was` is the squad before it left.
+/// shortcut: that no hidden squad on overwatch shot at it is news as well, but whoever tries that risks the shot.
+fn Match.searched(m: Match, i: u64, was: Squad, path: Vec<u64>) -> bool {
+    let team = m.team_of(i)
+    let friends = [if j == i { was.clone() } else { m.squads[j].clone() } for j in 0..m.squads.len() if m.squads[j].hp > 0 && m.team_of(j) == team]
+    let steps = [Squad { at: m.board.spot(c), ..was.clone() } for c in path]
+    for y in 0..m.board.h {
+        for x in 0..m.board.w {
+            let near = false
+            for s in steps {
+                if s.at.steps_to(Spot { x, y }) <= std.num.max(FIND_RANGE, m.sight_of(s)) { near = true }
+            }
+            if !near { continue }
+            let t = m.board.tile(x, y)
+            for floor in 0..std.num.max(t.floors, 1) {
+                let at = Spot { x, y, floor }
+                for high in [false, true] {
+                    for hides in [true, false] {
+                        // Whoever does not hide is seen on any tile in sight.
+                        if !hides && !(t.ground is .Building) && (!high || m.sees_tile(team, x, y)) { continue }
+                        if steps.find_index({ s => m.spots(s, at, high, hides) }) is .Some(_) && friends.find_index({ f => m.spots(f, at, high, hides) }) is .None { return true }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+/// How many tiles away a squad still sees something. Higher up it is more.
+fn Match.sight_of(m: Match, s: Squad) -> i32 { m.stats[s.kind].sight + std.num.min(m.board.eye(s.at, m.stats[s.kind].gait == FLY), 2) }
+
+fn Match.watchers(m: Match, i: u64) -> u32 {
+    // Nobody reads the events of a trial.
+    if m.steady { return 0 }
+    let mask: u32 = 0
+    let bit: u32 = 1
+    for t in 0..m.score.len() {
+        if m.sees(t, i) { mask = mask | (bit << t.to_u32()) }
+    }
+    mask
+}
+
+/// For each squad, whether `team` knows where it is. Squads out of the fight are not known.
+pub fn Match.known_to(m: Match, team: u64) -> Vec<bool> { [m.squads[i].hp > 0 && m.sees(team, i) for i in 0..m.squads.len()] }
+
+/// Takes everyone off the board whom `team` doesn't know of, as `known` says. Dead or hidden looks the same then.
+fn Match.forget(mut m: Match, team: u64, known: Vec<bool>) {
+    for i in 0..known.len() {
+        let s = m.squads[i]
+        if known[i] || m.team_of(i) == team { continue }
+        if s.hp > 0 { m.set_at(s.at, -1) }
+        m.squads[i] = Squad { kind: s.kind, owner: s.owner, at: Spot { x: 0, y: 0 }, hp: 0 }
+    }
+}
+
+/// The tiles in sight from a place, by where that is, how far they look and whether they fly.
+@derive(std.Default)
+struct Views { terrain: i32 = -1, of: Map<u64, Vec<u32>> = Map.new() }
+
+/// All the tiles in sight of a squad.
+fn Match.view_of(m: Match, i: u64) -> Vec<u32> {
+    let s = m.squads[i]
+    let head = m.board.head(s.at, m.stats[s.kind].gait == FLY)
+    let far = m.sight_of(s)
+    let out: Vec<u32> = []
+    for y in std.num.max(s.at.y - far, 0)..std.num.min(s.at.y + far + 1, m.board.h) {
+        for x in std.num.max(s.at.x - far, 0)..std.num.min(s.at.x + far + 1, m.board.w) {
+            if m.board.in_view(s.at, x, y, head) { out.push(m.board.tile_index(x, y).to_u32()) }
+        }
+    }
+    out
+}
+
+fn Match.look(mut m: Match, i: u64) {
+    if m.views.terrain == m.terrain {
+        let s = m.squads[i]
+        let base = m.players[s.owner].team * m.board.tiles.len()
+        let key = (m.board.cell(s.at) * 64 + m.sight_of(s).to_u64()) * 2 + if m.stats[s.kind].gait == FLY { 1 } else { 0 }
+        if !m.views.of.contains(key) {
+            let view = m.view_of(i)
+            m.views.of.insert(key, view)
+        }
+        let .Some(view) = m.views.of.get_view(key) else { return }
+        for t in view { m.seen[base + t.to_u64()] = true }
+        return
+    }
+    let s = m.squads[i]
+    let head = m.board.head(s.at, m.stats[s.kind].gait == FLY)
+    let far = m.sight_of(s)
+    let base = m.players[s.owner].team * m.board.tiles.len()
+    for y in std.num.max(s.at.y - far, 0)..std.num.min(s.at.y + far + 1, m.board.h) {
+        for x in std.num.max(s.at.x - far, 0)..std.num.min(s.at.x + far + 1, m.board.w) {
+            let t = base + m.board.tile_index(x, y)
+            if !m.seen[t] && m.board.in_view(s.at, x, y, head) {
+                m.seen[t] = true
+                if m.board.tile(x, y).spores { m.spored[t] = true }
+            }
+        }
+    }
+}
+
+fn Match.relook(mut m: Match, team: u64) {
+    let n = m.board.tiles.len()
+    for t in (team * n)..((team + 1) * n) { m.seen[t] = false }
+    for i in 0..m.squads.len() {
+        if m.squads[i].hp > 0 && m.team_of(i) == team { m.look(i) }
+    }
+    if m.scouts(team) { for t in (team * n)..((team + 1) * n) { m.seen[t] = true } }
+}
+
+// ---- Moving ----
+
+/// Where a squad can go. `cost` is -1 for cells it can't reach.
+pub struct Reach {
+    pub cost: Vec<i32>
+    pub cells: Vec<u64>
+    priv back: Vec<u64>
+}
+
+/// The cells walked to get to `to`, last one first. The start is not included.
+pub fn Reach.path(r: Reach, to: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let c = to
+    while c != r.cells[0] {
+        out.push(c)
+        c = r.back[c]
+    }
+    out
+}
+
+/// The eight tiles around one, the four straight ones first: among equally short ways the straight one is found first.
+const SIDES: [(i32, i32); 8] = [(0, -1), (1, 0), (0, 1), (-1, 0), (1, -1), (1, 1), (-1, 1), (-1, -1)]
+/// Only the straight ones, for what has no diagonal: a dragon's breath.
+const STRAIGHT: [(i32, i32); 4] = [(0, -1), (1, 0), (0, 1), (-1, 0)]
+
+/// Whether two enemies stand corner to corner on both sides of a diagonal step, as far as `known` tells. Nobody slips
+/// between them.
+fn Match.pinched(m: Match, team: u64, known: Option<view Vec<bool>>, from: Spot, to: Spot) -> bool {
+    if from.x == to.x || from.y == to.y || from.floor != to.floor { return false }
+    for o in [Spot { x: to.x, y: from.y, floor: from.floor }, Spot { x: from.x, y: to.y, floor: from.floor }] {
+        let .Some(j) = m.squad_at(o) else { return false }
+        if m.team_of(j) == team || !(known is .None || known is .Some(k) && k[j]) { return false }
+    }
+    true
+}
+
+/// Whether an enemy fighter beside `s` stops anyone who steps there.
+fn Match.guarded(m: Match, team: u64, known: Option<view Vec<bool>>, s: Spot) -> bool {
+    for side in SIDES {
+        let near = Spot { x: s.x + side.0, y: s.y + side.1, floor: s.floor }
+        if !m.board.has(near.x, near.y) { continue }
+        if m.squad_at(near) is .Some(j) {
+            if m.team_of(j) != team && m.stats[m.squads[j].kind].far == 1 && (known is .None || known is .Some(k) && k[j]) && m.board.next_to(s, near) { return true }
+        }
+    }
+    false
+}
+
+/// Whether an enemy fighter in `known` stands this near.
+fn Match.fighters_near(m: Match, team: u64, known: Vec<bool>, at: Spot, steps: i32) -> bool {
+    for j in 0..m.squads.len() {
+        if known[j] && m.squads[j].at.steps_to(at) <= steps && m.stats[m.squads[j].kind].far == 1 && m.team_of(j) != team { return true }
+    }
+    false
+}
+
+/// How far a squad can move now.
+pub fn Match.moves_of(m: Match, i: u64) -> i32 {
+    let s = m.squads[i]
+    if s.has(SNARED) { return 0 }
+    let moves = m.stats[s.kind].moves + if s.has(HUNTING) { HUNT_STEPS } else { 0 }
+    if m.stats[s.kind].has(CLOCKWORK) && !m.wound_up(i, s.start()) { moves -= 1 }
+    if s.has(SLOWED) { (moves + 1) / 2 } else { moves }
+}
+
+/// The steps a squad has left this turn, going by the enemies in `known`. Next to an enemy fighter it walked up to
+/// it has none, until that one falls or is thrown back.
+pub fn Match.steps_left(m: Match, i: u64, known: Vec<bool>) -> i32 {
+    let s = m.squads[i]
+    if s.has(HALTED) || s.spent > 0 && !m.slips(i) && m.guarded(m.team_of(i), .Some(known), s.at) { return 0 }
+    std.num.max(m.moves_of(i) - s.spent, 0)
+}
+
+/// Whether enemy fighters can't stop it by standing beside its way.
+fn Match.slips(m: Match, i: u64) -> bool {
+    let u = m.stats[m.squads[i].kind]
+    u.passes() || u.has(NIMBLE | TRAMPLE)
+}
+
+/// How far a squad has come this turn once it stands at `to`. Going around in circles doesn't count.
+pub fn Match.run(m: Match, i: u64, to: Spot) -> i32 { m.squads[i].start().steps_to(to) }
+
+/// Where a squad set out this turn.
+pub fn Squad.start(s: Squad) -> Spot { if s.spent > 0 { s.origin } else { s.at } }
+
+/// How far a squad goes in a turn, whatever effects it is under.
+fn Match.pace(m: Match, i: u64) -> i32 {
+    let u = m.stats[m.squads[i].kind]
+    if u.has(CLOCKWORK) && !m.wound_up(i, m.squads[i].at) { u.moves - 1 } else { u.moves }
+}
+
+/// Whether a keeper is close enough to a clockwork squad that stands there.
+pub fn Match.wound_up(m: Match, i: u64, at: Spot) -> bool {
+    m.squads.find_index({ s => s.hp > 0 && m.stats[s.kind].has(KEEPER) && m.players[s.owner].team == m.team_of(i) && s.at.steps_to(at) <= KEEPER_RANGE }) is .Some(_)
+}
+
+/// Every cell a squad can reach, going by the enemies in `known`.
+pub fn Match.reach(m: Match, i: u64, known: Vec<bool>) -> Reach { m.reach_until(i, known, .None) }
+
+/// The same, but it stops as soon as it knows the way to one cell.
+fn Match.reach_until(m: Match, i: u64, known: Vec<bool>, goal: Option<u64>) -> Reach {
+    let s = m.squads[i]
+    let r = m.empty_reach()
+    m.spread_out(mut r, i, m.board.cell(s.at), m.steps_left(i, known), known, goal)
+    r
+}
+
+fn Match.empty_reach(m: Match) -> Reach { Reach { cost: Vec.filled(m.board.cells(), -1), cells: [], back: Vec.filled(m.board.cells(), 0) } }
+
+/// Fills `r` with every cell that is at most `moves` steps from `first`.
+fn Match.spread_out(m: Match, mut r: Reach, i: u64, first: u64, moves: i32, known: Vec<bool>, goal: Option<u64>) {
+    for c in r.cells { r.cost[c] = -1 }
+    r.cells.clear()
+    let u = m.stats[m.squads[i].kind]
+    let team = m.team_of(i)
+    // Mostly no enemy fighter is near enough to stop anyone, and then nobody has to look beside every tile.
+    let free = m.slips(i) || !m.fighters_near(team, known, m.board.spot(first), moves + 1)
+    r.cost[first] = 0
+    r.cells.push(first)
+    for level in 0..moves {
+        if goal is .Some(g) && r.cost[g] >= 0 && r.cost[g] <= level { break }
+        let n: u64 = 0
+        while n < r.cells.len() {
+            let c = r.cells[n]
+            n += 1
+            if r.cost[c] != level { continue }
+            let p = m.board.spot(c)
+            if c != first && !free && m.guarded(team, .Some(known), p) { continue }
+            for side in SIDES {
+                let to = Spot { x: p.x + side.0, y: p.y + side.1, floor: p.floor }
+                if m.board.has(to.x, to.y) { m.step(mut r, u, moves, team, known, c, to) }
+            }
+            let floors = m.board.tile(p.x, p.y).floors
+            if m.board.stairs(p.x, p.y) && u.stays(m.board.tile(p.x, p.y)) {
+                if p.floor + 1 < floors { m.step(mut r, u, moves, team, known, c, Spot { floor: p.floor + 1, ..p }) }
+                if p.floor > 0 { m.step(mut r, u, moves, team, known, c, Spot { floor: p.floor - 1, ..p }) }
+            }
+        }
+    }
+}
+
+/// The steps it takes to enter a place from the one before. Too many for anyone where a wall is between them.
+fn Match.toll(m: Match, u: Stats, from: Spot, to: Spot) -> i32 {
+    if from.floor != to.floor { return 1 }
+    if from.x != to.x && from.y != to.y && !m.board.corner(u, from, to) { return NO_WAY }
+    if from.floor > 0 { return 1 + m.board.hurdle(from, to) }
+    u.step(m.board.tile(to.x, to.y)) + if u.ignores_walls() { 0 } else { m.board.hurdle(from, to) }
+}
+
+/// Flyers and those who blink don't care for the walls of houses, and tramplers go through them.
+fn Stats.ignores_walls(u: Stats) -> bool { u.passes() || u.has(TRAMPLE) }
+
+/// How this unit gets from one step of its path to the next.
+pub fn Stats.crossing(u: Stats, b: Board, from: Spot, to: Spot) -> Crossing { if from.steps_to(to) > 0 && u.ignores_walls() { .Plain } else { b.crossing(from, to) } }
+
+/// A path in one number, for an order: the eight tiles around as in `SIDES`, then up and down, first step last.
+/// `spots` starts where the squad stands. 0 if they aren't neighbours or too many.
+pub fn way_of(spots: Vec<Spot>) -> u64 {
+    if spots.len() > WAY_MOST { return 0 }
+    let out: u64 = 0
+    for k in 1..spots.len() {
+        let n = spots.len() - k
+        let (a, b) = (spots[n - 1], spots[n])
+        let step: Option<u64> = if a.floor == b.floor { SIDES.find_index({ s => a.x + s.0 == b.x && a.y + s.1 == b.y }) } else if a.steps_to(b) > 0 { .None } else if b.floor == a.floor + 1 { .Some(8) } else if b.floor == a.floor - 1 { .Some(9) } else { .None }
+        out = out * 16 + (step ?? return 0) + 1
+    }
+    out
+}
+
+/// Sixteen places are fifteen steps of four bits each. Nobody goes farther in a turn.
+const WAY_MOST: u64 = 16
+
+/// The cells of a path from `way_of`, last one first like those of a reach, if squad `i` can walk it as far as
+/// `known` tells.
+pub fn Match.trace(m: Match, i: u64, way: u64, known: Vec<bool>) -> Option<Vec<u64>> {
+    let u = m.stats[m.squads[i].kind]
+    let team = m.team_of(i)
+    let left = m.steps_left(i, known)
+    let at = m.squads[i].at
+    let out: Vec<u64> = []
+    let rest = way
+    while rest > 0 {
+        if !out.is_empty() && !m.slips(i) && m.guarded(team, .Some(known), at) { return .None }
+        let step = rest % 16
+        rest /= 16
+        let next = if step >= 1 && step <= 8 { Spot { x: at.x + SIDES[step - 1].0, y: at.y + SIDES[step - 1].1, ..at } } else if step == 9 { Spot { floor: at.floor + 1, ..at } } else if step == 10 { Spot { floor: at.floor - 1, ..at } } else { return .None }
+        if !m.board.holds(next) { return .None }
+        let t = m.board.tile(at.x, at.y)
+        if step > 8 && (next.floor >= t.floors || !u.stays(t) || !m.board.stairs(at.x, at.y)) { return .None }
+        if !u.passes() && (m.squad_at(next) is .Some(j) && m.team_of(j) != team && known[j] || m.pinched(team, .Some(known), at, next)) { return .None }
+        left -= m.toll(u, at, next)
+        if left < 0 { return .None }
+        at = next
+        out.push(m.board.cell(at))
+    }
+    out.reverse()
+    if at == m.squads[i].at { .None } else { .Some(out) }
+}
+
+fn Match.step(m: Match, mut r: Reach, u: Stats, moves: i32, team: u64, known: Vec<bool>, from: u64, to: Spot) {
+    let c = m.board.cell(to)
+    // No step costs less than 1: most tiles around are known to be no nearer this way before the ground is asked.
+    if r.cost[from] >= moves || r.cost[c] >= 0 && r.cost[c] <= r.cost[from] + 1 { return }
+    let cost = r.cost[from] + m.toll(u, m.board.spot(from), to)
+    if cost > moves || r.cost[c] >= 0 && r.cost[c] <= cost { return }
+    if !u.passes() && (m.squad_at(to) is .Some(j) && m.team_of(j) != team && known[j] || m.pinched(team, .Some(known), m.board.spot(from), to)) { return }
+    if r.cost[c] < 0 { r.cells.push(c) }
+    r.cost[c] = cost
+    r.back[c] = from
+}
+
+/// Where a squad that swoops ends after a blow from `at`: as near to `home`, where its turn began, as `SWOOP_BACK` tiles
+/// take it. It stays at `at` if nothing nearer is free.
+fn Match.swoop_end(m: Match, i: u64, at: Spot, home: Spot, known: Vec<bool>) -> Spot {
+    if at.steps_to(home) <= SWOOP_BACK && m.can_stop(i, known, home) { return home }
+    let best = at
+    for y in at.y - SWOOP_BACK..at.y + SWOOP_BACK + 1 { for x in at.x - SWOOP_BACK..at.x + SWOOP_BACK + 1 {
+        let s = Spot { x, y }
+        if m.board.has(x, y) && s.steps_to(at) <= SWOOP_BACK && s.steps_to(home) < best.steps_to(home) && m.can_stop(i, known, s) { best = s }
+    } }
+    best
+}
+
+/// Whether squad `i` can end its move in this cell, as far as `known` tells.
+pub fn Match.can_stop(m: Match, i: u64, known: Vec<bool>, s: Spot) -> bool {
+    if m.squad_at(s) is .Some(j) && j != i && known[j] { return false }
+    let u = m.stats[m.squads[i].kind]
+    m.stands(u, s) || s.floor == 0 && u.tramples(m.board.tile(s.x, s.y))
+}
+
+/// What a player should know about a way before a squad walks it.
+@derive(Eq, Show)
+pub struct Prospect {
+    /// The steps it has left at the end.
+    pub left: i32
+    /// The first place on it that shows new ground or falls under a giant, and those where an enemy on overwatch shoots, counted from 0.
+    pub news: Option<u64> = .None
+    pub shots: Vec<u64> = []
+}
+
+/// `steps` doesn't include where the squad stands.
+pub fn Match.prospect(m: Match, i: u64, steps: Vec<Spot>, known: Vec<bool>) -> Prospect {
+    let me = m.squads[i]
+    let u = m.stats[me.kind]
+    let team = m.team_of(i)
+    let out = Prospect { left: m.steps_left(i, known) }
+    let then = m.clone()
+    let shot: Vec<bool> = Vec.filled(m.squads.len(), false)
+    for k in 0..steps.len() {
+        let at = steps[k]
+        out.left -= m.toll(u, if k == 0 { me.at } else { steps[k - 1] }, at)
+        then.squads[i].at = at
+        if out.news is .None {
+            let base = team * m.board.tiles.len()
+            if then.view_of(i).find_index({ t => !m.seen[base + t.to_u64()] }) is .Some(_) || m.searched(i, me, [m.board.cell(at)]) || at.floor == 0 && u.tramples(m.board.tile(at.x, at.y)) { out.news = .Some(k) }
+        }
+        for j in 0..known.len() {
+            let s = m.squads[j]
+            let v = m.stats[s.kind]
+            if !known[j] || shot[j] || m.team_of(j) == team || !m.on_watch(j) || !m.can_hit(v, s.at, at, u.class) { continue }
+            shot[j] = true
+            if !out.shots.contains(k) { out.shots.push(k) }
+        }
+    }
+    if !steps.is_empty() && !m.slips(i) && m.guarded(team, .Some(known), steps[steps.len() - 1]) { out.left = 0 }
+    out
+}
+
+// ---- Fighting ----
+
+/// Whether a unit at `from` can attack something at `to`.
+pub fn Match.can_hit(m: Match, u: Stats, from: Spot, to: Spot, class: u64) -> bool {
+    if matchup(m.matchups, u.attack, class) == 0 && !(class == STRUCTURE && u.has(SAPPER)) { return false }
+    let d = from.steps_to(to)
+    if u.far == 1 {
+        return d == 0 && (from.floor - to.floor).abs() == 1 && m.board.stairs(from.x, from.y) || m.board.next_to(from, to) || class == STRUCTURE && d == 1 && from.floor == 0 && m.board.rooms(from) < 0
+    }
+    if u.attack == SIEGE { return d >= u.near && d <= u.far }
+    let eye = m.board.eye(from, u.gait == FLY)
+    let far = if eye > 0 { u.far + 1 } else { u.far }
+    if d < u.near || d > far { return false }
+    m.free_way(u, from, to, class)
+}
+
+/// Whether nothing stands between a unit and what it throws or shoots at. Inside a house that is anyone on the same floor.
+pub fn Match.free_way(m: Match, u: Stats, from: Spot, to: Spot, class: u64) -> bool { if m.board.indoors(from, to) { from.floor == to.floor } else { m.in_the_way(u, from, to, class) is .None } }
+
+/// The first tile that stops such a shot from outside or to the outside.
+pub fn Match.in_the_way(m: Match, u: Stats, from: Spot, to: Spot, class: u64) -> Option<Spot> {
+    // Of a building or wall the top is enough, whatever is inside it.
+    let other = if class == STRUCTURE { m.board.tile(to.x, to.y).top() } else { m.board.head(to, class == FLYER) }
+    m.board.obstacle(from, to, m.board.head(from, u.gait == FLY), other, class != STRUCTURE && class != FLYER)
+}
+
+/// The share of damage that cover stops.
+pub fn Match.cover(m: Match, u: Stats, from: Spot, to: Spot, class: u64) -> i32 {
+    if class == FLYER { return 0 }
+    let here = m.board.tile(to.x, to.y).ground
+    if m.board.indoors(from, to) { return 0 }
+    if from.steps_to(to) <= 1 { return if here is .Building { HALF_COVER } else { 0 } }
+    let half = here is .Rubble || here is .Forest && !u.has(BURN)
+    let full = here is .Building
+    if u.has(SAPPER) { return 0 }
+    if u.attack != SIEGE {
+        let dx = from.x - to.x
+        let dy = from.y - to.y
+        let above = m.board.eye(from, u.gait == FLY) > m.board.eye(to, false)
+        if here is .Trench && !above { full = true }
+        if dx.abs() >= dy.abs() { m.shelter(Spot { x: to.x + sign(dx), y: to.y }, above, mut half, mut full) }
+        if dy.abs() >= dx.abs() { m.shelter(Spot { x: to.x, y: to.y + sign(dy) }, above, mut half, mut full) }
+    }
+    // Light squads use all cover, heavy ones only half of it, and big ones need a wall to hide behind.
+    match class {
+        0 => if full { FULL_COVER } else if half && !u.has(AIM) { HALF_COVER } else { 0 }
+        1 => if full || half && !u.has(AIM) { HALF_COVER } else { 0 }
+        _ => if full { HALF_COVER } else { 0 }
+    }
+}
+
+/// Adds the cover given by the tile between a target and whoever shoots at it.
+priv fn Match.shelter(m: Match, s: Spot, above: bool, mut half: bool, mut full: bool) {
+    match m.board.tile(s.x, s.y).ground {
+        .LowWall | .Rubble | .Crates | .Powder => if !above { half = true }
+        .Wall | .Building | .Rocks => full = true
+        _ => {}
+    }
+}
+
+fn Match.beside(m: Match, s: Spot, skip: u64, team: u64, trait_bit: u64) -> i32 {
+    let n: i32 = 0
+    for side in SIDES {
+        let near = Spot { x: s.x + side.0, y: s.y + side.1, floor: s.floor }
+        if !m.board.has(near.x, near.y) { continue }
+        if m.squad_at(near) is .Some(j) && j != skip && m.team_of(j) == team && m.board.next_to(s, near) {
+            if trait_bit == 0 || m.stats[m.squads[j].kind].has(trait_bit) { n += 1 }
+        }
+    }
+    n
+}
+
+fn Match.led(m: Match, s: Spot, team: u64) -> bool {
+    for l in m.leaders {
+        if m.squads[l].hp > 0 && m.team_of(l) == team && m.squads[l].at.steps_to(s) <= LEADER_RANGE { return true }
+    }
+    false
+}
+
+/// What goes into one attack besides who and where.
+@derive(Copy)
+pub struct Swing {
+    /// How far it has come this turn.
+    pub walked: i32 = 0
+    /// Percent on top.
+    pub bonus: i32 = 0
+    /// Percent on top for an attack from hiding.
+    pub hiding: i32 = 0
+    /// Finds the gaps: cover and armour don't count.
+    pub sure: bool = false
+}
+
+/// How much harder a unit hits from hiding, in percent. One or the other: both together felled fresh squads.
+pub fn Stats.hiding_bonus(u: Stats) -> i32 { if u.has(AMBUSH) { AMBUSH_BONUS } else if u.has(STEALTH) { STEALTH_BONUS } else { 0 } }
+
+/// The swing of squad `a` at `d` from `from`. Ask before it moves, because an ambush starts from hiding.
+pub fn Match.swing(m: Match, a: u64, from: Spot, d: u64) -> Swing {
+    let u = m.stats[m.squads[a].kind]
+    let hidden = u.has(AMBUSH | STEALTH) && !m.noticed(m.team_of(d), a, from)
+    // One or the other: both together felled fresh squads.
+    Swing { walked: m.run(a, from), bonus: if hidden && u.has(AMBUSH) { AMBUSH_BONUS } else { 0 }, hiding: if hidden && !u.has(AMBUSH) { STEALTH_BONUS } else { 0 } }
+}
+
+/// The same as far as the attacker's own player can tell. Its go begins with its last blow forgotten, also where it stands.
+fn Match.hoped(m: Match, a: u64, from: Spot, d: u64) -> Swing {
+    let s = m.swing(a, from, d)
+    let now = m.started(a)
+    if (now.hunted | if from == now.at { now.placed } else { 0 }) & m.side(a) != 0 { Swing { hiding: 0, ..s } } else { s }
+}
+
+/// Damage before luck, if squad `a` attacked `d` from `from`. Every living fighter strikes its blows. Armour
+/// weakens each one, and a blow can't do more than fell one fighter.
+pub fn Match.damage(m: Match, a: u64, from: Spot, swing: Swing, d: u64) -> i32 {
+    let s = m.squads[a]
+    let u = m.stats[s.kind]
+    let foe = m.squads[d]
+    let v = m.stats[foe.kind]
+    let team = m.team_of(a)
+    let living = s.living(u)
+    let flank = if u.has(SWARM) { 2 * FLANK_BONUS } else { FLANK_BONUS }
+    let bonus: i32 = 100 + swing.bonus + swing.hiding + flank * std.num.min(m.beside(foe.at, a, team, 0), 3)
+    if u.has(CHARGE) && u.far == 1 { bonus += CHARGE_BONUS * std.num.min(swing.walked, 4) }
+    if u.has(FRENZY) { bonus += 10 * std.num.min(u.size - living, 5) }
+    if u.attack == ARROW && m.board.eye(from, u.gait == FLY) > m.board.eye(foe.at, v.gait == FLY) { bonus += HEIGHT_BONUS }
+    if u.has(BLOODSCENT) && foe.hp < v.hp { bonus += BLOODSCENT_BONUS }
+    if m.led(from, team) { bonus += LEADER_BONUS }
+    if s.has(ROUSED) { bonus += RALLY_BONUS }
+    if s.has(COWED) { bonus -= WARCRY_PENALTY }
+    if !u.has(CLOCKWORK) && m.beside(from, a, m.team_of(d), DREAD) > 0 { bonus -= DREAD_PENALTY }
+    let guard = if swing.sure { 0 } else { m.cover(u, from, foe.at, v.class) }
+    if v.has(SHIELDWALL) && m.beside(foe.at, d, m.team_of(d), 0) > 0 { guard += SHIELDWALL_GUARD }
+    if v.has(STEADY) && !foe.has(MOVED) || foe.has(DUG_IN) { guard += STEADY_GUARD }
+    if u.far > 1 && m.beside(foe.at, d, m.team_of(d), BULWARK) > 0 { guard += BULWARK_GUARD }
+    if v.guard == BLOCK && u.attack == ARROW && !foe.has(SUNDERED) { guard += v.shield }
+    if v.has(HOLLOW) && u.attack == ARROW { guard += HOLLOW_GUARD }
+    if v.has(ROOTED) && m.on_spores(d) { guard += ROOTED_GUARD }
+    guard = std.num.min(guard, MOST_GUARD)
+    // In hundredths, so small blows don't round away.
+    let blow = u.damage.to_i64() * matchup(m.matchups, u.attack, v.class).to_i64() * std.num.max(bonus, 10).to_i64() * (100 - guard).to_i64() / 10_000
+    if !u.has(PIERCE) && !swing.sure && !foe.has(SUNDERED) { blow = std.num.max(blow - v.armour.to_i64() * 100, blow / ARMOUR_LEAVES) }
+    blow = std.num.min(blow, v.health.to_i64() * 100)
+    ((living * u.blows).to_i64() * blow / 100).to_i32()
+}
+
+/// Where a reason comes in: the match-up multiplies, bonuses and guards add up, each in one sum, and armour and the
+/// health of one fighter weigh on every blow.
+@derive(Copy, Eq, Show)
+pub enum Part { Weapon, Bonus, Guard, Armour, Fell, Oath }
+
+/// One thing that makes a blow stronger or weaker, in percent.
+@derive(Eq, Show)
+pub struct Reason { pub part: Part, pub name: str, pub percent: i32 }
+
+/// Everything that goes into `Match.damage`, by name. A function of its own, because computer players ask for the
+/// damage all the time and never why. A test keeps the two together.
+pub fn Match.reasons(m: Match, a: u64, from: Spot, swing: Swing, skill: u64, d: u64) -> Vec<Reason> {
+    let s = m.squads[a]
+    let u = m.stats[s.kind]
+    let foe = m.squads[d]
+    let v = m.stats[foe.kind]
+    let team = m.team_of(a)
+    let theirs = m.team_of(d)
+    let friends = m.beside(foe.at, a, team, 0)
+    let up = u.attack == ARROW && m.board.eye(from, u.gait == FLY) > m.board.eye(foe.at, v.gait == FLY)
+    let still = v.has(STEADY) && !foe.has(MOVED)
+    let all: [(bool, Part, str, i32); 19] = [
+        (true, .Weapon, "${ATTACKS[u.attack]} against ${FOES[v.class]}", matchup(m.matchups, u.attack, v.class) - 100)
+        (true, .Bonus, if skill == NO_SKILL { "ambush, if unseen" } else { SKILLS[skill].name.clone() }, swing.bonus)
+        (true, .Bonus, "from hiding", swing.hiding)
+        (true, .Bonus, "${if u.has(SWARM) { "swarm: " } else { "" }}${if friends == 1 { "1 friend" } else { "$friends friends" }} beside it", (if u.has(SWARM) { 2 * FLANK_BONUS } else { FLANK_BONUS }) * std.num.min(friends, 3))
+        (u.has(CHARGE) && u.far == 1, .Bonus, "charge", CHARGE_BONUS * std.num.min(swing.walked, 4))
+        (u.has(FRENZY), .Bonus, "frenzy", 10 * std.num.min(u.size - s.living(u), 5))
+        (up, .Bonus, "higher ground", HEIGHT_BONUS)
+        (u.has(BLOODSCENT) && foe.hp < v.hp, .Bonus, "bloodscent", BLOODSCENT_BONUS)
+        (m.led(from, team), .Bonus, "leader", LEADER_BONUS)
+        (s.has(ROUSED), .Bonus, "rallied", RALLY_BONUS)
+        (s.has(COWED), .Bonus, "shaken", -WARCRY_PENALTY)
+        (!u.has(CLOCKWORK) && m.beside(from, a, theirs, DREAD) > 0, .Bonus, "dread", -DREAD_PENALTY)
+        (!swing.sure, .Guard, "cover", -m.cover(u, from, foe.at, v.class))
+        (v.has(SHIELDWALL) && m.beside(foe.at, d, theirs, 0) > 0, .Guard, "shieldwall", -SHIELDWALL_GUARD)
+        (still || foe.has(DUG_IN), .Guard, if still { "steady" } else { "fortify" }, -STEADY_GUARD)
+        (u.far > 1 && m.beside(foe.at, d, theirs, BULWARK) > 0, .Guard, "bulwark", -BULWARK_GUARD)
+        (v.guard == BLOCK && u.attack == ARROW && !foe.has(SUNDERED), .Guard, "shield", -v.shield)
+        (v.has(HOLLOW) && u.attack == ARROW, .Guard, "hollow", -HOLLOW_GUARD)
+        (v.has(ROOTED) && m.on_spores(d), .Guard, "rooted", -ROOTED_GUARD)
+    ]
+    let out = [Reason { part: r.1, name: r.2.clone(), percent: r.3 } for r in all if r.0 && r.3 != 0]
+    let blow = swung(u.damage, out)
+    if !u.has(PIERCE) && !swing.sure && !foe.has(SUNDERED) && v.armour > 0 {
+        let left = std.num.max(blow - v.armour.to_i64() * 100, blow / ARMOUR_LEAVES)
+        out.push(Reason { part: .Armour, name: "armour ${v.armour}", percent: ((left * 100 + blow / 2) / blow).to_i32() - 100 })
+        blow = left
+    }
+    let most = v.health.to_i64() * 100
+    if blow > most { out.push(Reason { part: .Fell, name: "each blow fells only one", percent: ((most * 100 + blow / 2) / blow).to_i32() - 100 }) }
+    out
+}
+
+/// What the match-up, the bonuses and the guards make of a blow, in hundredths.
+fn swung(damage: i32, list: Vec<Reason>) -> i64 {
+    let (weapon, bonus, guard) = (100i64, 100i64, 0i64)
+    for r in list { match r.part { .Weapon => weapon += r.percent.to_i64(), .Bonus => bonus += r.percent.to_i64(), .Guard => guard -= r.percent.to_i64(), _ => {} } }
+    damage.to_i64() * weapon * std.num.max(bonus, 10) * (100 - std.num.min(guard, MOST_GUARD.to_i64())) / 10_000
+}
+
+/// Damage to a wall or building. Luck plays no part.
+pub fn Match.wreck(m: Match, a: u64) -> i32 {
+    let s = m.squads[a]
+    let u = m.stats[s.kind]
+    let share = if u.has(SAPPER) { 100 } else { matchup(m.matchups, u.attack, STRUCTURE) }
+    s.living(u) * u.blows * u.damage * share / 100
+}
+
+const MAX_DAMAGE: i32 = 1_000_000
+
+/// What an attack would do, and what the answer would do back. Both are ranges because of luck.
+@derive(Copy, Eq, Show)
+pub struct Forecast { pub hit: (i32, i32), pub answer: Option<(i32, i32)>, pub answers_first: bool }
+
+/// Looks ahead at squad `i` walking to `to`, along `way` as in an order, and attacking squad `d`, with `skill` or `NO_SKILL`, by playing the fight
+/// out with the best and the worst luck. `m` holds what one side knows, so whether an ambush was noticed is only
+/// certain if a squad in sight notices it. Otherwise the range covers both.
+pub fn Match.forecast(m: Match, i: u64, to: Spot, d: u64, skill: u64, way: u64) -> Forecast {
+    let known = m.clone()
+    known.break_through(i, to, way)
+    known.relook(m.team_of(d))
+    let swing = known.hoped(i, to, d)
+    let f = m.foresee(i, to, d, swing, skill, way)
+    if swing.bonus + swing.hiding == 0 { return f }
+    let seen = m.foresee(i, to, d, Swing { bonus: 0, hiding: 0, ..swing }, skill, way)
+    let (a, b) = (f.answer ?? (0, 0), seen.answer ?? (0, 0))
+    let answer = (std.num.min(a.0, b.0), std.num.max(a.1, b.1))
+    Forecast { hit: (std.num.min(f.hit.0, seen.hit.0), std.num.max(f.hit.1, seen.hit.1)), answer: if answer.1 == 0 { .None } else { .Some(answer) }, ..f }
+}
+
+/// The same for one swing, which says whether it comes from hiding.
+fn Match.foresee(m: Match, i: u64, to: Spot, d: u64, swing: Swing, skill: u64, way: u64) -> Forecast {
+    // Whoever is in a house that a giant brings down on its way is hurt before the blow, and may be out of its reach.
+    let known = m.clone()
+    known.break_through(i, to, way)
+    let (was, now) = (m.squads[d], known.squads[d])
+    let fell = was.hp + was.shield + was.barrier - now.hp - now.shield - now.barrier
+    if now.at != was.at && (now.hp == 0 || !known.can_hit(m.stats[m.squads[i].kind], to, now.at, m.stats[was.kind].class)) {
+        return Forecast { hit: (fell, fell), answer: .None, answers_first: false }
+    }
+    // Good luck can also cost: spears that strike first leave less to strike with. And thorns hurt most after the
+    // best hit that doesn't fell one fighter more, wherever that is.
+    let hit: (i32, i32) = (MAX_DAMAGE, 0)
+    let answer: (i32, i32) = (MAX_DAMAGE, 0)
+    // With a lucky charm left there is nothing to hope or fear for the attacker's own blows.
+    let charmed = skill == NO_SKILL && m.players[m.squads[i].owner].charms > 0
+    let tries = lots(charmed, [i, d].any({ s => m.stats[m.squads[s].kind].has(BURST) }), m.stats[m.squads[d].kind].has(THORNS))
+    for (mine, theirs) in tries {
+        let (h, a) = known.played(i, to, d, swing, skill, mine, theirs)
+        hit = (std.num.min(hit.0, h), std.num.max(hit.1, h))
+        answer = (std.num.min(answer.0, a), std.num.max(answer.1, a))
+    }
+    let first = known.answers(d, i, to) && known.braced(d, i)
+    Forecast { hit: (hit.0 + fell, hit.1 + fell), answer: if answer.1 == 0 { .None } else { .Some(answer) }, answers_first: first }
+}
+
+/// The luck of both sides that a look ahead has to try: the best and the worst, and for the attacker all between if
+/// there are `thorns`. Whether somebody `bursts` as they fall, either side's luck decides.
+fn lots(charmed: bool, bursts: bool, thorns: bool) -> Vec<(i32, i32)> {
+    let ends: Vec<i32> = [100 - LUCK, 100 + LUCK]
+    let all = [n for n in 100 - LUCK..100 + LUCK + 1]
+    let best: Vec<i32> = if charmed { [100 + LUCK] } else { ends.clone() }
+    let own = if !charmed && (bursts || thorns) { all.clone() } else { best.clone() }
+    let tries: Vec<(i32, i32)> = []
+    for mine in own { for theirs in ends { tries.push((mine, theirs)) } }
+    if bursts { for mine in best { for theirs in all { tries.push((mine, theirs)) } } }
+    tries
+}
+
+/// Why the same attack hurts as much as it does, the strongest reason first. It goes by the fighters who stand now, even
+/// if spears strike first.
+pub fn Match.explain(m: Match, i: u64, to: Spot, d: u64, skill: u64, way: u64) -> Vec<Reason> {
+    let known = m.clone()
+    known.break_through(i, to, way)
+    known.relook(m.team_of(d))
+    let u = m.stats[m.squads[i].kind]
+    let foe = known.squads[d]
+    let from = if skill == LEAP { known.beside_free(foe.at, i, u, Vec.filled(m.squads.len(), true)) ?? to } else { to }
+    if foe.hp == 0 || skill == SHOVE || skill != FIRESTORM && !known.can_hit(u, from, foe.at, m.stats[foe.kind].class) { return [] }
+    let out = known.reasons(i, from, if skill == NO_SKILL { known.hoped(i, to, d) } else { skill_swing(skill, known.hoped(i, to, d).hiding) }, skill, d)
+    if foe.has(DEATHLESS) { out.push(Reason { part: .Oath, name: "their oath", percent: -50 }) }
+    // That nobody can fall twice to one blow surprises people most.
+    out.sort_by_key { r => if r.part is .Fell { -1000 } else { -r.percent.abs() } }
+    out
+}
+
+/// Plays one fight on a copy with fixed luck. Returns the damage to the target and to the attacker.
+fn Match.played(m: Match, i: u64, to: Spot, d: u64, swing: Swing, skill: u64, mine: i32, theirs: i32) -> (i32, i32) {
+    let then = m.posed(i, to, mine, theirs)
+    if skill == NO_SKILL { then.fight(i, swing, d) } else { then.unleash(i, skill, then.squads[d].at, swing.hiding) }
+    let out = (0i32, 0i32)
+    for e in then.events {
+        if e is .Hit { squad, damage, soaked, .. } {
+            if squad == d { out.0 += damage + soaked }
+            if squad == i { out.1 += damage + soaked }
+        }
+    }
+    out
+}
+
+/// A copy with squad `i` at `to`, and with fixed luck.
+fn Match.posed(m: Match, i: u64, to: Spot, mine: i32, theirs: i32) -> Match {
+    let then = m.clone()
+    then.events.clear()
+    then.rigged = .Some((i, mine, theirs))
+    then.squads[i] = then.started(i)
+    if then.squad_at(then.squads[i].at) == .Some(i) { then.set_at(then.squads[i].at, -1) }
+    if to != then.squads[i].at { then.squads[i].effects = then.squads[i].effects | MOVED }
+    then.squads[i].at = to
+    then.set_at(to, i.to_i32())
+    then
+}
+
+/// Hits a squad, and leaves the marks of the striker's abilities on it.
+fn Match.strike(mut m: Match, a: u64, swing: Swing, d: u64, percent: i32) {
+    if m.squads[a].hp == 0 || m.squads[d].hp == 0 { return }
+    m.stain(a, d)
+    m.graze(a, swing, d, percent)
+}
+
+/// What poison takes from a squad when its turn starts.
+pub fn Match.poison_of(m: Match, i: u64) -> i32 { m.share(i, POISON) }
+
+/// The marks a striker's abilities leave.
+fn Match.stain(mut m: Match, a: u64, d: u64) {
+    let u = m.stats[m.squads[a].kind]
+    if u.has(CHILL) { m.mark(d, SLOWED) }
+    if u.has(VENOM) { m.mark(d, POISONED) }
+}
+
+/// Puts effects on a squad, but not those it can't feel.
+fn Match.mark(mut m: Match, i: u64, effects: u32) { m.squads[i].effects = m.marked(i, effects) }
+
+/// All the effects it would have then.
+fn Match.marked(m: Match, i: u64, effects: u32) -> u32 {
+    let u = m.stats[m.squads[i].kind]
+    let felt = if u.has(CLOCKWORK) { effects & ~(COWED | POISONED) } else if u.has(HOLLOW) { effects & ~POISONED } else { effects }
+    // What comes in its own go lasts through the next one, see `LASTING`.
+    let late = if m.chosen == .Some(i) { (felt & LASTING) << DUE } else { 0 }
+    m.squads[i].effects & ~((felt & LASTING) << DUE) | felt | late
+}
+
+fn Match.on_spores(m: Match, i: u64) -> bool {
+    let at = m.squads[i].at
+    at.floor == 0 && m.board.tile(at.x, at.y).spores
+}
+
+/// Whether a team knows of the spores on a tile. It has to have seen them there, or they are its own.
+pub fn Match.knows_spores(m: Match, team: u64, t: u64) -> bool { m.board.tiles[t].spores && (team == EVERYONE || m.spored[team * m.board.tiles.len() + t]) }
+
+/// Lets a team's spores grow on these tiles, where they can. Never on a shrine, in water or in a house.
+fn Match.sprout(mut m: Match, team: u64, places: Vec<Spot>) {
+    for s in places {
+        let t = m.board.tile(s.x, s.y)
+        if !t.grows() { continue }
+        m.board.turn(s.x, s.y, Tile { spores: true, ..t })
+        for k in 0..m.score.len() {
+            if k == team || m.sees_tile(k, s.x, s.y) { m.spored[k * m.board.tiles.len() + m.board.tile_index(s.x, s.y)] = true }
+        }
+    }
+}
+
+/// Hits a squad and nothing more, as those around a target are hit.
+fn Match.graze(mut m: Match, a: u64, swing: Swing, d: u64, percent: i32) {
+    if m.squads[a].hp == 0 || m.squads[d].hp == 0 { return }
+    m.betray(a, m.side(d))
+    let at = m.squads[d].at
+    m.land(a, d, m.force(a, swing, d, percent))
+    if m.stats[m.squads[a].kind].has(BURN) { m.burn(a, at) }
+}
+
+/// How hard squad `a` hits squad `d` this time, with luck.
+fn Match.force(mut m: Match, a: u64, swing: Swing, d: u64, percent: i32) -> i32 {
+    let strength = m.damage(a, m.squads[a].at, swing, d) * percent / 100
+    let luck = match m.rigged {
+        .Some(r) => if r.0 == a { r.1 } else { r.2 }
+        // A computer player's trials have no luck, but they know what a charm is worth.
+        .None => if m.steady { if m.lucky == .Some(a) { 100 + LUCK } else { 100 } } else {
+            // The charm rolls too, so a match with it and one without draw the same numbers.
+            let roll = 100 - LUCK + m.rng.below((2 * LUCK + 1).to_u64()).to_i32()
+            if m.lucky == .Some(a) { 100 + LUCK } else { roll }
+        }
+    }
+    std.num.max(strength * luck / 100, 1)
+}
+
+fn Match.land(mut m: Match, a: u64, d: u64, force: i32) {
+    let before = m.squads[d].hp
+    m.hurt(a, d, force)
+    if m.stats[m.squads[a].kind].has(DRAIN) { m.heal(a, (before - m.squads[d].hp) / DRAIN_SHARE) }
+}
+
+fn Match.heal(mut m: Match, i: u64, most: i32) {
+    let amount = std.num.min(most, m.stats[m.squads[i].kind].hp - m.squads[i].hp)
+    if amount <= 0 || m.squads[i].hp == 0 { return }
+    m.squads[i].hp += amount
+    m.events.push(.Healed { squad: i, amount, teams: m.watchers(i) })
+}
+
+/// Takes a share of a full squad's health.
+fn Match.share(m: Match, i: u64, percent: i32) -> i32 { std.num.max(m.stats[m.squads[i].kind].hp * percent / 100, 1) }
+
+fn Match.hurt(mut m: Match, by: u64, i: u64, full: i32) {
+    let s = m.squads[i]
+    if s.hp == 0 { return }
+    let teams = m.watchers(i)
+    let damage = if s.has(DEATHLESS) { (full + 1) / 2 } else { full }
+    let soaked = if s.has(SUNDERED) { 0 } else { std.num.min(damage, s.barrier + s.shield) }
+    let dealt = std.num.min(damage - soaked, if s.has(DEATHLESS) { s.hp - 1 } else { s.hp })
+    m.squads[i].barrier = std.num.max(s.barrier - soaked, 0)
+    m.squads[i].shield -= std.num.max(soaked - s.barrier, 0)
+    m.squads[i].hp -= dealt
+    m.squads[i].lost += dealt + soaked
+    if m.hunts() && m.team_of(by) != m.team_of(i) {
+        let u = m.stats[s.kind]
+        m.score[m.team_of(by)] += u.cost * s.hp / u.hp - u.cost * (s.hp - dealt) / u.hp
+    }
+    m.events.push(.Hit { by, squad: i, at: s.at, damage: dealt, soaked, teams })
+    if m.squads[i].hp > 0 { return }
+    m.events.push(.Fell { squad: i, teams })
+    for t in 0..m.score.len() { if (teams >> t.to_u32()) & 1 == 1 { m.mourned.insert((i, t)) } }
+    let brimmed = m.brims(s.owner)
+    m.players[s.owner].bowl += m.stats[s.kind].cost
+    if !brimmed && m.brims(s.owner) { m.events.push(.Brimmed { player: s.owner }) }
+    // While it walks, the tile it crosses may belong to someone else.
+    if m.squad_at(s.at) == .Some(i) { m.set_at(s.at, -1) }
+    m.relook(m.team_of(i))
+    if m.stats[s.kind].has(BURST) {
+        for j in m.around(s.at) { m.hurt(i, j, BURST_DAMAGE) }
+    }
+}
+
+/// The squads on the eight tiles next to `s`, on the same floor and not behind the wall of a house.
+pub fn Match.around(m: Match, s: Spot) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for side in SIDES {
+        let near = Spot { x: s.x + side.0, y: s.y + side.1, floor: s.floor }
+        if m.board.has(near.x, near.y) && m.squad_at(near) is .Some(j) && m.board.next_to(s, near) { out.push(j) }
+    }
+    out
+}
+
+/// Fire leaves stumps of a forest, stubble of crops and nothing of the rest. Powder goes off.
+fn Match.burn(mut m: Match, by: u64, s: Spot) {
+    let t = m.board.tile_index(s.x, s.y)
+    let left: Ground = match m.board.tiles[t].ground { .Forest => .Stumps, .Crops => .Stubble, .Hedge | .Crates => .Plain, .Powder => return m.explode(by, s), _ => return }
+    m.board.turn(s.x, s.y, Tile { ground: left, house: m.board.tiles[t].house })
+    m.terrain += 1
+    m.events.push(.Burned { at: Spot { x: s.x, y: s.y } })
+    for team in 0..m.score.len() { m.relook(team) }
+}
+
+/// Whether the defender strikes back at, or before, its attacker. Skirmishers get away, but not from braced spears.
+pub fn Match.answers(m: Match, d: u64, a: u64, from: Spot) -> bool {
+    let u = m.stats[m.squads[d].kind]
+    let v = m.stats[m.squads[a].kind]
+    u.attack != SIEGE && (!v.has(SKIRMISH) || m.braced(d, a)) && m.can_hit(u, m.squads[d].at, from, v.class)
+}
+
+/// Whether the defender's spears land before the attack does.
+pub fn Match.braced(m: Match, d: u64, a: u64) -> bool {
+    let u = m.stats[m.squads[a].kind]
+    m.stats[m.squads[d].kind].has(BRACE) && u.far == 1 && (u.class == CAVALRY || u.class == MONSTER || u.has(CHARGE) || u.skill == BREATH)
+}
+
+/// A full strike, and what the thorns of whoever is struck give back.
+fn Match.strike_thorns(mut m: Match, a: u64, swing: Swing, d: u64) {
+    let before = m.squads[d].hp + m.squads[d].shield + m.squads[d].barrier
+    m.strike(a, swing, d, 100)
+    if m.stats[m.squads[a].kind].far == 1 && m.stats[m.squads[d].kind].has(THORNS) {
+        let back = (before - m.squads[d].hp - m.squads[d].shield - m.squads[d].barrier) / THORNS_SHARE
+        if back > 0 { m.hurt(d, a, back) }
+    }
+}
+
+fn Match.fight(mut m: Match, a: u64, swing: Swing, d: u64) {
+    // Also if braced spears bring it down first.
+    m.betray(a, m.side(d))
+    let answers = m.answers(d, a, m.squads[a].at)
+    let braced = answers && m.braced(d, a)
+    if braced {
+        m.strike(d, Swing {}, a, 100)
+        if m.squads[a].hp == 0 { return }
+    }
+    let u = m.stats[m.squads[a].kind]
+    let at = m.squads[d].at
+    m.strike_thorns(a, swing, d)
+    if u.has(SPLASH) { m.spread(a, at, SPLASH_PERCENT) }
+    if answers && !braced && m.squads[d].hp > 0 && m.squads[a].hp > 0 {
+        m.strike(d, Swing {}, a, 100)
+    }
+}
+
+/// Hits everyone next to a place, friends too, but never the one who strikes.
+fn Match.spread(mut m: Match, a: u64, at: Spot, percent: i32) {
+    for j in m.around(at) {
+        if j != a && matchup(m.matchups, m.stats[m.squads[a].kind].attack, m.stats[m.squads[j].kind].class) > 0 { m.graze(a, Swing {}, j, percent) }
+    }
+}
+
+/// Damages a wall or a whole house. Lost floors drop whoever stood on them.
+fn Match.demolish(mut m: Match, by: u64, s: Spot) {
+    m.betray(by, m.witnesses(by, [s]))
+    let old = m.board.tile(s.x, s.y)
+    let damage = std.num.min(m.wreck(by), old.hp)
+    m.events.push(.Struck { by, at: s, damage })
+    if old.ground is .Powder { m.explode(by, s) } else { m.crack(by, s, damage) }
+}
+
+/// Damages what stands on a tile. Those on a floor that goes fall with it.
+fn Match.crack(mut m: Match, by: u64, s: Spot, damage: i32) {
+    let old = m.board.tile(s.x, s.y)
+    let left = std.num.max(old.hp - damage, 0)
+    let house = m.board.whole(s.x, s.y)
+    let floors = if old.ground is .Building { (left + house.floor_hp() - 1) / house.floor_hp() } else { 0 }
+    m.board.turn(s.x, s.y, if left > 0 { Tile { floors, hp: left, ..old } } else if old.ground is .Bridge { Tile { ground: .Water } } else if old.ground is .Crates { Tile { ground: .Plain } } else { Tile { ground: .Rubble, house: old.house } })
+    if left > 0 && floors == old.floors { return }
+    m.terrain += 1
+    for floor in floors..std.num.max(old.floors, 1) {
+        for y in house.y..house.y + house.h {
+            for x in house.x..house.x + house.w {
+                if m.squad_at(Spot { x, y, floor }) is .Some(i) { m.drop(by, i, floors) }
+            }
+        }
+    }
+    for team in 0..m.score.len() { m.relook(team) }
+}
+
+/// A giant walks into a wall, a hedge or a house, which falls. Whoever is dropped on the tile it stands on makes room.
+fn Match.trample(mut m: Match, i: u64, s: Spot) {
+    let old = m.board.tile(s.x, s.y)
+    let empty = m.squad_at(s) is .None
+    m.events.push(.Trampled { at: s })
+    if old.hp > 0 {
+        m.crack(i, s, old.hp)
+    } else {
+        m.board.turn(s.x, s.y, Tile { ground: .Plain })
+        m.terrain += 1
+        for team in 0..m.score.len() { m.relook(team) }
+    }
+    if empty && m.squad_at(s) is .Some(j) { m.sweep(j, 0) }
+}
+
+/// For forecasts: breaks down what a giant would walk through on its way.
+fn Match.break_through(mut m: Match, i: u64, to: Spot, way: u64) {
+    let u = m.stats[m.squads[i].kind]
+    if !u.has(TRAMPLE) { return }
+    let known = m.known_to(m.team_of(i))
+    let r = m.reach(i, known)
+    let goal = m.board.cell(to)
+    if r.cost[goal] < 0 { return }
+    let path = if way == 0 { r.path(goal) } else { m.trace(i, way, known) ?? return }
+    m.set_at(m.squads[i].at, -1)
+    for n in 0..path.len() {
+        let s = m.board.spot(path[path.len() - n - 1])
+        if u.tramples(m.board.tile(s.x, s.y)) { m.trample(i, s) }
+    }
+}
+
+/// Powder goes off. Every squad on the ground within a tile is hurt, friend or foe, walls and houses crack, what burns burns, and the next barrels follow.
+fn Match.explode(mut m: Match, by: u64, s: Spot) {
+    m.board.turn(s.x, s.y, Tile { ground: .Plain })
+    m.terrain += 1
+    m.events.push(.Exploded { at: Spot { x: s.x, y: s.y } })
+    let near = [Spot { x: s.x - 1 + n % 3, y: s.y - 1 + n / 3 } for n in 0..9i32 if m.board.has(s.x - 1 + n % 3, s.y - 1 + n / 3)]
+    for n in near {
+        if m.squad_at(n) is .Some(i) { m.hurt(by, i, POWDER_DAMAGE) }
+    }
+    m.shatter(by, near, POWDER_WRECK)
+    for n in near { if m.board.tile(n.x, n.y).hp == 0 || m.board.tile(n.x, n.y).ground is .Powder { m.burn(by, n) } }
+    for team in 0..m.score.len() { m.relook(team) }
+}
+
+/// Damages every wall and house on these tiles. A house is hit once, however many of its tiles are among them.
+fn Match.shatter(mut m: Match, by: u64, places: Vec<Spot>, damage: i32) {
+    for n in places {
+        let whole = m.board.whole(n.x, n.y)
+        if places.find_index({ o => whole.has(o.x, o.y) }) is .Some(first) && places[first] != n { continue }
+        if m.board.tile(n.x, n.y).hp > 0 && !(m.board.tile(n.x, n.y).ground is .Powder) { m.crack(by, n, damage) }
+    }
+}
+
+/// Hurts a squad whose floor went, and puts it on what is left. On the ground it may stay where it is.
+fn Match.drop(mut m: Match, by: u64, i: u64, floors: i32) {
+    let from = m.squads[i].at
+    m.hurt(by, i, FALL_DAMAGE)
+    if m.squads[i].hp == 0 || from.floor == 0 && m.stands(m.stats[m.squads[i].kind], from) { return }
+    m.set_at(from, -1)
+    if m.landing(i, from, floors) is .Some(to) {
+        m.squads[i].at = to
+        m.squads[i].placed = 0
+        m.set_at(to, i.to_i32())
+    } else {
+        m.set_at(from, i.to_i32())
+        m.sweep(i, 0)
+    }
+}
+
+/// Where a squad ends up when the floor under it goes: the highest free floor left, or beside the building.
+fn Match.landing(m: Match, i: u64, s: Spot, floors: i32) -> Option<Spot> {
+    let floor = std.num.max(floors, 1)
+    while floor > 0 {
+        floor -= 1
+        let to = Spot { x: s.x, y: s.y, floor }
+        if m.squad_at(to) is .None && m.stands(m.stats[m.squads[i].kind], to) { return .Some(to) }
+    }
+    for side in SIDES {
+        let to = Spot { x: s.x + side.0, y: s.y + side.1 }
+        if m.board.has(to.x, to.y) && m.squad_at(to) is .None && m.stands(m.stats[m.squads[i].kind], to) { return .Some(to) }
+    }
+    .None
+}
+
+// ---- Playing ----
+
+/// Whether squad `i` could attack `target` from `from`, going by what its team knows.
+pub fn Match.can_attack(m: Match, i: u64, from: Spot, target: Target, known: Vec<bool>) -> bool {
+    let s = m.squads[i]
+    let u = m.stats[s.kind]
+    if s.struck || u.attack == SIEGE && (from != s.at || s.spent > 0) && !(target is .Skill(_)) { return false }
+    match target {
+        .Skill(at) => m.can_use(i, from, at, known)
+        .Squad(d) => d < m.squads.len() && m.squads[d].hp > 0 && known[d] && m.team_of(d) != m.team_of(i) && m.can_hit(u, from, m.squads[d].at, m.stats[m.squads[d].kind].class)
+        .Tile(t) => t.floor == 0 && m.board.has(t.x, t.y) && m.board.tile(t.x, t.y).hp > 0 && m.sees_tile(m.team_of(i), t.x, t.y) && m.can_hit(u, from, Spot { x: t.x, y: t.y }, if m.board.tile(t.x, t.y).ground is .Powder { 0 } else { STRUCTURE })
+    }
+}
+
+/// Moves a squad the shortest way and, if it gets there, attacks.
+pub fn Match.act(mut m: Match, i: u64, to: Spot, target: Option<Target>) fails { Illegal } { m.go(i, to, target, 0)? }
+
+/// The same along a path from `way_of`. Running into a hidden enemy ends the walk, and it doesn't strike then, but may
+/// still do so with another order.
+fn Match.go(mut m: Match, i: u64, to: Spot, target: Option<Target>, way: u64) fails { Illegal } {
+    if m.over { fail illegal("the match is over") }
+    if i >= m.squads.len() || m.squads[i].hp == 0 || m.squads[i].owner != m.turn { fail illegal("not your squad") }
+    if m.squads[i].done { fail illegal("it has already acted") }
+    if m.chosen is .Some(c) && c != i { fail illegal("another squad has its go") }
+    if m.squads[i].struck && target is .Some(_) { fail illegal("it has already attacked this turn") }
+    if !m.board.holds(to) { fail illegal("that is off the map") }
+    let team = m.team_of(i)
+    let known = m.known_to(team)
+    let goal = m.board.cell(to)
+    let path: Vec<u64> = []
+    if way == 0 {
+        let r = m.reach_until(i, known, .Some(goal))
+        if r.cost[goal] < 0 { fail illegal("it can't get there") }
+        path = r.path(goal)
+    } else {
+        path = m.trace(i, way, known) ?? fail illegal("it can't go that way")
+        if path[0] != goal { fail illegal("that way leads somewhere else") }
+    }
+    if !m.can_stop(i, known, to) { fail illegal("it can't stop there") }
+    if target is .Some(t) && !m.can_attack(i, to, t, known) { fail illegal("it can't attack that from there") }
+
+    m.orders.push(.Act { squad: i, to, target, way })
+    // Taken back, it is as it was before its go began.
+    let was = m.squads[i]
+    m.squads[i] = m.started(i)
+    m.chosen = .Some(i)
+    // Several pieces of a walk are taken back at once.
+    // Only while the last move could still be taken back. What happened to the squad since is not undone.
+    let first = if m.takes_back(m.turn) == .Some(i) && m.back.find({ b => b.squad == i }) is .Some(b) { b.was } else { was }
+    m.drop_back(m.turn)
+    let news = m.events.len()
+    let sights = if m.steady { 0 } else { m.sights(team) }
+    let from = m.squads[i].at
+    let u = m.stats[was.kind]
+    // What the way costs up to each place, before a giant changes the ground.
+    let tolls: Vec<i32> = [0]
+    for k in 0..path.len() {
+        let from = if k == 0 { m.squads[i].at } else { m.board.spot(path[path.len() - k]) }
+        let dest = m.board.spot(path[path.len() - k - 1])
+        tolls.push(tolls[k] + m.toll(u, from, dest))
+    }
+    let before = m.watchers(i)
+    let swing = match target {
+        .Some(.Squad(d)) => m.swing(i, to, d)
+        .Some(.Skill(at)) => if m.squad_at(at) is .Some(d) && d != i { m.swing(i, to, d) } else { Swing {} }
+        _ => Swing {}
+    }
+    if was.spent == 0 { m.squads[i].origin = from }
+    let walked = m.walk(i, path)
+    m.squads[i].spent += tolls[walked.to_u64()]
+    if m.squads[i].at != from { m.events.push(.Moved { squad: i, from, to: m.squads[i].at, teams: before | m.watchers(i) }) }
+    if m.squads[i].hp == 0 {
+        // Overwatch brought it down on the way.
+    } else if m.squads[i].at != to {
+        m.squads[i].effects = m.squads[i].effects | HALTED
+        m.events.push(.Ambushed { squad: i, met: true })
+    } else if target is .Some(t) {
+        // A blow at someone who is gone is lost, or trying would be a free way to find out.
+        m.squads[i].struck = true
+        if m.still_there(i, t) {
+            let planted = if t is .Skill(_) { u.skill is LEAP | TUNNEL || u.attack == SIEGE && SKILLS[u.skill].range == 0 } else { u.attack == SIEGE }
+            if planted { m.squads[i].effects = m.squads[i].effects | HALTED }
+            // The last of its move is the way back. Otherwise it would strike first and then fly off with all its steps.
+            if u.has(SWOOP) && !(t is .Skill(_)) { m.squads[i].effects = m.squads[i].effects | HALTED }
+            match t {
+                .Squad(d) => {
+                    m.squads[i].effects = m.squads[i].effects | FIRED
+                    if m.players[m.turn].charms > 0 {
+                        m.players[m.turn].charms -= 1
+                        m.lucky = .Some(i)
+                    }
+                    m.fight(i, swing, d)
+                    m.lucky = .None
+                    let home = m.squads[i].origin
+                    if u.has(SWOOP) && m.squads[i].hp > 0 {
+                        let back = m.swoop_end(i, to, home, Vec.filled(m.squads.len(), true))
+                        if back != to { m.shift(i, back) }
+                    }
+                }
+                .Tile(s) => {
+                    m.squads[i].effects = m.squads[i].effects | FIRED
+                    m.demolish(i, s)
+                }
+                .Skill(at) => {
+                    m.squads[i].effects = m.squads[i].effects | FIRED
+                    m.unleash(i, u.skill, at, swing.hiding)
+                }
+            }
+        } else { m.events.push(.Ambushed { squad: i, met: false }) }
+    }
+    let s = m.squads[i]
+    // The go ends by itself when the squad can do nothing more, as far as its team can tell.
+    let spent = s.hp == 0 || target is .None && path.is_empty() || s.struck && (s.has(HALTED) || m.steps_left(i, m.known_to(team)) == 0)
+    // A move that told nothing new and met nobody may be taken back, once for each squad and go.
+    if !m.steady && !spent && target is .None && !was.has(RETRIED) && m.squads[i].at == to && m.events.len() == news + (if to == from { 0u64 } else { 1 }) && m.sights(team) == sights && m.known_to(team) == known && !m.searched(i, was, path) { m.back.push(Undo { squad: i, was: first, now: m.squads[i], sights, known: known.clone() }) }
+    if !m.steady { m.echo(news) }
+    if !m.steady && m.squads[i].at != from { m.vanish(i, from, [m.board.spot(path[path.len() - n - 1]) for n in 0..walked.to_u64()], before) }
+    m.settle()
+    if !m.over && (spent || m.squads[i].hp == 0) { m.pass() }
+}
+
+/// A squad as its go begins: what protected it until then is over, and nobody knows it by an old blow any more.
+fn Match.started(m: Match, i: u64) -> Squad {
+    let s = m.squads[i]
+    if m.chosen == .Some(i) { return s }
+    Squad { hunted: 0, placed: 0, fresh: 0, effects: s.effects & ~UNTIL_GO, ..s }
+}
+
+/// Whether a target can still be hit after the walk. Giants bring houses down, and whoever was in them falls. And
+/// somebody hidden may be in the way of a skill.
+fn Match.still_there(m: Match, i: u64, target: Target) -> bool {
+    match target {
+        .Squad(d) => m.squads[d].hp > 0 && m.can_hit(m.stats[m.squads[i].kind], m.squads[i].at, m.squads[d].at, m.stats[m.squads[d].kind].class)
+        .Tile(t) => m.board.tile(t.x, t.y).hp > 0
+        .Skill(at) => m.can_use(i, m.squads[i].at, at, Vec.filled(m.squads.len(), true))
+    }
+}
+
+/// Tells every team that saw a squad before it walked, and no longer does, where they lost it. `steps` is the way it
+/// went from `from`. Whoever blinks doesn't walk.
+fn Match.vanish(mut m: Match, i: u64, from: Spot, steps: Vec<Spot>, before: u32) {
+    let bit: u32 = 1
+    let s = m.squads[i]
+    let gone = before & ~m.watchers(i)
+    if s.hp == 0 || gone == 0 || m.stats[s.kind].has(BLINK) { return }
+    for t in 0..m.score.len() {
+        if gone & (bit << t.to_u32()) == 0 { continue }
+        let last: u64 = 0
+        for n in 0..steps.len() { if m.would_see(t, Squad { at: steps[n], ..s }) { last = n + 1 } }
+        // Who knew only the place it attacked from doesn't learn which way it went.
+        let at = if last == 0 && !m.would_see(t, Squad { at: from, ..s }) { from } else if last < steps.len() { steps[last] } else { continue }
+        m.events.push(.Vanished { squad: i, at, teams: bit << t.to_u32() })
+    }
+}
+
+/// How far a squad hears a fight, in tiles. Nothing on the way matters, and what slows it doesn't either.
+pub fn Stats.hearing(u: Stats) -> i32 { if u.has(KEEN_EARS) { 2 * u.moves } else { 0 } }
+
+/// Tells every team that saw nothing of the fight in the events from `first` on where it was, if one of its squads
+/// hears it. One place for each order, so nobody learns how many fight. A blow by or at a quiet squad makes no sound.
+fn Match.echo(mut m: Match, first: u64) {
+    let blows: Vec<(u64, u64, Spot, u32)> = []
+    for e in m.events[first..] { if e is .Hit { by, squad, at, teams, .. } && by != squad { blows.push((by, squad, at, teams)) } }
+    for t in 0..m.score.len() {
+        let bit = 1u32 << t.to_u32()
+        if blows.any({ b => b.3 & bit != 0 || m.team_of(b.0) == t || m.team_of(b.1) == t }) { continue }
+        for b in blows {
+            if m.stats[m.squads[b.0].kind].has(STEALTH) || m.stats[m.squads[b.1].kind].has(STEALTH) { continue }
+            // On which floor is not to be heard.
+            let at = Spot { floor: 0, ..b.2 }
+            if !m.squads.any({ s => s.hp > 0 && m.players[s.owner].team == t && m.stats[s.kind].has(KEEN_EARS) && s.at.steps_to(at) <= m.stats[s.kind].hearing() }) { continue }
+            m.events.push(.Heard { at, teams: bit })
+            m.rumours.retain { r => r.round >= m.round - 1 }
+            m.rumours.push(Rumour { team: t, at, round: m.round })
+            // That is news, so a listener who has just moved can't go back with it.
+            for p in 0..m.players.len() { if m.players[p].team == t { m.drop_back(p) } }
+            break
+        }
+    }
+}
+
+/// How many tiles a team sees.
+fn Match.sights(m: Match, team: u64) -> u64 {
+    let n: u64 = 0
+    for t in team * m.board.tiles.len()..(team + 1) * m.board.tiles.len() {
+        if m.seen[t] { n += 1 }
+    }
+    n
+}
+
+/// The squad whose last move this player may still take back. That ends when something happens to the squad or its
+/// team learns anything new.
+pub fn Match.takes_back(m: Match, player: u64) -> Option<u64> {
+    let .Some(b) = m.back.find({ b => m.squads[b.squad].owner == player }) else { return .None }
+    if m.over { return .None }
+    if b.known.is_empty() { return .Some(b.squad) }
+    let team = m.players[player].team
+    let known = m.known_to(team)
+    // Somebody hidden where it came from is found out only by going there.
+    let free = b.was.at == b.now.at || !(m.squad_at(b.was.at) is .Some(j) && known[j])
+    if free && m.squads[b.squad] == b.now && m.sights(team) == b.sights && known == b.known { .Some(b.squad) } else { .None }
+}
+
+fn Match.drop_back(mut m: Match, player: u64) {
+    if m.back.find_index({ b => m.squads[b.squad].owner == player }) is .Some(k) { try { let _ = m.back.remove(k)? } catch { std.NotFound { .. } => {} } }
+}
+
+fn Match.take_back(mut m: Match) fails { Illegal } {
+    let .Some(i) = m.takes_back(m.turn) else { fail illegal("that can't be taken back") }
+    let was = if m.back.find({ b => b.squad == i }) is .Some(b) { b.was } else { return }
+    m.orders.push(.TakeBack)
+    m.drop_back(m.turn)
+    let from = m.squads[i].at
+    if from != was.at && m.squad_at(was.at) is .Some(_) {
+        // Somebody hidden stands there. It stays where it is, as if it had walked into them.
+        m.squads[i].effects = m.squads[i].effects | RETRIED
+        return m.events.push(.Ambushed { squad: i, met: true })
+    }
+    let before = m.watchers(i)
+    m.set_at(from, -1)
+    m.squads[i] = Squad { effects: was.effects | RETRIED, ..was }
+    m.set_at(was.at, i.to_i32())
+    // A squad that has done nothing yet leaves the choice free again.
+    if !was.struck && was.spent == 0 { m.chosen = .None }
+    if from != was.at { m.events.push(.Moved { squad: i, from, to: was.at, teams: before | m.watchers(i) }) }
+}
+
+/// Walks a path given from its end to its start. Returns the tiles walked.
+fn Match.walk(mut m: Match, i: u64, path: Vec<u64>) -> i32 {
+    let u = m.stats[m.squads[i].kind]
+    let team = m.team_of(i)
+    let free = m.slips(i)
+    let walked: i32 = 0
+    let n = path.len()
+    // The last place it could stop, because a path may cross friends.
+    let rest = m.squads[i].at
+    let (start, placed) = (rest, m.squads[i].placed)
+    m.set_at(rest, -1)
+    while n > 0 {
+        n -= 1
+        let next = m.board.spot(path[n])
+        let other = m.squad_at(next)
+        // Two enemies at a corner close it, hidden or not.
+        if other is .Some(j) && m.team_of(j) != team && (!u.passes() || n == 0) || !u.passes() && m.pinched(team, .None, m.squads[i].at, next) { break }
+        walked += 1
+        m.squads[i].at = next
+        m.squads[i].placed = 0
+        m.squads[i].effects = m.squads[i].effects | MOVED
+        if next.floor == 0 && u.tramples(m.board.tile(next.x, next.y)) { m.trample(i, next) }
+        if other is .None && m.stands(u, next) { rest = next }
+        m.look(i)
+        m.watched(i)
+        if m.squads[i].hp == 0 { return walked }
+        if !free && m.guarded(team, .None, next) { break }
+    }
+    m.squads[i].at = rest
+    if rest == start { m.squads[i].placed = placed }
+    // A giant brought a house down on the way, and somebody fell to where it stops.
+    if m.squad_at(rest) is .Some(j) { m.sweep(j, 0) }
+    m.set_at(rest, i.to_i32())
+    walked
+}
+
+/// Whether a squad still has its shot at the first enemy to walk into its range.
+pub fn Match.on_watch(m: Match, i: u64) -> bool { m.stats[m.squads[i].kind].has(OVERWATCH) && !m.squads[i].has(FIRED) }
+
+/// Whether an ability that works only now and then does so now, going by the squads in `known`.
+pub fn Match.at_work(m: Match, i: u64, trait_bit: u64, known: Vec<bool>) -> bool {
+    let s = m.squads[i]
+    if trait_bit == OVERWATCH { return m.on_watch(i) }
+    if trait_bit == STEADY { return !s.has(MOVED) }
+    trait_bit == SHIELDWALL && [j for j in 0..known.len() if known[j] && j != i && m.team_of(j) == m.team_of(i) && m.board.next_to(s.at, m.squads[j].at)].len() > 0
+}
+
+/// Enemies on overwatch shoot at a squad as it walks into their range, once each.
+fn Match.watched(mut m: Match, i: u64) {
+    let team = m.team_of(i)
+    for j in 0..m.squads.len() {
+        let s = m.squads[j]
+        let u = m.stats[s.kind]
+        if s.hp == 0 || !m.on_watch(j) || m.team_of(j) == team || m.squads[i].hp == 0 { continue }
+        if !m.can_hit(u, s.at, m.squads[i].at, m.stats[m.squads[i].kind].class) || !m.sees(m.team_of(j), i) { continue }
+        m.squads[j].effects = s.effects | FIRED
+        m.strike(j, Swing {}, i, 100)
+    }
+}
+
+pub fn Match.follow(mut m: Match, order: Order) fails { Illegal } {
+    match order {
+        .Place { squad, to } => m.place(squad, to)?
+        .Act { squad, to, target, way } => m.go(squad, to, target, way)?
+        .TakeBack => m.take_back()?
+        .Swear { at, oath } => m.swear(at, oath)?
+        .EndTurn => m.end_turn()
+        .TimeUp => m.time_up()
+        .Leave { player } => m.leave(player)?
+    }
+}
+
+/// Whether a player is a person. The rules don't care; the screen and the clock do.
+/// In a trial match of a computer player nobody is.
+pub fn Match.person(m: Match, player: u64) -> bool { !m.steady && m.named(player) }
+
+fn Match.named(m: Match, player: u64) -> bool { (m.people >> player.to_u32()) & 1 == 1 }
+
+/// Whether this player's squads can be given orders now.
+pub fn Match.may_order(m: Match, player: u64) -> bool { !m.over && m.players[player].playing && m.turn == player }
+
+/// Follows an order of this player's, if it is their go. A refused order leaves no trace.
+pub fn Match.follow_from(mut m: Match, player: u64, order: Order) fails { Illegal } {
+    if order is .Place { .. } | .TimeUp | .Leave { .. } { return m.follow(order)? }
+    if m.over || player != m.turn { fail illegal("it's not your turn") }
+    m.follow(order)?
+}
+
+/// Ends the go of the squad that has acted. With no squad chosen, all that this player has left stay for the round.
+pub fn Match.end_turn(mut m: Match) {
+    if m.over { return }
+    m.orders.push(.EndTurn)
+    if m.chosen is .None { m.stay_all(m.turn) }
+    m.pass()
+}
+
+/// The clock ends a go. The squad that was chosen stops where it is. Whoever had chosen none is passed over and keeps
+/// their squads, but the second time in a round the rest of them stay.
+fn Match.time_up(mut m: Match) {
+    if m.over { return }
+    m.orders.push(.TimeUp)
+    m.events.push(.OutOfTime { player: m.turn })
+    if m.chosen is .None {
+        m.passed[m.turn] += 1
+        if m.passed[m.turn] > 1 { m.stay_all(m.turn) }
+    }
+    m.pass()
+}
+
+fn Match.stay_all(mut m: Match, player: u64) {
+    for i in 0..m.squads.len() {
+        if m.squads[i].owner != player || m.squads[i].hp == 0 || m.squads[i].done { continue }
+        // Staying is a go as well.
+        m.squads[i] = m.started(i)
+        m.rest(i)
+    }
+    m.relook(m.players[player].team)
+}
+
+/// A squad's go is over: spores grow where it stands, and what lasted through the go wears off.
+fn Match.rest(mut m: Match, i: u64) {
+    let s = m.squads[i]
+    if s.hp > 0 && s.at.floor == 0 && m.stats[s.kind].has(SPORING) { m.sprout(m.team_of(i), m.disc(s.at, 1)) }
+    let had = s.effects
+    let stays = had & LASTING & (had >> DUE)
+    let freed: u32 = if had & SNARED & ~stays != 0 { FREED } else { 0 }
+    m.squads[i] = Squad { done: true, struck: false, spent: 0, effects: had & ~(UNTIL_END | LASTING << DUE) | stays | freed, ..s }
+}
+
+/// Ends the go and gives the next player in the order theirs. Whoever has no squad left to play is passed over, and
+/// when nobody has one the round ends.
+fn Match.pass(mut m: Match) {
+    m.back.clear()
+    m.goes += 1
+    if m.chosen is .Some(i) {
+        m.rest(i)
+        // What it saw on its way goes dark again. A trial match can do without.
+        if !m.steady { m.relook(m.team_of(i)) }
+    }
+    m.chosen = .None
+    let place = m.order.find_index({ p => p == m.turn }) ?? 0
+    if m.first_from(place + 1) is .Some(p) { m.turn = p } else { m.end_round() }
+}
+
+/// Shrines, bases and the keep are counted when a round ends, for everybody together, so no place in the order is
+/// better than another: a shrine counts for whoever held it before this round and stands on it or still holds it now,
+/// and a base falls to a squad that began the round on it. A match that is decided ends here.
+fn Match.end_round(mut m: Match) {
+    let before = [s.team for s in m.shrines]
+    for i in 0..m.shrines.len() {
+        if m.squad_at(m.shrines[i].at) is .Some(j) && m.holds_ground(j) { m.shrines[i].team = .Some(m.team_of(j)) }
+    }
+    let shares = m.shares()
+    if m.goal is .Shrines { m.score_shrines(before) }
+    // Bases that fall in the same round fall together, whatever the players' numbers are.
+    let falls: Vec<(u64, u64)> = []
+    for i in 0..m.squads.len() {
+        let team = m.team_of(i)
+        if m.squads[i].hp > 0 && m.squads[i].held >= m.hold_goal() && m.holds_ground(i) && m.base_at(team, m.squads[i].at) is .Some(q) && !falls.contains((team, q)) { falls.push((team, q)) }
+    }
+    for f in falls { if !m.over { m.fall(f.0, f.1) } }
+    if m.over { return }
+    m.settle_evenly(shares)
+    if !m.over { m.new_round() }
+}
+
+/// What `settle` does when nobody is moving, so there is nobody to favour. Armies that are spent at the same moment flee
+/// together, and of several sides that have dealt enough damage the one with the most wins. When nobody is left at
+/// all, it ends like a match whose time is up, with the shares of their armies that the sides had just before.
+fn Match.settle_evenly(mut m: Match, shares: Vec<i64>) {
+    let spent = [p for p in 0..m.players.len() if m.flees(p)]
+    for p in spent {
+        m.events.push(.Fled { player: p })
+        m.remove_army(p)
+    }
+    if m.hunts() {
+        let top: i32 = 0
+        for t in 0..m.score.len() { if m.fights(t) { top = std.num.max(top, m.score[t]) } }
+        let first = [t for t in 0..m.score.len() if m.score[t] == top && m.fights(t)]
+        if top >= m.rout_goal() && !first.is_empty() { return m.finish(if first.len() == 1 { .Some(first[0]) } else { .None }) }
+    }
+    let left = [p for p in 0..m.players.len() if m.stands_any(p) || m.horde(p) && m.more_waves() || m.players[p].playing && !m.unseen.is_empty() && m.unseen[p] > 0]
+    if left.is_empty() {
+        for p in 0..m.players.len() { m.players[p].playing = false }
+        return m.finish(m.ahead(shares))
+    }
+    m.settle()
+}
+
+/// A base or the keep is taken.
+fn Match.fall(mut m: Match, team: u64, owner: u64) {
+    m.score[team] += 1
+    if m.goal is .Base { return m.capture(owner) }
+    m.events.push(.Captured { player: owner })
+    m.finish(.Some(team))
+}
+
+/// Takes a player who won't come back out of the match. Their team mates play on.
+fn Match.leave(mut m: Match, player: u64) fails { Illegal } {
+    if m.over || player >= m.players.len() || !m.players[player].playing || m.horde(player) { fail illegal("they are not playing") }
+    m.orders.push(.Leave { player })
+    m.events.push(.Left { player })
+    m.back.clear()
+    m.remove_army(player)
+    m.relook(m.players[player].team)
+    m.settle()
+    if !m.over && m.turn == player { m.pass() }
+}
+
+/// Lets a squad act once more in this round.
+fn Match.wake(mut m: Match, i: u64) {
+    m.squads[i] = Squad { done: false, struck: false, spent: 0, effects: m.squads[i].effects & ~(MOVED | FIRED | HALTED), ..m.squads[i] }
+}
+
+fn Match.new_round(mut m: Match) {
+    if m.round == m.last { return m.decide() }
+    m.round += 1
+    m.passed = Vec.filled(m.players.len(), 0)
+    // A scout's report is a round old.
+    if m.round == 2 { for t in 0..m.score.len() { if m.players.find_index({ p => p.team == t && p.extras & EXTRA_SCOUT != 0 }) is .Some(_) { m.relook(t) } } }
+    let shares = m.shares()
+    for e in 0..m.board.happenings.len() {
+        if m.board.happenings[e].round == m.round { m.happen(e) }
+    }
+    if m.goal is .Waves { m.arrive() }
+    // What comes with a round comes to everybody at once.
+    for p in 0..m.players.len() { if m.players[p].playing { m.refresh(p) } }
+    m.settle_evenly(shares)
+    if m.over { return }
+    // Whoever began the last round begins this one last.
+    if m.first_from((m.round - 1).to_u64() % m.order.len()) is .Some(p) { m.turn = p }
+}
+
+/// Changes the tiles of a happening. Whoever can't stand there any more is swept aside and hurt.
+fn Match.happen(mut m: Match, what: u64) {
+    m.events.push(.Happened { what })
+    m.terrain += 1
+    let e = m.board.happenings[what].clone()
+    let caught: Vec<u64> = []
+    for y in e.y..e.y + e.h {
+        for x in e.x..e.x + e.w {
+            let s = Spot { x, y }
+            let t = m.board.tile_index(x, y)
+            let .Some(new) = m.becomes(e, x, y) else { continue }
+            for floor in 0..FLOORS {
+                if m.squad_at(Spot { floor, ..s }) is .Some(i) { caught.push(i) }
+            }
+            m.board.tiles[t] = new
+        }
+    }
+    for i in caught {
+        if !m.stands(m.stats[m.squads[i].kind], m.squads[i].at) { m.sweep(i, SWEPT_PERCENT) }
+    }
+    for team in 0..m.score.len() { m.relook(team) }
+}
+
+/// Puts a squad with no ground left under it on the nearest free tile, hurt by `percent` of its full health.
+fn Match.sweep(mut m: Match, i: u64, percent: i32) {
+    let from = m.squads[i].at
+    let u = m.stats[m.squads[i].kind]
+    let best: Option<Spot> = .None
+    for t in 0..m.board.tiles.len() {
+        let s = m.board.spot(t * FLOORS.to_u64())
+        if m.squad_at(s) is .None && m.stands(u, s) && (best is .None || best is .Some(b) && s.steps_to(from) < b.steps_to(from)) { best = .Some(s) }
+    }
+    if percent > 0 || best is .None { m.hurt(i, i, if best is .None { m.squads[i].hp + m.squads[i].shield + m.squads[i].barrier } else { m.share(i, percent) }) }
+    if best is .Some(s) && m.squads[i].hp > 0 { m.shift(i, s) }
+}
+
+/// Puts a squad somewhere else without walking. The rest of its walk counts from there.
+fn Match.shift(mut m: Match, i: u64, to: Spot) {
+    let from = m.squads[i].at
+    let before = m.watchers(i)
+    m.set_at(from, -1)
+    m.squads[i].at = to
+    m.squads[i].placed = 0
+    m.squads[i].origin = to
+    m.squads[i].effects = m.squads[i].effects | MOVED
+    m.set_at(to, i.to_i32())
+    m.look(i)
+    m.events.push(.Moved { squad: i, from, to, teams: before | m.watchers(i) })
+}
+
+pub fn Match.holds_ground(m: Match, i: u64) -> bool { m.stats[m.squads[i].kind].holds() }
+
+/// Scores for the team that holds the most shrines when a round ends. Only shrines count that were also theirs in
+/// `since`, the round before, so everyone has had a round to take them back. Partners share one score a round.
+fn Match.score_shrines(mut m: Match, since: Vec<Option<u64>>) {
+    let best: i32 = 0
+    let leader: Option<u64> = .None
+    for t in 0..m.score.len() {
+        if !m.alive(t) { continue }
+        let held: i32 = 0
+        for i in 0..m.shrines.len() {
+            if m.shrines[i].team == .Some(t) && since[i] == .Some(t) { held += 1 }
+        }
+        if held == best { leader = .None }
+        if held > best {
+            best = held
+            leader = .Some(t)
+        }
+    }
+    if leader is .Some(team) {
+        m.score[team] += 1
+        if m.score[team] >= shrine_goal(m.players.len()) { m.finish(leader) }
+    }
+}
+
+fn Match.finish(mut m: Match, winner: Option<u64>) {
+    m.over = true
+    m.winner = winner
+}
+
+/// What a team has left, in points.
+pub fn Match.standing(m: Match, team: u64) -> i32 {
+    let total: i32 = 0
+    for p in 0..m.players.len() {
+        if m.players[p].team == team { total += m.army_left(p) }
+    }
+    total
+}
+
+/// Whether anyone of a team is still in the match.
+/// Whether a team that is still in has anyone left to fight with. The map can take a side's last squad before the round counts it out.
+fn Match.fights(m: Match, team: u64) -> bool { [p for p in 0..m.players.len() if m.players[p].playing && m.players[p].team == team && (m.stands_any(p) || !m.unseen.is_empty() && m.unseen[p] > 0)].len() > 0 }
+
+fn Match.alive(m: Match, team: u64) -> bool { m.players.find_index({ p => p.playing && p.team == team }) is .Some(_) }
+
+/// Time is up: the best score wins, then whoever has kept the largest share of their army.
+fn Match.decide(mut m: Match) {
+    if m.goal is .Siege | .Waves { return m.finish(.Some(DEFENDERS)) }
+    m.finish(m.ahead(m.shares()))
+}
+
+/// The share of its army that each team has left, in thousandths, and -1 for a team that is out.
+pub fn Match.shares(m: Match) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for team in 0..m.score.len() {
+        let brought: i64 = 0
+        for p in m.players { if p.team == team { brought += p.brought.to_i64() } }
+        out.push(if m.alive(team) { m.standing(team).to_i64() * 1000 / std.num.max(brought, 1) } else { -1 })
+    }
+    out
+}
+
+/// The team with the best score, then with the largest of these shares. Nobody if the best are equal.
+fn Match.ahead(m: Match, shares: Vec<i64>) -> Option<u64> {
+    let best: i64 = -1
+    let winner: Option<u64> = .None
+    for team in 0..m.score.len() {
+        if shares[team] < 0 { continue }
+        let value = m.score[team].to_i64() * 1_000_000 + shares[team]
+        if value == best { winner = .None }
+        if value > best {
+            best = value
+            winner = .Some(team)
+        }
+    }
+    winner
+}
+
+/// Starts a round for a player: poison bites, shields, skills and health come back, and the squads are ready again.
+fn Match.refresh(mut m: Match, player: u64) {
+    let team = m.players[player].team
+    for i in 0..m.squads.len() {
+        if m.squads[i].owner != player || m.squads[i].hp == 0 { continue }
+        if m.squads[i].has(POISONED) { m.hurt(i, i, m.poison_of(i)) }
+        let s = m.squads[i]
+        if s.hp == 0 { continue }
+        let u = m.stats[s.kind]
+        let shield = s.shield
+        // Spare shields don't come back, and a ward that does takes none of them away.
+        if u.guard == WARD && s.lost == 0 || u.guard == TIDE && m.wet(s.at) { shield = std.num.max(shield, u.soak()) }
+        let held = if m.base_at(team, s.at) is .Some(_) && m.holds_ground(i) { s.held + 1 } else { 0 }
+        m.squads[i] = Squad { done: false, struck: false, spent: 0, lost: 0, shield, held, wait: std.num.max(s.wait - 1, 0), effects: s.effects & ~POISONED, ..s }
+        if u.has(REGROW) && s.lost == 0 { m.heal(i, m.share(i, REGROWN)) }
+        if u.has(ROOTED) && m.on_spores(i) { m.heal(i, m.share(i, ROOTED_HEAL)) }
+        if !u.has(MEND) { continue }
+        for j in m.around(s.at) {
+            if m.team_of(j) == team { m.heal(j, m.share(j, MENDING)) }
+        }
+    }
+    m.call_back(player)
+    m.relook(team)
+}
+
+/// Every shrine a team holds brings soldiers back, so nobody can sit at home and wait.
+fn Match.call_back(mut m: Match, player: u64) {
+    let held = [s for s in m.shrines if s.team == .Some(m.players[player].team)].len()
+    for _ in 0..held {
+        let worst: Option<u64> = .None
+        let least = 100
+        for i in 0..m.squads.len() {
+            let s = m.squads[i]
+            if s.owner != player || s.hp == 0 { continue }
+            let left = s.hp * 100 / m.stats[s.kind].hp
+            if left < least {
+                least = left
+                worst = .Some(i)
+            }
+        }
+        if worst is .Some(i) { m.heal(i, m.heals) } else { return }
+    }
+}
+
+/// Whether there is water under or beside a place.
+fn Match.wet(m: Match, s: Spot) -> bool {
+    m.disc(s, 1).any({ o => m.board.tile(o.x, o.y).ground is .Water | .Ford | .Marsh })
+}
+
+fn Match.capture(mut m: Match, player: u64) {
+    m.events.push(.Captured { player })
+    m.remove_army(player)
+}
+
+fn Match.remove_army(mut m: Match, player: u64) {
+    if !m.unseen.is_empty() { m.unseen[player] = 0 }
+    for i in 0..m.squads.len() {
+        if m.squads[i].owner == player && m.squads[i].hp > 0 {
+            m.set_at(m.squads[i].at, -1)
+            m.squads[i].hp = 0
+        }
+    }
+}
+
+/// What a player has left, in points.
+pub fn Match.army_left(m: Match, player: u64) -> i32 {
+    let total: i32 = 0
+    for s in m.squads {
+        if s.owner == player { total += m.stats[s.kind].cost * s.hp / m.stats[s.kind].hp }
+    }
+    total
+}
+
+/// Whether anyone of another team is still in the match.
+fn Match.rivals(m: Match, player: u64) -> bool { m.players.find_index({ p => p.playing && p.team != m.players[player].team }) is .Some(_) }
+
+fn Match.stands_any(m: Match, player: u64) -> bool { m.squads.find_index({ s => s.owner == player && s.hp > 0 }) is .Some(_) }
+
+/// Whether what is left of this player's army runs from the field.
+fn Match.flees(m: Match, p: u64) -> bool {
+    let elsewhere = if m.unseen.is_empty() { 0 } else { m.unseen[p] }
+    m.goal is .Rout && !m.hunts() && m.players[p].playing && m.rivals(p) && (m.army_left(p) + elsewhere) * 100 < m.players[p].brought * FLEE_PERCENT
+}
+
+/// Drops players with nobody left, and ends the match when one team remains.
+fn Match.settle(mut m: Match) {
+    let teams: u64 = 0
+    let last: Option<u64> = .None
+    // Whoever is moving comes last, so an attack that ruins both sides is a win and not a draw.
+    let n = m.players.len()
+    for step in 1..n + 1 {
+        let p = (m.turn + step) % n
+        let elsewhere = if m.unseen.is_empty() { 0 } else { m.unseen[p] }
+        if m.flees(p) {
+            m.events.push(.Fled { player: p })
+            m.remove_army(p)
+        }
+        let alive = m.stands_any(p) || m.horde(p) && m.more_waves() || m.players[p].playing && elsewhere > 0
+        m.players[p].playing = alive
+        if alive && last != .Some(m.players[p].team) {
+            teams += 1
+            last = .Some(m.players[p].team)
+        }
+    }
+    if teams < 2 { return m.finish(last) }
+    if !m.hunts() { return }
+    for step in 0..n {
+        let team = m.players[(m.turn + step) % n].team
+        if m.fights(team) && m.score[team] >= m.rout_goal() { return m.finish(.Some(team)) }
+    }
+}

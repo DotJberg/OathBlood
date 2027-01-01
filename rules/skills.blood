@@ -1,0 +1,388 @@
+namespace rules
+
+// Skills: abilities used in place of an attack. What each one does is told to players in `SKILLS`.
+
+/// Whether squad `i` could use its skill on `at` from `from`, going by what its team knows. Not if it knows that the skill
+/// would change nothing. What it doesn't know must not matter here, or a refusal would give somebody hidden away.
+pub fn Match.can_use(m: Match, i: u64, from: Spot, at: Spot, known: Vec<bool>) -> bool {
+    let s = m.squads[i]
+    let u = m.stats[s.kind]
+    if u.skill == NO_SKILL || s.wait > 0 || !m.board.holds(at) { return false }
+    let skill = SKILLS[u.skill]
+    let team = m.team_of(i)
+    // It leaves its own tile when it walks, so nobody is there any more.
+    let there: Option<u64> = if m.squad_at(at) is .Some(j) && j != i && (known[j] || m.team_of(j) == team) { m.squad_at(at) } else { .None }
+    let near = from.steps_to(at) <= m.skill_reach(i)
+    // These two start from where the squad stands, in place of a walk.
+    if u.skill is LEAP | TUNNEL && (from != s.at || s.spent > 0 || s.has(SNARED)) { return false }
+    match skill.aim {
+        .Around => at == from && match u.skill {
+            RAISE => m.riser(s.owner) is .Some(j) && m.beside_free(from, i, m.stats[m.squads[j].kind], known) is .Some(_)
+            RALLY => !([j for j in 0..m.squads.len() if m.squads[j].hp > 0 && m.squads[j].at.steps_to(from) <= skill.range && m.rallies(i, j)].is_empty())
+            WARCRY => !([j for j in 0..m.squads.len() if known[j] && m.team_of(j) != team && m.squads[j].at.steps_to(from) <= skill.range && m.takes(j, COWED)].is_empty())
+            _ => true
+        }
+        .Friend => {
+            let .Some(j) = there else { return false }
+            near && m.team_of(j) == team && match u.skill {
+                SURGE => m.squads[j].hp < m.stats[m.squads[j].kind].hp
+                WIND => m.squads[j].owner == s.owner && m.squads[j].acted() && m.stats[m.squads[j].kind].has(CLOCKWORK)
+                GATE => m.beside_free(from, i, m.stats[m.squads[j].kind], known) is .Some(_)
+                BARRIER => m.squads[j].barrier < BARRIER_SOAK
+                _ => true
+            }
+        }
+        .Enemy => {
+            let .Some(j) = there else { return false }
+            if m.team_of(j) == team { return false }
+            let class = m.stats[m.squads[j].kind].class
+            if skill.range == 0 { return (u.attack != SIEGE || from == s.at && s.spent == 0) && m.can_hit(u, from, at, class) }
+            near && match u.skill {
+                HEX => m.takes(j, SUNDERED)
+                SNARE => !m.squads[j].has(FREED) && m.takes(j, SNARED) && m.free_way(u, from, at, class)
+                SHOVE => m.free_way(u, from, at, class) && class != ENGINE && !m.stats[m.squads[j].kind].is_huge()
+                LEAP => at.floor == 0 && matchup(m.matchups, u.attack, class) > 0 && m.beside_free(at, i, u, known) is .Some(_)
+                _ => true
+            }
+        }
+        .Way => breath_way(from, at) == .Some(at) && at.floor == 0 && !m.board.breath_tiles(from, at).is_empty()
+        .Ground => {
+            if !near || at.floor > 0 || there is .Some(_) { return u.skill is FIRESTORM | BLOOM && near && m.sees_tile(team, at.x, at.y) }
+            match u.skill {
+                FORTIFY => m.board.next_to(from, at) && m.board.tile(at.x, at.y).ground is .Plain | .Road | .Stumps | .Stubble
+                TUNNEL => at != from && m.stands(u, at) && !(m.board.tile(at.x, at.y).ground is .Water | .Bridge | .Building)
+                _ => m.sees_tile(team, at.x, at.y)
+            }
+        }
+    }
+}
+
+/// Whether these effects would change anything for a squad: it can feel them, and doesn't have them for as long already.
+pub fn Match.takes(m: Match, j: u64, effects: u32) -> bool { m.marked(j, effects) != m.squads[j].effects }
+
+/// Whether a rally of squad `i` is of use to squad `j`: a friend who isn't roused already. It lasts through that
+/// friend's next go, in this round or the next.
+pub fn Match.rallies(m: Match, i: u64, j: u64) -> bool { j != i && m.team_of(j) == m.team_of(i) && m.takes(j, ROUSED) }
+
+/// How far its skill reaches. A leap goes as far as the unit moves.
+pub fn Stats.skill_range(u: Stats) -> i32 {
+    let range = SKILLS[u.skill].range
+    if u.skill == LEAP { u.moves } else if range == 0 { u.far } else { range }
+}
+
+/// The same for a squad right now.
+pub fn Match.skill_reach(m: Match, i: u64) -> i32 {
+    let u = m.stats[m.squads[i].kind]
+    u.skill_range()
+}
+
+/// The direction a breath from `from` has to take to hit `to`, as the tile beside `from` on that side. None if `to` is
+/// too far, or on a diagonal, where no breath goes.
+fn breath_way(from: Spot, to: Spot) -> Option<Spot> {
+    let (dx, dy) = (to.x - from.x, to.y - from.y)
+    if dx.abs() == dy.abs() || std.num.max(dx.abs(), dy.abs()) > SKILLS[BREATH].range { return .None }
+    .Some(if dx.abs() > dy.abs() { Spot { x: from.x + sign(dx), y: from.y } } else { Spot { x: from.x, y: from.y + sign(dy) } })
+}
+
+/// Whether a breath from `from` gets as far as `to`. It rolls over the ground, from a hill and from a flyer too, so
+/// whatever stands higher than that stops it, and nobody in a house feels it.
+fn Board.breathes_on(b: Board, from: Spot, to: Spot) -> bool {
+    b.has(to.x, to.y) && to.floor == 0 && !(b.tile(to.x, to.y).ground is .Wall | .Rocks | .Building) && b.open(from, to, HEAD, HEAD)
+}
+
+/// Where a breath from `from` has to be aimed to hit `to`. None if none gets there.
+pub fn Match.breath_at(m: Match, from: Spot, to: Spot) -> Option<Spot> { if m.board.breathes_on(from, to) { breath_way(from, to) } else { .None } }
+
+/// The tiles a breath hits, nearest first: one, then three, then five in a row. None if it has no direction.
+pub fn Board.breath_tiles(b: Board, from: Spot, way: Spot) -> Vec<Spot> {
+    if way == from { return [] }
+    let (dx, dy) = (way.x - from.x, way.y - from.y)
+    let out: Vec<Spot> = []
+    for ahead in 1..SKILLS[BREATH].range + 1 {
+        for side in 1 - ahead..ahead {
+            let s = Spot { x: from.x + dx * ahead - dy * side, y: from.y + dy * ahead + dx * side }
+            if b.breathes_on(from, s) { out.push(s) }
+        }
+    }
+    out
+}
+
+/// What the unit's skill does, in words. The breath of a dragon of dread does more than others.
+pub fn Stats.skill_help(u: Stats) -> str {
+    let more = if u.skill == BREATH && u.has(DREAD) { ". Whoever it hits does $WARCRY_PENALTY% less damage until their next go ends" } else { "" }
+    "${SKILLS[u.skill].help}$more"
+}
+
+/// Too big to be thrown.
+pub fn Stats.is_huge(u: Stats) -> bool { u.size == 1 && u.health >= 100 }
+
+/// A free tile next to `s` for a unit, going by `known`: on the same floor, and not behind the wall of a house. The nearest to where squad `i` stands comes first.
+fn Match.beside_free(m: Match, s: Spot, i: u64, u: Stats, known: Vec<bool>) -> Option<Spot> {
+    let best: Option<Spot> = .None
+    for side in SIDES {
+        let to = Spot { x: s.x + side.0, y: s.y + side.1, floor: s.floor }
+        if !m.board.has(to.x, to.y) || !m.stands(u, to) || !m.board.next_to(s, to) { continue }
+        if m.squad_at(to) is .Some(j) && j != i && (known[j] || m.team_of(j) == m.team_of(i)) { continue }
+        let home = m.squads[i].at
+        if best is .None || best is .Some(b) && to.steps_to(home) < b.steps_to(home) { best = .Some(to) }
+    }
+    best
+}
+
+/// The fallen squad that would stand up next. In the horde the fallen can't be told from those still to come.
+pub fn Match.riser(m: Match, player: u64) -> Option<u64> { if m.horde(player) { .None } else { m.fallen(player, true).get_cloned(0) } }
+
+/// The teams that see squad `i` or one of the tiles its breath fills, one bit for each. Whoever is hit sees their own tile.
+fn Match.witnesses(m: Match, i: u64, tiles: Vec<Spot>) -> u32 {
+    let mask: u32 = 0
+    let bit: u32 = 1
+    for t in 0..m.score.len() {
+        if m.sees(t, i) || tiles.find_index({ s => m.sees_tile(t, s.x, s.y) }) is .Some(_) { mask = mask | (bit << t.to_u32()) }
+    }
+    mask
+}
+
+/// Uses a skill that `can_use` allowed. `hiding` is what the blow at whoever stands there gains from hiding.
+fn Match.unleash(mut m: Match, i: u64, skill: u64, at: Spot, hiding: i32) {
+    let s = m.squads[i]
+    let u = m.stats[s.kind]
+    let team = m.team_of(i)
+    m.squads[i].wait = SKILLS[skill].rest
+    // First, so whoever it is aimed at learns what hit them. Nobody else does.
+    let felt: Option<(Spot, i32)> = match skill { WARCRY => .Some((s.at, SKILLS[skill].range)), BLOOM => .Some((at, BLOOM_REACH)), FIRESTORM => .Some((at, 1)), _ => if SKILLS[skill].aim is .Enemy { .Some((at, 0)) } else { .None } }
+    if felt is .Some((middle, reach)) {
+        for j in 0..m.squads.len() { if m.squads[j].hp > 0 && (m.squads[j].at == middle || reach > 0 && m.squads[j].at.steps_to(middle) <= reach) { m.betray(i, m.side(j)) } }
+    }
+    if skill == BREATH { m.betray(i, m.witnesses(i, m.board.breath_tiles(s.at, at))) }
+    m.events.push(.Used { squad: i, skill, at, teams: m.watchers(i) })
+    let range = SKILLS[skill].range
+    match skill {
+        RALLY => m.touch(s.at, range, team, true, ROUSED)
+        WARCRY => m.touch(s.at, range, team, false, COWED)
+        SMOKE => m.touch(s.at, range, team, true, VEILED)
+        FIRESTORM => {
+            let tiles = m.skill_tiles(i, s.at, at)
+            if m.squad_at(at) is .Some(j) && j != i && matchup(m.matchups, u.attack, m.stats[m.squads[j].kind].class) > 0 { m.strike(i, skill_swing(skill, hiding), j, VOLLEY_PERCENT) }
+            m.spread(i, at, VOLLEY_PERCENT)
+            for t in tiles { m.burn(i, t) }
+        }
+        BREATH => {
+            let tiles = m.skill_tiles(i, s.at, at)
+            // It hits everyone at once: no blow changes the next, and it burns only then, because powder may kill the dragon.
+            let caught: Vec<(u64, i32)> = []
+            for t in tiles {
+                if m.squad_at(t) is .Some(j) && matchup(m.matchups, u.attack, m.stats[m.squads[j].kind].class) > 0 { caught.push((j, m.force(i, Swing {}, j, BREATH_PERCENT))) }
+            }
+            for c in caught {
+                m.stain(i, c.0)
+                m.land(i, c.0, c.1)
+                if u.has(DREAD) && m.squads[c.0].hp > 0 { m.mark(c.0, COWED) }
+            }
+            if u.has(BURN) { for t in tiles { m.burn(i, t) } }
+        }
+        BLOOM => {
+            let near = m.skill_tiles(i, s.at, at)
+            m.sprout(team, near)
+            for n in near {
+                if m.board.tile(n.x, n.y).spores && m.squad_at(n) is .Some(j) && m.team_of(j) != team { m.mark(j, POISONED) }
+            }
+        }
+        RAISE => {
+            let everyone = Vec.filled(m.squads.len(), true)
+            if m.riser(s.owner) is .Some(j) && m.beside_free(s.at, i, m.stats[m.squads[j].kind], everyone) is .Some(to) && to != s.at { m.rise(j, to, (m.stats[m.squads[j].kind].hp + 1) / 2, true) } else { m.events.push(.Ambushed { squad: i, met: true }) }
+        }
+        TUNNEL => if m.squad_at(at) is .None { m.shift(i, at) } else { m.events.push(.Ambushed { squad: i, met: true }) }
+        FORTIFY => {
+            if m.squad_at(at) is .Some(_) { return m.events.push(.Ambushed { squad: i, met: true }) }
+            let t = m.board.tile_index(at.x, at.y)
+            m.board.tiles[t] = Tile { ground: .LowWall, hp: LOW_WALL_HP }
+            m.terrain += 1
+            m.squads[i].effects = m.squads[i].effects | DUG_IN
+        }
+        _ => if m.squad_at(at) is .Some(j) { m.aim_at(i, skill, j, hiding) }
+    }
+}
+
+/// The tiles that a skill used from `from` on `at` fills, the first of them first. A skill for one squad has only that one's.
+pub fn Match.skill_tiles(m: Match, i: u64, from: Spot, at: Spot) -> Vec<Spot> {
+    let skill = m.stats[m.squads[i].kind].skill
+    match skill {
+        BREATH => m.board.breath_tiles(from, at)
+        BLOOM => m.disc(at, BLOOM_REACH)
+        RALLY | WARCRY | SMOKE => m.disc(from, SKILLS[skill].range)
+        FIRESTORM | VOLLEY => {
+            let out = [at]
+            for side in SIDES {
+                let near = Spot { x: at.x + side.0, y: at.y + side.1, ..at }
+                if m.board.has(near.x, near.y) && m.board.next_to(at, near) { out.push(near) }
+            }
+            out
+        }
+        _ => [at]
+    }
+}
+
+/// What a skill would do to one squad.
+@derive(Copy, Eq, Show)
+pub struct Omen {
+    pub squad: u64
+    /// The least and the most damage, with what its shield soaks up, and the least and the most health it gets back.
+    pub hurt: (i32, i32)
+    pub healed: (i32, i32)
+    /// The effects it gets, or has for longer than before.
+    pub effects: u32 = 0
+    pub barrier: i32 = 0
+    /// Where it ends, if it stands somewhere else then.
+    pub to: Option<Spot> = .None
+    /// It may act again, or stands up from the fallen.
+    pub wakes: bool = false
+    pub rises: bool = false
+}
+
+/// Whether a squad that stands has this ability.
+fn Match.anyone(m: Match, bit: u64) -> bool { m.squads.any({ s => s.hp > 0 && m.stats[s.kind].has(bit) }) }
+
+/// The effects a skill can put on a squad.
+const TOUCHES: u32 = 1523
+
+/// Everyone whom the skill of squad `i` would touch, used on `at` after a walk to `to`. It plays the skill itself out on
+/// a copy, with the best and the worst luck. `m` holds what one side knows, so nobody hidden is in it. Empty if the
+/// skill would change nothing, or can't be used.
+pub fn Match.foresee_skill(m: Match, i: u64, to: Spot, at: Spot, way: u64) -> Vec<Omen> {
+    let known = m.clone()
+    known.break_through(i, to, way)
+    let u = m.stats[m.squads[i].kind]
+    let out = [Omen { squad: j, hurt: (MAX_DAMAGE, 0), healed: (MAX_DAMAGE, 0) } for j in 0..m.squads.len()]
+    // Whether an enemy nobody sees has found it is not to be known, so both may be.
+    let hiding = if known.squad_at(at) is .Some(d) && d != i { known.hoped(i, to, d).hiding } else { 0 }
+    let luck = lots(false, known.anyone(BURST), u.far == 1 && known.anyone(THORNS))
+    let tries = [(l.0, l.1, hiding) for l in luck]
+    if hiding > 0 { for l in luck { tries.push((l.0, l.1, 0)) } }
+    for (mine, theirs, hiding) in tries {
+        let was = known.posed(i, to, mine, theirs)
+        if !was.can_use(i, to, at, Vec.filled(m.squads.len(), true)) { return [] }
+        let then = was.clone()
+        then.unleash(i, u.skill, at, hiding)
+        let (hurt, healed): (Vec<i32>, Vec<i32>) = (Vec.filled(out.len(), 0), Vec.filled(out.len(), 0))
+        for e in then.events {
+            if e is .Hit { squad, damage, soaked, .. } { hurt[squad] += damage + soaked }
+            if e is .Healed { squad, amount, .. } { healed[squad] += amount }
+        }
+        for j in 0..out.len() {
+            let (a, b, o) = (was.squads[j], then.squads[j], out[j])
+            o.hurt = (std.num.min(o.hurt.0, hurt[j]), std.num.max(o.hurt.1, hurt[j]))
+            o.healed = (std.num.min(o.healed.0, healed[j]), std.num.max(o.healed.1, healed[j]))
+            if b.hp > 0 {
+                // Put on again, an effect loses its note that it is due.
+                o.effects = o.effects | b.effects & (~a.effects | (a.effects & ~b.effects) >> DUE) & TOUCHES
+                if b.barrier > a.barrier { o.barrier = b.barrier - a.barrier }
+                if b.at != a.at || a.hp == 0 { o.to = .Some(b.at) }
+                o.wakes = o.wakes || a.hp > 0 && a.acted() && !b.acted()
+                o.rises = o.rises || a.hp == 0
+            }
+            out[j] = o
+        }
+    }
+    [o for o in out if o.hurt.1 > 0 || o.healed.1 > 0 || o.effects != 0 || o.barrier > 0 || o.to is .Some(_) || o.wakes]
+}
+
+/// The same for an attack on the structure at `at`: whom powder reaches, and who falls with a floor.
+pub fn Match.foresee_wreck(m: Match, i: u64, to: Spot, at: Spot, way: u64) -> Vec<Omen> {
+    let known = m.clone()
+    known.break_through(i, to, way)
+    let was = known.posed(i, to, 100, 100)
+    let then = was.clone()
+    then.demolish(i, at)
+    let hurt: Vec<i32> = Vec.filled(m.squads.len(), 0)
+    for e in then.events { if e is .Hit { squad, damage, soaked, .. } { hurt[squad] += damage + soaked } }
+    [Omen { squad: j, hurt: (hurt[j], hurt[j]), healed: (0, 0), to: if then.squads[j].hp > 0 && then.squads[j].at != was.squads[j].at { .Some(then.squads[j].at) } else { .None } } for j in 0..hurt.len() if hurt[j] > 0]
+}
+
+/// The same for everyone else whom an attack on squad `d` hurts, because the blow spreads.
+pub fn Match.foresee_splash(m: Match, i: u64, to: Spot, d: u64, way: u64) -> Vec<Omen> {
+    let known = m.clone()
+    known.break_through(i, to, way)
+    let swing = known.hoped(i, to, d)
+    let hit = known.around(known.squads[d].at)
+    hit.push(d)
+    let hurt: Vec<(i32, i32)> = Vec.filled(m.squads.len(), (MAX_DAMAGE, 0))
+    for (mine, theirs) in lots(m.players[m.squads[i].owner].charms > 0, hit.any({ j => m.stats[m.squads[j].kind].has(BURST) }), false) {
+        let then = known.posed(i, to, mine, theirs)
+        then.fight(i, swing, d)
+        let now: Vec<i32> = Vec.filled(hurt.len(), 0)
+        for e in then.events { if e is .Hit { squad, damage, soaked, .. } { now[squad] += damage + soaked } }
+        for j in 0..hurt.len() { hurt[j] = (std.num.min(hurt[j].0, now[j]), std.num.max(hurt[j].1, now[j])) }
+    }
+    [Omen { squad: j, hurt: hurt[j], healed: (0, 0) } for j in 0..hurt.len() if j != i && j != d && hurt[j].1 > 0]
+}
+
+/// What a skill adds to the unit's own attack, and hiding.
+fn skill_swing(skill: u64, hiding: i32) -> Swing { match skill { DEADEYE => Swing { bonus: 50, hiding, sure: true }, LEAP => Swing { bonus: 25, hiding }, FLURRY => Swing { bonus: FLURRY_BONUS, hiding }, _ => Swing { hiding } } }
+
+/// The skills that are pointed at one squad.
+fn Match.aim_at(mut m: Match, i: u64, skill: u64, j: u64, hiding: i32) {
+    let swing = skill_swing(skill, hiding)
+    let at = m.squads[j].at
+    match skill {
+        SURGE => m.heal(j, m.share(j, SURGE_HEAL))
+        WIND => m.wake(j)
+        BARRIER => m.squads[j].barrier = BARRIER_SOAK
+        SNARE => m.squads[j].effects = m.squads[j].effects | SNARED
+        HEX => m.mark(j, SUNDERED)
+        VOLLEY => {
+            m.strike(i, swing, j, VOLLEY_PERCENT)
+            m.spread(i, at, VOLLEY_PERCENT)
+        }
+        DEADEYE => m.fight(i, swing, j)
+        FLURRY => {
+            m.strike_thorns(i, swing, j)
+            if m.squads[j].hp > 0 { m.fight(i, swing, j) }
+        }
+        LEAP => {
+            let everyone = Vec.filled(m.squads.len(), true)
+            if m.beside_free(at, i, m.stats[m.squads[i].kind], everyone) is .Some(to) {
+                if to != m.squads[i].at { m.shift(i, to) }
+                m.fight(i, swing, j)
+            } else {
+                m.events.push(.Ambushed { squad: i, met: true })
+            }
+        }
+        GATE => {
+            let everyone = Vec.filled(m.squads.len(), true)
+            if m.beside_free(m.squads[i].at, i, m.stats[m.squads[j].kind], everyone) is .Some(to) && to != m.squads[i].at { m.shift(j, to) } else { m.events.push(.Ambushed { squad: i, met: true }) }
+        }
+        SHOVE => m.shove(i, m.squads[i].at, j)
+        _ => {}
+    }
+}
+
+/// Marks the squads within `range` of a place: a team's own, or everyone else's.
+fn Match.touch(mut m: Match, at: Spot, range: i32, team: u64, friends: bool, effect: u32) {
+    for j in 0..m.squads.len() {
+        if m.squads[j].hp == 0 || m.squads[j].at.steps_to(at) > range || (m.team_of(j) == team) != friends { continue }
+        m.mark(j, effect)
+        if effect == VEILED { m.squads[j] = Squad { hunted: 0, placed: 0, fresh: 0, ..m.squads[j] } }
+    }
+}
+
+/// Throws a squad straight back from a place. Walls, water and other squads stop it, and that hurts. So does a fall.
+fn Match.shove(mut m: Match, by: u64, from: Spot, j: u64) {
+    let s = m.squads[j].at
+    let dx = s.x - from.x
+    let dy = s.y - from.y
+    // Straight back, or across the corner when it stands on the diagonal.
+    let step = if dx.abs() == dy.abs() { (sign(dx), sign(dy)) } else if dx.abs() > dy.abs() { (sign(dx), 0i32) } else { (0i32, sign(dy)) }
+    let u = m.stats[m.squads[j].kind]
+    let at = s
+    let pain: i32 = if s.floor > 0 { FALL_DAMAGE } else { 0 }
+    for _ in 0..SHOVE_STEPS {
+        let next = Spot { x: at.x + step.0, y: at.y + step.1 }
+        if !m.board.has(next.x, next.y) || m.squad_at(next) is .Some(_) || !m.stands(u, next) || if step.0 != 0 && step.1 != 0 { !m.board.corner(u, at, next) } else { m.board.walled(at, next) } {
+            pain += SHOVE_DAMAGE
+            break
+        }
+        at = next
+    }
+    if at != s { m.shift(j, at) }
+    if pain > 0 { m.hurt(by, j, pain) }
+}

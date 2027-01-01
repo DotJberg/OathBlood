@@ -1,0 +1,478 @@
+namespace rules
+
+/// Every order of one turn.
+fn Match.turn_of(mut m: Match, mut b: Bot) -> Vec<Order> fails { Illegal } {
+    m.orders.clear()
+    m.bot_turn(mut b)?
+    m.orders.clone()
+}
+
+/// Two armies that see a little of each other: one enemy in plain sight, one behind a wall.
+fn veiled(kind: u64, x: i32, y: i32, luck: u64) -> Match fails { BadData } {
+    let m = drawn(.Rout, "...........#....\n...........#....\n...........#....\n.......S...#....\n...........#....\n...........#....")?
+    for n in 0..3i32 { let _ = m.add(T_FOOT, 0, 1, n, 0) }
+    let _ = m.add(T_BOW, 0, 0, 1, 0)
+    let _ = m.add(T_FOOT, 1, 6, 1, 0)
+    let _ = m.add(kind, 1, x, y, 0)
+    m.players[0].brought = 400
+    m.players[1].brought = 200
+    m.rng = std.rand.seeded(luck)
+    m
+}
+
+test "a hard computer weighs no more orders in a large battle than it may, and minds only its own squads" {
+    provide { std.sys.Host } {
+        let book = real_book()?
+        let board = parse_board("kings-war", std.sys.Fs.read_text("data/maps/kings-war.txt")?)?
+        let names = factions(book)
+        let rng = std.rand.seeded(3)
+        let armies: Vec<Vec<u64>> = [draft(mut rng, book, .Some(names[k].clone()), 3000) for k in 0..2]
+        let m = Match.new(board, book, Setup { goal: .Shrines, armies, teams: [0, 1], seed: 3 })
+        // One mind for both sides: what it planned for the one is nothing the other can do.
+        let b = Bot.new(m, 3, .Hard)
+        for _ in 0..6 {
+            let squads = [q for q in m.squads if q.owner == m.turn].len().to_i32()
+            while b.ponder(m) {}
+            // It stops before the next trial, so it is over by one trial at most.
+            for s in b.search { assert s.work > -(2 * AHEAD + ROUND_ENDS + 1) * squads }
+            for s in b.search { for t in s.best { assert m.squads[t.squad].owner == m.turn } }
+            b.give(mut m)?
+        }
+    }
+}
+
+test "a hard computer knows nothing it can't see, and none of the luck to come" {
+    let one = veiled(T_FOOT, 13, 0, 1)?
+    let two = veiled(T_OGRE, 14, 5, 2)?
+    assert !one.sees(0, 5) && !two.sees(0, 5)
+    let a = Bot.new(one, 7, .Hard)
+    let b = Bot.new(two, 7, .Hard)
+    a.trials = 40
+    b.trials = 40
+    while a.ponder(one) {}
+    while b.ponder(two) {}
+    a.give(mut one)?
+    b.give(mut two)?
+    assert one.orders == two.orders
+}
+
+test "a hard computer remembers whom it saw, where it saw them, for a while" {
+    let m = drawn(.Rout, "................\n................")?
+    let _ = m.add(T_FOOT, 0, 0, 0, 0)
+    let foe = m.add(T_PLATE, 1, 4, 0, 0)
+    m.players[1].brought = 100
+    let b = Bot.new(m, 1, .Hard)
+    b.note(m, 0)
+    // It goes where nobody looks.
+    m.set_at(at(4, 0), -1)
+    m.squads[foe].at = at(15, 1)
+    m.set_at(at(15, 1), foe.to_i32())
+    for t in 0..m.seen.len() { m.seen[t] = false }
+    let d = b.imagine(m, 0)
+    assert d.squads[foe].at == at(4, 0) && d.squads[foe].kind == T_PLATE && !d.sees(0, foe)
+    m.round += REMEMBERS + 1
+    assert b.imagine(m, 0).squads[foe].hp == 0
+    assert m.squads[foe].at == at(15, 1) && m.squads[foe].hp == 100
+}
+
+test "a hard computer plays the same turn every time, and any part of its thinking is enough for an order" {
+    let turns: Vec<Vec<Order>> = []
+    for _ in 0..2u64 {
+        let m = veiled(T_FOOT, 13, 0, 1)?
+        let b = Bot.new(m, 3, .Hard)
+        b.trials = 30
+        turns.push(m.turn_of(mut b)?)
+    }
+    assert turns[0] == turns[1] && turns[0].len() >= 5
+    let m = veiled(T_FOOT, 13, 0, 1)?
+    let b = Bot.new(m, 3, .Hard)
+    for _ in 0..4u64 {
+        let _ = b.ponder(m)
+        b.give(mut m)?
+    }
+    assert m.orders.len() == 4 && m.turn == 0
+    // Whoever has steps left may go on, but not for ever.
+    for _ in 0..8u64 { if m.turn == 0 { b.give(mut m)? } }
+    assert m.turn == 1
+}
+
+test "a hard computer fells together what nobody could fell alone" {
+    let m = drawn(.Rout, "..........\n..........\n..........\n..........")?
+    for y in 0..3i32 { let _ = m.add(T_FOOT, 0, 1, y, 0) }
+    let prey = m.add(T_FOOT, 1, 4, 1, 0)
+    let _ = m.add(T_FOOT, 1, 9, 3, 0)
+    // Two of them do it whatever luck says.
+    m.squads[prey].hp = 90
+    for p in 0..2u64 { m.players[p].brought = 300 - 100 * p.to_i32() }
+    let b = Bot.new(m, 1, .Hard)
+    b.trials = 200
+    m.bot_turn(mut b)?
+    assert m.squads[prey].hp == 0
+}
+
+test "whoever a hard computer only guesses at stands where it can't look" {
+    for round in 1..12i32 {
+        let m = veiled(T_FOOT, 13, 0, 1)?
+        m.round = round
+        m.players[1].brought = 900
+        let b = Bot.new(m, 1, .Hard)
+        // Everyone has left home.
+        for t in 0..m.seen.len() { m.seen[t] = false }
+        b.note(m, 0)
+        let d = b.imagine(m, 0)
+        assert d.squads.len() > m.squads.len()
+        for i in m.squads.len()..d.squads.len() { assert d.squads[i].hp == 0 || !d.sees(0, i) }
+    }
+}
+
+test "bringing down a house counts everyone in it" {
+    let m = drawn(.Rout, "..........\n......22..\n......22..\n..........")?
+    let gun = m.add(T_SIEGE, 0, 2, 1, 0)
+    let one = m.add(T_FOOT, 1, 6, 1, 1)
+    let two = m.add(T_FOOT, 1, 7, 2, 1)
+    let known: Vec<bool> = Vec.filled(3, true)
+    assert m.falls(at(6, 1), known, 0) == m.worth(one, FALL_DAMAGE) + m.worth(two, FALL_DAMAGE)
+    assert m.falls(at(6, 1), known, 1) == -2 * m.worth(one, FALL_DAMAGE) && m.falls(at(2, 1), [false, true, true], 0) == 0
+    assert m.squads[gun].at == at(2, 1)
+}
+
+test "a hard computer doesn't leave its archers hanging" {
+    let m = drawn(.Rout, "....................\n....................\n....................")?
+    let bow = m.add(T_BOW, 0, 9, 1, 0)
+    for y in 0..3i32 { let _ = m.add(T_FOOT, 0, 3, y, 0) }
+    for y in 0..3i32 { let _ = m.add(T_HORSE, 1, 18, y, 0) }
+    m.players[0].brought = 400
+    m.players[1].brought = 300
+    for t in 0..m.seen.len() { m.seen[t] = true }
+    let b = Bot.new(m, 1, .Hard)
+    b.trials = 100
+    m.bot_turn(mut b)?
+    // Two horses at most get at them: friends stand around, or they are too far away.
+    let open: i32 = 0
+    for side in SIDES {
+        let to = Spot { x: m.squads[bow].at.x + side.0, y: m.squads[bow].at.y + side.1 }
+        if !m.board.has(to.x, to.y) || m.squad_at(to) is .Some(_) { continue }
+        let near = false
+        for e in 4..7u64 { if m.squads[e].at.steps_to(to) <= 7 { near = true } }
+        if near { open += 1 }
+    }
+    assert open <= 1
+}
+
+test "a spark for the barrels between two enemies" {
+    let m = drawn(.Rout, "..........\n..........\n......p...\n..........")?
+    let bow = m.add(T_BOW, 0, 3, 2, 0)
+    m.add(T_FOOT, 1, 6, 1, 0)
+    m.add(T_FOOT, 1, 6, 3, 0)
+    m.add(T_FOOT, 1, 7, 2, 0)
+    let b = Bot.new(m, 1, .Hard)
+    b.play(mut m)?
+    assert m.squads[bow].struck && m.board.tile(6, 2).ground is .Plain
+}
+
+test "right behind a house nobody fears arrows" {
+    // The house is three tiles deep, or the archer would walk across a corner and shoot past it.
+    let m = drawn(.Rout, "............\n......22....\n......22....\n......22....\n............")?
+    let bow = m.add(T_BOW, 1, 1, 2, 0)
+    let area = m.strikes(bow, Vec.filled(1, true))
+    let row = [area[m.board.tile_index(x, 2)] for x in 0..12i32]
+    assert row[5] && row[6] && !row[8]
+}
+
+test "whoever is walled off breaks the wall that opens the shortest way" {
+    for level in [Level.Normal, Level.Hard] {
+        // Two ways through: a thick one straight ahead, and a thin one a little lower.
+        let m = drawn(.Base, "....##...\n....##...\n....##...\n....##...\n....#....\n....##...")?
+        for y in 1..4i32 { let _ = m.add(T_FOOT, 0, 1, y, 0) }
+        let _ = m.add(T_FOOT, 1, 8, 0, 0)
+        for p in 0..2u64 { m.players[p].brought = 300 - 200 * p.to_i32() }
+        let b = Bot.new(m, 1, level)
+        b.trials = std.num.min(b.trials, 60)
+        for _ in 0..5u64 {
+            m.bot_turn(mut b)?
+        }
+        assert m.board.tile(4, 4).hp < WALL_HP
+        let whole = [t for t in m.board.tiles if t.ground is .Wall && t.hp == WALL_HP].len()
+        assert whole == 10
+    }
+}
+
+test "a wall in the way of nobody stays as it is" {
+    let m = drawn(.Base, "....#....\n....#....\n.........")?
+    for y in 0..3i32 { let _ = m.add(T_FOOT, 0, 1, y, 0) }
+    let _ = m.add(T_FOOT, 1, 8, 0, 0)
+    let b = Bot.new(m, 1, .Normal)
+    m.bot_turn(mut b)?
+    m.bot_turn(mut b)?
+    assert m.board.tile(4, 0).hp == WALL_HP && m.board.tile(4, 1).hp == WALL_HP
+}
+
+test "a horde breaks into a shrine with walls all around" {
+    let m = against_waves()?
+    let keep = m.keep()
+    for i in 0..2u64 { m.set_at(m.squads[i].at, -1); m.squads[i].hp = 0 }
+    let _ = m.add(T_FOOT, 0, keep.x, keep.y, 0)
+    for side in SIDES { m.board.tiles[m.board.tile_index(keep.x + side.0, keep.y + side.1)] = Tile { ground: .Wall, hp: WALL_HP } }
+    m.terrain += 1
+    let b = Bot.new(m, 1, .Normal)
+    while !m.over { if m.horde(m.turn) { m.bot_turn(mut b)? } else { m.end_turn() } }
+    assert [t for t in m.board.tiles if t.ground is .Wall && t.hp < WALL_HP].len() > 0
+}
+
+fn real_book() -> Book needs { std.sys.Fs } fails { BadData, std.sys.IoError, std.Malformed } {
+    Book { units: parse_units(std.sys.Fs.read_text("data/units.txt")?)?, matchups: parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+}
+
+/// Two armies of real units, each squad with where it stands.
+fn meeting(book: Book, picture: str, ours: Vec<(str, i32, i32)>, theirs: Vec<(str, i32, i32)>) -> Match fails { BadData } {
+    let m = drawn(.Rout, picture)?
+    m.stats = [u.stats for u in book.units]
+    m.matchups = book.matchups.clone()
+    for a in ours { let _ = m.add(book.find(a.0) ?? 0, 0, a.1, a.2, 0) }
+    for a in theirs { let _ = m.add(book.find(a.0) ?? 0, 1, a.1, a.2, 0) }
+    for i in 0..m.squads.len() { m.players[m.squads[i].owner].brought += m.stats[m.squads[i].kind].cost }
+    m
+}
+
+test "what is in sight is never remembered from before the ground changed" {
+    provide { std.sys.Host } {
+        let book = real_book()?
+        let board = parse_board("council-ring", std.sys.Fs.read_text("data/maps/council-ring.txt")?)?
+        let names = factions(book)
+        let half = (names.len() + 1) / 2
+        for k in 0..half {
+            let rng = std.rand.seeded(k)
+            let armies: Vec<Vec<u64>> = [draft(mut rng, book, .Some(names[k].clone()), 1000), draft(mut rng, book, .Some(names[(k + half) % names.len()].clone()), 1000)]
+            let m = Match.new(board, book, Setup { goal: .Rout, armies, teams: [0, 1], seed: k })
+            let bots = [Bot.new(m, k, .Hard), Bot.new(m, k + 1, .Normal)]
+            bots[0].trials = 6
+            m.views = Views { terrain: m.terrain }
+            while !m.over && m.round < 12 {
+                bots[m.turn].play(mut m)?
+                let fresh = m.clone()
+                fresh.views = Views {}
+                for t in 0..2u64 { m.relook(t); fresh.relook(t) }
+                assert m.seen == fresh.seen
+                if m.views.terrain != m.terrain { m.views = Views { terrain: m.terrain } }
+            }
+        }
+    }
+}
+
+/// How many orders two computer players give in six rounds on the Council Ring, and a number for all of them. `knows` is
+/// what the two know about houses and hiding.
+fn six_rounds(knows: u32) -> (u64, u64) needs { std.sys.Fs } fails { BadData, std.sys.IoError, std.Malformed, Illegal } {
+    let book = real_book()?
+    let board = parse_board("council-ring", std.sys.Fs.read_text("data/maps/council-ring.txt")?)?
+    let names = factions(book)
+    let rng = std.rand.seeded(7)
+    let armies: Vec<Vec<u64>> = [draft(mut rng, book, .Some(names[0].clone()), 1000), draft(mut rng, book, .Some(names[1].clone()), 1000)]
+    let m = Match.new(board, book, Setup { goal: .Shrines, armies, teams: [0, 1], seed: 7 })
+    let bots = [Bot.new(m, 7, .Hard), Bot.new(m, 8, .Normal)]
+    bots[0].trials = 6
+    for p in 0..2u64 { bots[p].knows = knows }
+    while !m.over && m.round < 7 { bots[m.turn].play(mut m)? }
+    let h: u64 = 0
+    // The numbers are from before an order could name another oath.
+    let text = std.json.encode(m.orders).replace(",\"oath\":null", "")
+    for i in 0..text.len() { h = std.rand.splitmix_word(h, text.byte(i).to_u64()) }
+    (m.orders.len(), h)
+}
+
+test "a match of computer players alone runs order for order as it was counted" {
+    provide { std.sys.Host } {
+        // Counted on 31 December, with one squad each in turn and a diagonal as one step. A change to the rules, to the computer players or to
+        // data/units.txt gives other numbers: count again then, and say why here. Counted again the same day, when the hard computer learned to
+        // think one go at a time, with new weights, and once more that night, when squads, oaths and matchups got the numbers of 1.0.
+        // Computer players who know nothing about houses and hiding still play that match to the order.
+        assert six_rounds(0)? == (137u64, 4694907634526769999u64)
+        // Those who do let their rangers and leaf-wardens count on the blow from hiding.
+        assert six_rounds(KNOWS_ALL)? == (137u64, 9156763424315611919u64)
+    }
+}
+
+test "a hard computer winds up whoever has struck, to strike again" {
+    provide { std.sys.Host } {
+        let m = meeting(real_book()?, "..........\n..........\n..........", [("pendulum-men", 3, 1), ("key-keepers", 2, 1)], [("greatblades", 4, 1), ("shamblers", 5, 1), ("shamblers", 6, 1)])?
+        // The pendulum-men have struck. With their go still ahead, who goes first is a toss that any new price tips. The enemies have
+        // had their goes too, so there is nothing to wait for.
+        m.squads[0].done = true
+        for e in 2..5u64 { m.squads[e].done = true }
+        let b = Bot.new(m, 1, .Hard)
+        m.bot_turn(mut b)?
+        assert [o for o in m.orders if o is .Act { squad: 0, target: .Some(_), .. }].len() == 1
+    }
+}
+
+test "a hard computer doesn't count on raising whom it never saw fall" {
+    provide { std.sys.Host } {
+        let m = meeting(real_book()?, "....................\n....................", [("ghouls", 0, 0)], [("gravediggers", 2, 0), ("bone-soldiers", 19, 1)])?
+        let b = Bot.new(m, 1, .Hard)
+        b.note(m, 0)
+        assert !m.known_to(0)[2] && b.imagine(m, 0).riser(1) is .None
+        m.set_at(m.squads[2].at, -1)
+        m.squads[2] = Squad { hp: 0, ..m.squads[2] }
+        assert b.imagine(m, 0).riser(1) is .None
+        b.memory[2].hp = 0
+        b.noted[2] = m.round
+        assert b.imagine(m, 0).riser(1) == .Some(2)
+    }
+}
+
+/// A number for everything a turn can change.
+fn Match.position(m: Match) -> u64 {
+    let h = std.rand.splitmix_word(m.terrain.to_u64(), if m.over { 1 } else { 0 })
+    for i in 0..m.squads.len() {
+        let s = m.squads[i]
+        h = std.rand.splitmix_word(h, i * 1_000_000 + m.board.cell(s.at))
+        h = std.rand.splitmix_word(h, (s.hp * 4096 + (s.shield + s.barrier) * 8 + s.wait).to_u64() * 2 + if m.on_spores(i) { 1 } else { 0 })
+        h = std.rand.splitmix_word(h, s.effects.to_u64() | ((s.hunted | s.placed).to_u64() << 32))
+    }
+    h
+}
+
+test "a hard computer doesn't know of spores nobody on its side has seen" {
+    provide { std.sys.Host } {
+        let m = meeting(real_book()?, "....................\n....................", [("ghouls", 0, 0)], [("gravediggers", 2, 0), ("bone-soldiers", 19, 1)])?
+        m.sprout(0, [Spot { x: 1, y: 0 }])
+        m.sprout(1, [Spot { x: 18, y: 1 }])
+        let b = Bot.new(m, 1, .Hard)
+        b.note(m, 0)
+        let d = b.imagine(m, 0)
+        assert m.board.tile(18, 1).spores && d.board.tile(1, 0).spores && !d.board.tile(18, 1).spores
+    }
+}
+
+test "a hard computer doesn't notice when someone it can't see falls, and mourns whom it saw fall" {
+    let m = drawn(.Rout, "....f...........\n................")?
+    let _ = m.add(T_FOOT, 0, 0, 0, 0)
+    let foe = m.add(T_PLATE, 1, 4, 0, 0)
+    let _ = m.add(T_FOOT, 1, 15, 1, 0)
+    m.players[1].brought = 200
+    let b = Bot.new(m, 1, .Hard)
+    // It struck them, so they knew where it was. Now it is hidden again in a wood that is still in sight.
+    m.squads[foe].hunted = 1
+    b.note(m, 0)
+    let seen = m.clone()
+    m.squads[foe].hunted = 0
+    assert m.sees_tile(0, 4, 0) && !m.sees(0, foe)
+    let there = b.imagine(m, 0)
+    m.hurt(2, foe, 1000)
+    b.note(m, 0)
+    let gone = b.imagine(m, 0)
+    assert there.squads[foe].hp > 0 && gone.position() == there.position()
+    seen.hurt(0, foe, 1000)
+    b.note(seen, 0)
+    assert b.imagine(seen, 0).squads[foe].hp == 0
+    // Nor does anyone wait for an army that has left.
+    m.players[1].playing = false
+    b.note(m, 0)
+    assert b.imagine(m, 0).squads[foe].hp == 0
+}
+
+test "whoever stands unseen where another was last seen doesn't give that away" {
+    let m = drawn(.Rout, "................\n................")?
+    let _ = m.add(T_FOOT, 0, 0, 0, 0)
+    let first = m.add(T_PLATE, 1, 4, 0, 0)
+    let second = m.add(T_FOOT, 1, 14, 1, 0)
+    m.players[1].brought = 200
+    let b = Bot.new(m, 1, .Hard)
+    b.note(m, 0)
+    m.shift(first, at(13, 0))
+    for t in 0..m.seen.len() { m.seen[t] = false }
+    let before = b.imagine(m, 0)
+    m.shift(second, at(4, 0))
+    for t in 0..m.seen.len() { m.seen[t] = false }
+    assert !m.sees(0, first) && !m.sees(0, second)
+    assert before.squads[first].at == at(4, 0) && b.imagine(m, 0).position() == before.position()
+}
+
+test "a trial has nobody on the board whom the team doesn't know of" {
+    let m = drawn(.Rout, "................\n................")?
+    let _ = m.add(T_FOOT, 0, 0, 0, 0)
+    let near = m.add(T_FOOT, 1, 2, 0, 0)
+    let far = m.add(T_FOOT, 1, 14, 1, 0)
+    let known = m.known_to(0)
+    assert known == [true, true, false]
+    m.forget(0, known)
+    assert m.squad_at(at(2, 0)) == .Some(near) && m.squad_at(at(14, 1)) is .None && m.squads[far].hp == 0
+}
+
+/// What a normal computer thinks of its places, knowing `knows` about houses and hiding.
+fn outlook(m: Match, knows: u32) -> Outlook {
+    Outlook { mind: NORMAL_MIND, doomed: Vec.filled(m.squads.len(), false), areas: [], prey: [], walk: Vec.filled(m.board.tiles.len(), 9), prize: Vec.filled(m.squads.len(), 0), knows }
+}
+
+const HOUSE: str = "..........\n....22....\n....22....\n..........\n..........\n..........\n..........\n.........."
+
+test "whoever is in a house expects blows through doors, windows and over the stairs, not through its walls" {
+    let m = drawn(.Rout, HOUSE)?
+    let bow = m.add(T_BOW, 0, 5, 2, 1)
+    // Four tiles from the stairs, so it isn't up there in one turn.
+    let foe = m.add(T_FOOT, 1, 8, 2, 0)
+    let foot = m.stats[T_FOOT]
+    // The sides are solid, the stairs are in the back on the left. For whoever stands beside the house that is four steps
+    // at least to the room in front, and three to the top of the stairs, from where a blow goes across the room.
+    assert walls_of(m.board, 5, 2) == "##d#" || walls_of(m.board, 5, 2) == "##w#"
+    assert m.board.stairs(4, 1) && m.board.climb(at(6, 2), Spot { x: 4, y: 2, floor: 1 }) == 4
+    assert !m.gets_at(foot, at(6, 2), 2, Spot { x: 5, y: 2, floor: 1 }) && m.gets_at(foot, at(6, 2), 3, Spot { x: 5, y: 2, floor: 1 })
+    // On the ground it is one step around the corner to the door or a window.
+    assert m.gets_at(foot, at(6, 2), 2, at(5, 2)) && !m.gets_at(foot, at(6, 2), 0, at(5, 2))
+    // A shot needs an opening on the shooter's side. Siege drops in, and a giant brings the house down.
+    let shot = m.stats[T_BOW]
+    assert !m.gets_at(shot, at(9, 2), 0, Spot { x: 5, y: 2, floor: 1 }) && m.gets_at(shot, at(5, 6), 0, Spot { x: 5, y: 2, floor: 1 })
+    assert m.gets_at(m.stats[T_SIEGE], at(9, 2), 0, Spot { x: 5, y: 2, floor: 1 }) && m.gets_at(m.stats[T_GIANT], at(9, 2), 0, Spot { x: 5, y: 2, floor: 1 })
+    let foes = m.threats(bow, Vec.filled(2, true))
+    assert foes.len() == 1 && foes[0].who == foe
+    assert m.peril(bow, m.squads[bow].at, foes, outlook(m, 0)) > 0 && m.peril(bow, m.squads[bow].at, foes, outlook(m, WALLS)) == 0
+    // Out in the open nothing changes.
+    assert m.peril(bow, at(6, 4), foes, outlook(m, WALLS)) == m.peril(bow, at(6, 4), foes, outlook(m, 0))
+}
+
+test "an archer likes it upstairs with someone to shoot at, and a house is a dead end without" {
+    let m = drawn(.Rout, HOUSE)?
+    let bow = m.add(T_BOW, 0, 4, 2, 0)
+    let foe = m.add(T_FOOT, 1, 5, 7, 0)
+    let foes = m.threats(bow, Vec.filled(2, true))
+    let shot = m.worth(foe, m.rough(m.squads[bow], m.squads[foe]))
+    // In front, where the windows are, and soon in range.
+    assert shot > 0 && m.perch(bow, Spot { x: 5, y: 2, floor: 1 }, foes) == shot * PERCH / 100
+    // A turn away from there it is worth half.
+    assert m.perch(bow, at(4, 2), foes) == shot * PERCH / 200
+    let high = m.place_value(bow, Spot { x: 5, y: 2, floor: 1 }, foes, m.distances([at(5, 7)], .None, false), outlook(m, HIGH))
+    assert high - m.place_value(bow, Spot { x: 5, y: 2, floor: 1 }, foes, m.distances([at(5, 7)], .None, false), outlook(m, 0)) == shot * PERCH / 100
+    // Beside the house, where its walls are solid, there is nothing to shoot at from upstairs.
+    m.set_at(at(5, 7), -1)
+    m.squads[foe].at = at(8, 2)
+    m.set_at(at(8, 2), foe.to_i32())
+    assert m.perch(bow, Spot { x: 5, y: 2, floor: 1 }, m.threats(bow, Vec.filled(2, true))) == 0
+    // And those who fight hand to hand have no business there.
+    let pike = m.add(T_FOOT, 0, 4, 1, 0)
+    let all = m.threats(pike, Vec.filled(3, true))
+    assert m.place_value(pike, Spot { x: 5, y: 2, floor: 1 }, all, m.distances([at(8, 2)], .None, false), outlook(m, HIGH)) == m.place_value(pike, Spot { x: 5, y: 2, floor: 1 }, all, m.distances([at(8, 2)], .None, false), outlook(m, 0))
+}
+
+test "a computer's hidden archers count on the harder blow and move off to hide again, by what it knows" {
+    let (m, bow, foe) = sly(FIELD)?
+    let known = m.known_to(0)
+    assert known[foe]
+    let field = m.distances([m.squads[foe].at], .None, false)
+    let foes = m.threats(bow, known)
+    // Hidden where nobody it knows comes within two tiles with a clear look.
+    assert m.lies_low(bow, at(5, 0), foes) && !m.lies_low(bow, at(7, 0), foes)
+    let rng = std.rand.seeded(1)
+    let old = m.best_order(mut rng, bow, known, field, .Normal, outlook(m, 0))
+    rng = std.rand.seeded(1)
+    let new = m.best_order(mut rng, bow, known, field, .Normal, outlook(m, SLY))
+    assert old.target == .Some(.Squad(foe)) && new.target == .Some(.Squad(foe))
+    // A quarter more damage is worth more, and so is a place to hide after the shot.
+    assert new.value > old.value
+    let .Some(rest) = new.rest else { assert false; return }
+    assert rest != new.to && m.lies_low(bow, rest, foes)
+    m.act(bow, new.to, new.target)?
+    assert !m.lies_low(bow, m.squads[bow].at, foes) && m.sees(1, bow)
+    m.act(bow, rest, .None)?
+    assert !m.sees(1, bow)
+    // An easy one knows none of this, and a hard one not yet: it gained nothing clear from it.
+    assert Bot.new(m, 1, .Easy).knows == 0 && Bot.new(m, 1, .Normal).knows == KNOWS_ALL && Bot.new(m, 1, .Hard).knows == 0
+}

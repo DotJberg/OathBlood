@@ -1,0 +1,267 @@
+namespace online
+
+// A server's own way in, for one that callers reach directly instead of through a tunnel. Everything a caller and
+// the server say is encrypted by TLS 1.3. Nobody signs certificates for a computer at home, so the server makes its
+// own, and a mark of its lasting key is part of the address that friends paste. A caller who is shown another key
+// hangs up before saying anything, so the password only ever reaches the right server.
+//
+// The server speaks first: `GREETING`, two bytes of length, and its certificate. Then TLS begins.
+
+const GREETING: str = "BLOOD"
+/// The name in the certificate. The key says who the server is, so it is the same everywhere.
+const CALLED: str = "blood-server"
+/// The longest certificate a caller listens to.
+const LONGEST_CERTIFICATE: u64 = 2000
+/// Letters in the mark of a key: 120 bits.
+pub const MARK: u64 = 24
+/// What may wait to be read from someone who hasn't said the password yet. One encrypted piece has to fit, and it can
+/// have 16 thousand letters.
+const FEW: u64 = 20_000
+/// Lines from one address, for a house full of players who all call again at once.
+const LINES_EACH: u64 = 12
+/// Calls from one address in a minute.
+const CALLS_EACH: u32 = 100
+/// Greetings begun at each look. They cost the most work, and nobody has shown a password yet.
+const NEW_ONES: u64 = 2
+/// Calls answered at each look, most of which may be sent away at once.
+const KNOCKS: u64 = 50
+/// How long last words may take to leave.
+const PARTING: u64 = 5 * SECOND
+
+/// Tells who is calling. Only the server's program can ask the system for that.
+pub service Callers {
+    /// The IPv4 address at the other end of a socket, or 0 if nobody can tell.
+    fn address(socket: std.os.Fd) -> u32;
+    /// Asks everyone who calls at this door for packets that also fit through narrow networks, and sends such. Some
+    /// networks swallow bigger ones and the message about it.
+    fn narrow(door: i32) -> ();
+}
+
+linear enum Lock {
+    Greeting { hs: tls.ServerHandshake }
+    Open { session: tls.Session }
+}
+
+/// One caller's encrypted line. It moves the bytes of the caller with this number at the relay.
+linear struct Door {
+    who: u64
+    from: u32
+    socket: i32
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    lock: Lock
+    /// When the relay last knew the caller.
+    known: u64
+}
+
+pub linear struct Gate {
+    listener: i32
+    pub port: u16
+    server: tls.TlsServer
+    greeting: std.bytes.Bytes
+    /// The mark of the key, which belongs behind the address.
+    pub mark: str
+    /// Whether callers may come from outside the home network.
+    open: bool
+    doors: Vec<Door>
+    /// How often each address called in the minute that began at `since`.
+    calls: Map<u32, u32>
+    since: u64
+}
+
+pub struct NoGate { pub why: str }
+
+fn random_32() -> [u8; 32] needs { std.sys.Random } fails { std.os.Errno } { tls.array32(std.sys.Random.bytes(32)?.view_of()) }
+
+/// A new lasting key for a server, as text to keep in a file.
+pub fn new_key() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    loop {
+        let key = random_32()?
+        // Almost every number is a key, but not all.
+        let made = tls.p256_pkcs8(key) catch { _ => continue }
+        if !made.is_empty() { return std.enc.hex_32(key) }
+    }
+}
+
+/// A new password: letters that survive being read out loud, too many to guess.
+pub fn new_password() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let luck = std.sys.Random.bytes(12)?
+    letters_for([luck[n].to_u64() & 31 for n in 0..12u64])
+}
+
+fn letters_for(numbers: Vec<u64>) -> str {
+    let out = ""
+    for n in numbers { out.push(LETTERS[n..n + 1]) }
+    out
+}
+
+/// The mark of the key in a certificate.
+fn mark_of(der: [u8]) -> str fails { tls.CertRejected } {
+    let spki = tls.Cert.parse(der)?.spki
+    let h = std.crypto.sha256(der[spki.off.to_u64()..(spki.off + spki.len).to_u64()])
+    letters_for([five_bits(h, i) for i in 0..MARK])
+}
+
+/// The number of the `i`th letter that a hash spells, five bits for each.
+fn five_bits(h: [u8; 32], i: u64) -> u64 {
+    let at = i * 5
+    let two = (h[at / 8].to_u64() << 8) | h[at / 8 + 1].to_u64()
+    (two >> (11 - at % 8)) & 31
+}
+
+/// A certificate for this key. It is made anew at each start: only its key counts, and the key that signs it is forgotten.
+fn certificate(key: [u8; 32]) -> Vec<u8> needs { std.sys.Random } fails { std.os.Errno, tls.CertWriteError } {
+    let signer = random_32()?
+    // Clocks on some computers are years off.
+    let validity = tls.CertValidity { not_before: std.time.Timestamp { ns: 0 }, not_after: std.time.Timestamp { ns: 4_102_444_800_000_000_000 } }
+    let ca = tls.cert_ca_p256(tls.CertAuthority { common_name: CALLED.clone(), key: signer, serial: [1u8; 16], validity })?
+    tls.cert_leaf_p256(CALLED, validity, ca.view_of(), signer, key, [2u8; 16])?
+}
+
+/// Opens the way in at this address, for everyone who can reach it or only for the home network. `key` comes from
+/// `new_key`.
+pub fn Gate.open(at: std.sys.SocketAddr, key: str, open: bool, now: u64) -> Gate needs { std.sys.Net, std.sys.Random, Callers } fails { NoGate, std.sys.IoError } {
+    let (server, greeting, mark) = try {
+        let bytes = std.enc.hex_decode_vec(key)?
+        if bytes.len() != 32 { fail NoGate { why: "" } }
+        let secret = tls.array32(bytes.view_of())
+        let der = certificate(secret)?
+        let greeting = std.bytes.Bytes.new()
+        greeting.push_str(GREETING)
+        greeting.push_byte((der.len() >> 8).to_u8())
+        greeting.push_byte((der.len() & 255).to_u8())
+        greeting.push_bytes(der.view_of())
+        let mark = mark_of(der.view_of())?
+        let identity = tls.ServerIdentity { chain: [der], key: tls.ServerKey.p256(secret)? }
+        (tls.TlsServer.from_config(tls.ServerConfig { identities: [identity], fallback: .Some(0) })?, greeting, mark)
+    } catch { _ => fail NoGate { why: "the server's key is damaged" } }
+    let fd = std.sys.Net.listen(at, std.sys.ListenOptions {}) catch { e => { server.close(); fail e } }
+    let (bound, ready) = try { std.sys.Net.set_nonblocking(fd, true)?; (std.sys.Net.local_port(fd)?, true) } catch { std.sys.IoError { .. } => (0u16, false) }
+    let g = Gate { listener: std.os.into_raw(move fd), port: bound, server, greeting, mark, open, doors: Vec.new_linear(), calls: Map.new(), since: now }
+    Callers.narrow(g.listener)
+    if ready { return g }
+    g.close()
+    fail NoGate { why: "the port can't be used" }
+}
+
+/// An address in a network at home or at work, or this computer. Routers don't pass these on from outside.
+pub fn at_home(from: u32) -> bool {
+    let (a, b) = (from >> 24, (from >> 16) & 255)
+    a == 127 || a == 10 || a == 192 && b == 168 || a == 172 && b >= 16 && b < 32 || a == 169 && b == 254
+}
+
+/// Lets callers in and moves their bytes. Call it before and after the relay's own `pump`.
+pub fn Gate.pump(mut g: Gate, mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Random, Callers } {
+    if now > g.since + 60 * SECOND {
+        g.since = now
+        g.calls = Map.new()
+    }
+    let fd = std.os.from_raw(g.listener)
+    let begun: u64 = 0
+    for _ in 0..KNOCKS {
+        if begun == NEW_ONES || !r.has_room() { break }
+        let caller = std.sys.Net.accept_nonblocking(fd) catch { std.sys.IoError { .. } => break }
+        let from = Callers.address(caller)
+        if g.welcome(mut r, from) is .Some(hs) {
+            let line = Wire.uplink(now)
+            // Until they have said the password, nobody may fill the memory.
+            line.most = FEW
+            let door = Door { who: r.next, from, socket: std.os.into_raw(move caller), rx: std.bytes.Bytes.new(), tx: g.greeting.clone(), lock: Lock.Greeting { hs }, known: now }
+            g.doors.push_linear(move door)
+            // Everyone behind a tunnel seems to be this computer. One of them mustn't lock out the others.
+            r.let_in(move line, if from >> 24 == 127 { 0 } else { from }, now)
+            begun += 1
+        } else { std.sys.Net.close_quiet(move caller) }
+    }
+    let _ = std.os.into_raw(move fd)
+    let all = std.mem.replace(mut g.doors, Vec.new_linear())
+    loop {
+        let door = all.pop_linear() catch { std.NotFound => break }
+        let k = r.callers.find_index({ c => c.id == door.who })
+        let left = if k is .Some(k) { door.known = now; door.step(mut r.callers[k].wire, now) } else { door.part(now) }
+        if move left is .Some(d) { g.doors.push_linear(move d) }
+    }
+    all.drain_with({ move d => d.shut() })
+}
+
+/// Begins to greet a caller, unless their address may not come in, calls too often or has all its lines in use.
+fn Gate.welcome(mut g: Gate, mut r: Relay, from: u32) -> Option<tls.ServerHandshake> needs { std.sys.Random } {
+    if from == 0 || !g.open && !at_home(from) { return .None }
+    let calls = (g.calls.get(from) ?? 0) + 1
+    g.calls.insert(from, calls)
+    if calls > CALLS_EACH { return .None }
+    let theirs: Vec<u64> = []
+    for d in g.doors { if d.from == from { theirs.push(d.who) } }
+    let shut = [c.id for c in r.callers if !c.wire.open && theirs.contains(c.id)].len()
+    if theirs.len() - shut >= LINES_EACH {
+        // Whoever has said nothing for the longest time makes room, or silent lines would keep out a whole house.
+        let k = r.callers.find_index({ c => c.wire.open && c.code.is_empty() && theirs.contains(c.id) }) ?? return .None
+        r.callers[k].wire.shut("others are waiting")
+    }
+    .Some(g.server.handshake(random_32() catch { std.os.Errno { .. } => return .None }))
+}
+
+/// Moves what it can for a caller. `.None` once the line is closed.
+fn Door.step(move d: Door, mut w: Wire, now: u64) -> Option<Door> needs { std.sys.Net } {
+    let Door { who, from, socket, rx, tx, lock, known } = move d
+    match move lock {
+        .Greeting { hs } => {
+            let open = trade(socket, mut rx, mut tx, FEW) && w.open
+            if !open {
+                let _ = hs.abort()
+                return lost(socket, mut w, "it left before the greeting was over")
+            }
+            let next = hs.step(mut rx, mut tx) catch { _ => {
+                let _ = trade(socket, mut rx, mut tx, FEW)
+                return lost(socket, mut w, "it spoke something else")
+            } }
+            match move next {
+                .NeedMore { hs } => .Some(Door { who, from, socket, rx, tx, lock: Lock.Greeting { hs }, known })
+                .Established { session, .. } => {
+                    let _ = hurry(socket)
+                    w.heard = now
+                    .Some(Door { who, from, socket, rx, tx, lock: Lock.Open { session }, known })
+                }
+            }
+        }
+        .Open { session } => {
+            let (open, why) = ferry(mut session, socket, mut rx, mut tx, mut w, now)
+            if open { return .Some(Door { who, from, socket, rx, tx, lock: Lock.Open { session }, known }) }
+            session.abort()
+            lost(socket, mut w, why)
+        }
+    }
+}
+
+fn lost(socket: i32, mut w: Wire, why: str) -> Option<Door> needs { std.sys.Net } {
+    std.sys.Net.close_quiet(std.os.from_raw(socket))
+    w.open = false
+    if w.why.is_empty() { w.why = why.clone() }
+    .None
+}
+
+/// The relay is done with this caller. The line closes once the last words are out.
+fn Door.part(move d: Door, now: u64) -> Option<Door> needs { std.sys.Net } {
+    let open = trade(d.socket, mut d.rx, mut d.tx, FEW)
+    d.rx.clear()
+    if open && d.tx.len() > 0 && now < d.known + PARTING { return .Some(d) }
+    d.shut()
+    .None
+}
+
+fn Door.shut(move d: Door) needs { std.sys.Net } {
+    let Door { socket, rx, tx, lock, .. } = move d
+    match move lock {
+        .Greeting { hs } => { let _ = hs.abort() }
+        .Open { session } => session.close_notify(mut tx)
+    }
+    let _ = trade(socket, mut rx, mut tx, FEW)
+    std.sys.Net.close_quiet(std.os.from_raw(socket))
+}
+
+pub fn Gate.close(move g: Gate) needs { std.sys.Net } {
+    let Gate { listener, server, doors, .. } = move g
+    std.sys.Net.close_quiet(std.os.from_raw(listener))
+    doors.drain_with({ move d => d.shut() })
+    server.close()
+}

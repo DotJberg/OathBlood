@@ -1,0 +1,38 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .52 .56 .66 sun .24 .21 .20 long .8 clouds .30 haze .70 .75 .85 thick .05 lamps .8 shrine 0
+name: The Broken Seal
+points: 500
+mode: shrines
+mode: base
+land: mountain-elves
+start: 0 0 5 5 1 1
+start: 16 0 5 5 19 1
+start: 16 16 5 5 19 19
+start: 0 16 5 5 1 19
+story: The first shrine to fail. No enemy touched it. The blood in the stone dried, the wards went out in one night, and each faction was sure that another had done it.
+event: 5 r 7 7 2 1 What was left of the ring wall gives way.
+event: 5 r 13 7 1 2 What was left of the ring wall gives way.
+event: 5 r 12 13 2 1 What was left of the ring wall gives way.
+event: 5 r 7 12 1 2 What was left of the ring wall gives way.
+map:
+...^^.fTTooo.f.......
+...^^^^TTooo.ff......
+..==^^^f.oo....cw.=..
+...==^^.....11...==^^
+..w.==.hhSoo11..==^^^
+..c..==...oo11.==^^^.
+.f....=....r#.==.^^^f
+ff.111.##r...#..h.fTT
+...111#....r.#..h..TT
+oo...or.r....r..S.ooo
+ooo.oo....S....oo.ooo
+ooo.S..r....r.ro...oo
+TT..h..#.r....#111...
+TTf.h..#...r##.111.ff
+f^^^.==.#r....=....f.
+.^^^==.11oo...==..c..
+^^^==..11ooShh.==.w..
+^^==...11.....^^==...
+..=.wc....oo.f^^^==..
+......ff.oooTT^^^^...
+.......f.oooTTf.^^...

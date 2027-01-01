@@ -1,0 +1,677 @@
+namespace game
+
+// Matches that survive a broken line or a closed game. While a match runs, a small file beside the collection says how
+// to go on with it: the host's holds the match, a guest's the key to their seat. One alone against computers has a file
+// of its own, and waits in it for as long as it takes.
+
+/// The files are touched this often, so their age tells how long the game has been closed.
+const HEARTBEAT: u64 = 15_000_000_000
+
+/// A match this player can still go back to, and until when.
+@derive(Copy)
+pub struct Offer { hosted: bool, until: u64 }
+
+fn match_file(hosted: bool) -> Option<str> needs { std.sys.Env } { file_of(if hosted { "host" } else { "guest" }) }
+
+/// `kind` is host, guest or alone.
+fn file_of(kind: str) -> Option<str> needs { std.sys.Env } {
+    let path = save_path()?
+    .Some("$path.$kind")
+}
+
+/// Looks for a match that was cut off a moment ago.
+fn find_offer() -> Option<Offer> needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let best: Option<Offer> = .None
+    for hosted in [true, false] {
+        let path = match_file(hosted) ?? return .None
+        let info = std.sys.Fs.stat(path) catch { std.sys.IoError { .. } => continue }
+        let age = std.num.max(std.sys.Clock.wall().ns - info.modified.ns, 0).to_u64()
+        if age > online.GRACE {
+            forget(hosted)
+            continue
+        }
+        let until = std.sys.Clock.now() + online.GRACE - age
+        if best is .None || best is .Some(o) && o.until < until { best = .Some(Offer { hosted, until }) }
+    }
+    best
+}
+
+fn forget(hosted: bool) needs { std.sys.Env, std.sys.Fs } { if match_file(hosted) is .Some(path) { drop_file(path) } }
+
+fn drop_file(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
+
+/// Lets the version that takes over have the match that waits.
+fn App.unlock(mut a: App) needs { std.sys.Fs } {
+    if a.lock >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(a.lock)) }
+    a.lock = -1
+}
+
+/// Looks for a match alone that waits. A file that is no use any more is put aside, and the notice says why. Of several
+/// open games only the first has anything to do with it, until it is closed.
+fn App.look_for_waiting(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    let path = file_of("alone") ?? return
+    if a.lock < 0 {
+        try {
+            std.sys.Fs.make_dir_all(folder_of(path))?
+            let fd = std.sys.Fs.open("$path.lock", .ReadWriteCreate)?
+            std.sys.Fs.lock(fd, .ExclusiveNonBlocking) catch { std.sys.IoError { path, kind } => {
+                std.sys.Fs.close_quiet(move fd)
+                fail std.sys.IoError { path, kind }
+            } }
+            // Never given back: the system does that when the game is closed, or crashes.
+            a.lock = std.os.into_raw(move fd)
+            a.barred = false
+        } catch { std.sys.IoError { kind, .. } => a.barred = kind == .WouldBlock }
+    }
+    if a.barred || !(std.sys.Fs.exists(path) ?? true) { return }
+    let text = a.read_waiting(path) ?? return
+    a.waiting = .Some(online.peek(text, a.book) catch { online.Unusable { why } => return a.shelve(path, why) })
+}
+
+/// Whether the player has to say first what becomes of the match that waits. Another open game may have left one.
+fn App.must_ask(mut a: App) -> bool needs { std.sys.Env, std.sys.Fs } {
+    if a.barred { a.look_for_waiting() }
+    if a.waiting is .Some(_) { a.popup = .Replace }
+    a.waiting is .Some(_)
+}
+
+fn App.read_waiting(mut a: App, path: str) -> Option<str> needs { std.sys.Fs } {
+    try { return .Some(std.sys.Fs.read_text(path)?) } catch {
+        std.Malformed { .. } => a.shelve(path, "The saved match is damaged.")
+        std.sys.IoError { .. } => a.notice = "${a.notice} Can't read the match that waits for you: $path"
+    }
+    .None
+}
+
+/// Puts a match aside that can't go on, because of `why`, a sentence.
+fn App.shelve(mut a: App, path: str, why: str) needs { std.sys.Fs } {
+    let _ = put_aside(path) catch { std.sys.IoError { .. } => "" }
+    a.notice = "${a.notice} ${why[..why.len() - 1]}, so it can't go on."
+}
+
+/// Opens the match alone that waits. `.None` if it can't go on, and then the notice says why.
+fn App.unpack(mut a: App) -> Option<(online.Table, rules.Match)> needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    a.waiting = .None
+    a.notice = ""
+    let path = file_of("alone")?
+    let text = a.read_waiting(path)?
+    try { return .Some(online.Table.resume(text, a.book, "", std.sys.Clock.now())?) } catch {
+        online.Unusable { why } => a.shelve(path, why)
+        // It listens for nobody.
+        std.sys.IoError { .. } => {}
+    }
+    .None
+}
+
+/// Goes on with the match alone. The choices for the next one are those of this one, so "Fight again" means the same.
+fn App.go_on(mut a: App) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let (t, m) = a.unpack() ?? return
+    a.clock = t.game.timer
+    let levels = t.sitters()
+    for i in 0..std.num.min(levels.len(), a.rivals.len()) {
+        a.rivals[i] = place_of(levels[i])
+        a.allies[i] = place_of(levels[i])
+    }
+    a.take_terms(t.game.clone(), t.attacks())
+    a.recall_army(t)
+    let b = a.sit_down(move t, move m)
+    if a.line.tape(b.m, a.book) is .Some(t) { b.recollect(a.book, t) }
+    a.fresh_units()
+    a.kept = true
+    a.resumed = .Some(move b)
+}
+
+/// Leaves the match alone so that it waits. False if it can't be saved.
+fn App.put_by(mut a: App) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    a.pen.again = 0
+    a.remember()
+    if !a.kept || !a.pen.text.is_empty() { return false }
+    a.kept = false
+    a.line.hang_up()
+    a.notice = ""
+    a.look_for_waiting()
+    a.go(.Menu)
+    true
+}
+
+/// Goes through the last two rounds again unseen, so the player knows what they knew when the game was closed: where
+/// enemies went out of sight, and what happened since their last turn.
+fn Battle.recollect(mut b: Battle, book: rules.Book, t: Tape) {
+    let now = b.m.clone()
+    let m = rules.Match.new(t.board, book, t.setup)
+    // The match as the player's last two turns began.
+    let (older, last) = (m.clone(), m.clone())
+    let round: i32 = 0
+    for o in t.orders {
+        m.follow(o) catch { rules.Illegal { .. } => return }
+        m.events.clear()
+        if m.turn != b.me || m.round == round { continue }
+        round = m.round
+        older = last
+        last = m.clone()
+    }
+    let placing = b.placing
+    b.m = older
+    b.stage = Stage.new(b.m, b.stage.names.clone())
+    b.recap = Recap { eve: b.m.clone() }
+    b.stage.play(b.m, book, b.team(), 0.0)
+    for o in t.orders.slice(b.m.orders.len(), t.orders.len()) {
+        b.m.follow(o) catch { rules.Illegal { .. } => break }
+        b.placing = o is .Place { .. }
+        let _ = b.show(book)
+        b.stage.skip(b.m, book, b.team())
+        b.stage.play(b.m, book, b.team(), 0.0)
+    }
+    b.stage.noises.clear()
+    // The notes along the edge were read back then.
+    b.stage.log.clear()
+    b.placing = placing
+    b.m = now
+}
+
+/// Ends the match that waits as if the player had left it through its menu.
+fn App.let_go(mut a: App) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let (t, m) = a.unpack() ?? return
+    // The next match keeps its size, and a lobby that is open stays open.
+    let (points, same) = (a.points, a.same)
+    a.points = t.game.points
+    a.same = t.game.same
+    let line = Line {}
+    std.mem.swap(mut line, mut a.line)
+    let b = a.sit_down(move t, move m)
+    a.kept = true
+    let _ = a.settle(mut b, true)
+    a.line.hang_up()
+    std.mem.swap(mut line, mut a.line)
+    a.points = points
+    a.same = same
+}
+
+/// Asks before a new match takes the place of the one that waits.
+fn App.ask_replace(mut a: App) -> bool needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let .Some(w) = a.waiting else { return true }
+    curtain()
+    let middle = Lettering.sheet().w / 2
+    let at = Area { x: middle - 300, y: Lettering.sheet().h / 2 - 150, w: 600, h: 300 }
+    parchment(at)
+    carve_centred("A match waits for you", middle, at.y + 44, 38, SEPIA)
+    let _ = wrapped_centred("${w.map}, round ${w.round}. A new match means giving it up for good.", middle, at.y + 104, 480, 20, SEPIA)
+    if stone_button(Area { x: middle - 250, y: at.y + 200, w: 274, h: 56 }, "Give up that match", "") {
+        a.let_go()
+        // In a lobby the host starts the match again, because the others may have changed something.
+        if a.line.alone() { a.start_alone() }
+        return true
+    }
+    big_button(Area { x: middle + 34, y: at.y + 200, w: 216, h: 56 }, "Go back", "", true, 0.0)
+}
+
+/// Saves what is new about an online match, then moves its messages. Call it once a frame, before anything else.
+fn App.carry(mut a: App, move up: online.Uplink) -> online.Uplink needs { std.sys.Net, online.Guide, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    a.remember()
+    a.line.carry(move up, a.relay)
+}
+
+/// Writes the file of a match that this computer runs.
+struct Pen {
+    /// What isn't in the file yet, and where in the file it belongs.
+    text: str = ""
+    at: u64 = 0
+    /// After trouble, when to try again, and whether the player heard of it.
+    again: u64 = 0
+    told: bool = false
+}
+
+/// Writes what is new. A full disk leaves half a line, and the next try writes over that. False if there is trouble.
+fn Pen.write(mut p: Pen, path: str, now: u64) -> bool needs { std.sys.Fs } {
+    let bytes = std.bytes.of_str(p.text)
+    try {
+        // It holds the keys of the room, so nobody else may read it.
+        if p.at == 0 { online.keep_secret(path, p.text)? } else {
+            let fd = std.sys.Fs.open(path, .WriteOnly)?
+            defer std.sys.Fs.close_quiet(move fd)
+            let _ = std.sys.Fs.write_at(fd, p.at, bytes.view_of())?
+        }
+        p.at += bytes.len()
+        p.text = ""
+        return true
+    } catch { std.sys.IoError { .. } => p.again = now + 1_000_000_000 }
+    false
+}
+
+/// The file of the match that is on.
+fn App.match_path(a: App) -> Option<str> needs { std.sys.Env } {
+    if !a.line.table.is_empty() && !a.line.table[0].has_guests() { file_of("alone") } else { match_file(!a.line.table.is_empty()) }
+}
+
+/// Forgets the match that is on, because it ends.
+fn App.unkeep(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    if std.mem.take(mut a.kept) && a.match_path() is .Some(path) { drop_file(path) }
+}
+
+/// Keeps the file up to date. Without it a match can't be resumed, but it goes on all the same, so a full disk
+/// doesn't stop anyone.
+fn App.remember(mut a: App) needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    let path = a.match_path() ?? return
+    let running = false
+    for t in mut a.line.table {
+        running = t.phase is .Placing | .Playing && t.cut is .None && !a.line.parting
+        let (text, start) = t.take_unsaved()
+        if start { a.pen = Pen {} }
+        a.pen.text.push(text)
+        // Another open game has the file of the match alone.
+        if !running || a.pen.text.is_empty() || now < a.pen.again || a.barred && !t.has_guests() { continue }
+        if a.pen.write(path, now) { a.kept = true } else if !std.mem.replace(mut a.pen.told, true) { a.trouble = "This match can't be saved at the moment. Is the disk full?" }
+    }
+    for g in mut a.line.guest {
+        // Someone on their way back still needs the file.
+        running = (g.underway() || g.hope() is .Some(_)) && !a.line.parting
+        if g.take_ticket() is .Some(text) && running {
+            online.keep_secret(path, text) catch { std.sys.IoError { .. } => {} }
+            a.kept = true
+        }
+    }
+    if !running { a.unkeep() }
+    // A guest who is cut off has no more time than the others count down.
+    let here = a.line.guest.is_empty() || a.line.guest[0].hope() is .None
+    if a.kept && here && now > a.beat + HEARTBEAT {
+        a.beat = now
+        std.sys.Fs.set_times(path, .Now, .Now) catch { std.sys.IoError { .. } => {} }
+    }
+}
+
+/// The match to go back to, while there is time.
+fn App.waiting_match(mut a: App) -> Option<Offer> needs { std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let o = a.offer?
+    if std.sys.Clock.now() > o.until {
+        a.offer = .None
+        forget(o.hosted)
+    }
+    a.offer
+}
+
+fn App.rejoin(mut a: App, o: Offer) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    a.offer = .None
+    a.notice = ""
+    let now = std.sys.Clock.now()
+    let hosted = o.hosted
+    let path = match_file(hosted) ?? return
+    try {
+        let text = std.sys.Fs.read_text(path)?
+        if hosted {
+            let (t, m) = online.Table.resume(text, a.book, a.relay, now)?
+            a.take_terms(t.game.clone(), t.attacks())
+            a.recall_army(t)
+            a.resumed = .Some(a.sit_down(move t, move m))
+        } else {
+            let g = online.Guest.rejoin(text, std.num.max(o.until, online.GRACE) - online.GRACE, now) ?? fail online.Unusable { why: "The saved match is damaged." }
+            a.line.guest.push(move g)
+            // The host says later whether it is a match with the same units for all, and then this army goes.
+            a.same = false
+            a.chosen_from = .None
+            a.recall_last_army()
+        }
+        a.kept = true
+        a.beat = now
+        a.go(.Join)
+    } catch {
+        online.Unusable { why } => {
+            a.notice = why
+            forget(hosted)
+        }
+        std.sys.IoError { path: p, .. } => a.notice = "Can't go back to the match: $p"
+        std.Malformed { .. } => a.notice = "The saved match is damaged."
+    }
+}
+
+/// Chooses the terms of a match again, from a file or from the room, so hosting it once more brings the same.
+fn App.take_terms(mut a: App, game: online.Game, attacks: bool) {
+    a.points = game.points
+    a.same = game.same
+    a.draw = game.draw
+    a.map = a.boards.find_index({ m => m.name == game.board.name }) ?? a.map
+    a.goal = game.goal
+    a.teams = game.partners() && !(a.goal is .Siege | .Waves)
+    a.horde = place_of(game.horde)
+    a.attacks = attacks
+}
+
+/// Chooses the host's army again from a file, so the next match can be played with it.
+fn App.recall_army(mut a: App, t: online.Table) needs { std.sys.Env, std.sys.Fs } {
+    a.counts = Vec.filled(a.counts.len(), 0)
+    for u in t.army() { a.counts[u] += 1 }
+    a.extras = t.extras()
+    let last = last_army()
+    a.army_name = if last is .Some(r) && r.counts(a.book) == a.counts { r.name.clone() } else { "" }
+    a.find_picked()
+}
+
+/// Which of the saved armies is on the table, going by its name and squads.
+fn App.find_picked(mut a: App) {
+    a.picked = a.armies.find_index({ r => r.name == a.army_name && r.counts(a.book) == a.counts })
+    a.settled()
+}
+
+/// Keeps the army of the match that begins. The file of a match has no name for it, and a guest's has no army.
+fn App.keep_last_army(a: App) needs { std.sys.Env, std.sys.Fs } {
+    if a.same || a.spent() == 0 { return }
+    let path = file_of("army") ?? return
+    let army = Army { name: a.army_name.clone(), points: a.points, squads: stacks(a.book, a.counts), extras: a.extras }
+    std.sys.Fs.write_atomic(path, std.bytes.of_str(std.json.encode(army)).view_of()) catch { std.sys.IoError { .. } => {} }
+}
+
+fn last_army() -> Option<Army> needs { std.sys.Env, std.sys.Fs } {
+    let text = std.sys.Fs.read_text(file_of("army")?) catch { std.sys.IoError { .. } | std.Malformed { .. } => return .None }
+    .Some(std.json.decode<Army>(text) catch { std.json.Bad { .. } => return .None })
+}
+
+/// Chooses the army of the last match again after a restart, unless there is one already.
+fn App.recall_last_army(mut a: App) needs { std.sys.Env, std.sys.Fs } {
+    if a.same || a.spent() > 0 { return }
+    let r = last_army() ?? return
+    a.counts = r.counts(a.book)
+    a.extras = r.extras
+    a.army_name = r.name.clone()
+    a.find_picked()
+}
+
+/// Takes the host's seat again in a match from a file.
+fn App.sit_down(mut a: App, move table: online.Table, move m: rules.Match) -> Battle {
+    let t = move table
+    let b = host_battle(mut t, move m, mut a.rng)
+    b.placing = t.phase is .Placing
+    b.telling = b.placing
+    b.take_stock()
+    a.line.table.push(move t)
+    b
+}
+
+/// The host's view of a match, with computer players as good as the lobby asked for.
+fn host_battle(mut t: online.Table, move m: rules.Match, mut rng: std.rand.Rng) -> Battle {
+    let b = Battle.new(move m, t.me(), t.names(), mut rng)
+    b.bots = std.mem.take(mut t.bots)
+    b.land = t.game.board.tiles.clone()
+    t.await_sight()
+    b
+}
+
+/// "2:05"
+fn left_text(ms: u64) -> str {
+    let s = (ms + 999) / 1000
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+}
+
+/// Milliseconds left on the clock, if it runs.
+fn Line.clock(l: Line) -> Option<u64> needs { std.sys.Clock } {
+    let end = if !l.table.is_empty() { l.table[0].deadline()? } else if !l.guest.is_empty() { l.guest[0].deadline? } else { return .None }
+    // While the others' last go is shown it stands still, at its whole time.
+    let still = l.still() ?? 0
+    .Some(std.num.max(online.until(end, std.sys.Clock.now()), still) - still)
+}
+
+/// Milliseconds until the clock of this go begins to run.
+fn Line.still(l: Line) -> Option<u64> needs { std.sys.Clock } {
+    let end = if !l.table.is_empty() { l.table[0].still_until()? } else if !l.guest.is_empty() { l.guest[0].still? } else { return .None }
+    let left = online.until(end, std.sys.Clock.now())
+    if left > 0 { .Some(left) } else { .None }
+}
+
+/// What everyone should know about the connections, below the other notes in the corner of the board. The clock is in
+/// the bar. Returns the height below.
+fn Battle.link_notes(b: Battle, line: Line, y: i32) -> i32 needs { raylib.RL, Lettering, std.sys.Clock } {
+    if b.m.over || line.lost() is .Some(_) { return y }
+    let notes: Vec<(str, u32)> = []
+    let away = line.away()
+    for g in line.guest {
+        if g.hope() is .Some(ms) {
+            notes.push(("Connection lost. Trying to reach the host for another ${left_text(ms)}", GOLD))
+            away.clear()
+        }
+        if g.slow() { notes.push(("The connection is slow. Your order is still on its way.", GOLD)) }
+    }
+    for gone in away {
+        if gone.player >= b.names.len() { continue }
+        let name = b.names[gone.player]
+        let wait = if gone.player == b.m.turn { std.num.min(gone.patience(), line.clock() ?? gone.left) } else { 0 }
+        notes.push((if wait > 0 { "$name lost the connection. Their turn waits ${left_text(wait)} for them" } else { "$name lost the connection and has ${left_text(gone.left)} to come back" }, GOLD))
+    }
+    for t in line.table {
+        if t.online() && !t.relay.is_empty() && t.code.is_empty() && t.has_guests() { notes.push(("The server isn't answering. Trying again.", GOLD)) }
+    }
+    let below = y
+    for n in notes { below = words_plate(n.0, 12, below, 420, 20, n.1, false) + 4 }
+    below
+}
+
+/// A disk with no room: half of what is written still lands.
+layer FullDisk: std.sys.Fs needs { std.sys.Fs } {
+    fn write_all(fd: std.os.Fd, bytes: [u8]) fails { std.sys.IoError } { fail std.sys.IoError { path: "", kind: .Invalid } }
+    fn write_at(fd: std.os.Fd, at: u64, bytes: [u8]) -> u64 fails { std.sys.IoError } {
+        let _ = std.sys.Fs.write_at(fd, at, bytes[..bytes.len() / 2])?
+        fail std.sys.IoError { path: "", kind: .Invalid }
+    }
+    ..
+}
+
+/// Files that everybody may read can't be written.
+layer NoOpenFile: std.sys.Fs needs { std.sys.Fs } {
+    fn write(path: str, bytes: Vec<u8>) fails { std.sys.IoError } { fail std.sys.IoError { path: path.clone(), kind: .Invalid } }
+    ..
+}
+
+test "the file of a match is for its owner alone" {
+    provide { std.sys.Host } {
+        let path = "${std.r#test.TempDir.with_prefix("keys")?.keep()}/save.host"
+        // One from an older version lies there, for everybody.
+        std.sys.Fs.write(path, std.bytes.of_str("old"))?
+        let p = Pen { text: "keys\n" }
+        provide { NoOpenFile } { assert p.write(path, 0) }
+        p.text = "more\n"
+        assert p.write(path, 0) && std.sys.Fs.read_text(path)? == "keys\nmore\n"
+        if !(std.os.target() is .Windows) { assert std.sys.Fs.stat(path)?.mode & 0o077 == 0 }
+    }
+}
+
+/// What the system does when a game is closed.
+fn App.closes(mut a: App) needs { std.sys.Fs, std.sys.Net } {
+    a.line.hang_up()
+    std.sys.Fs.close_quiet(std.os.from_raw(a.lock))
+    a.lock = -1
+}
+
+test "after a restart the army of the last match is chosen again, with its name" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("army")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            for u in a.book.units { a.mine.owned.insert(u.id.clone(), 9) }
+            a.random_army()
+            a.army_name = "Night watch"
+            a.keep_last_army()
+            let kept = a.army()
+            let b = load()?
+            b.armies.push(Army { name: "Night watch", points: a.points, squads: stacks(a.book, a.counts), extras: a.extras })
+            b.recall_last_army()
+            assert b.army() == kept && b.army_name == "Night watch" && b.picked == .Some(b.armies.len() - 1)
+            // An army that was chosen since then stays.
+            b.army_name = "Other"
+            b.recall_last_army()
+            assert b.army_name == "Other"
+        }
+    }
+}
+
+test "a match that ends pays once and stands among the past ones at once, and a full disk loses nothing" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("ends")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            a.look_for_waiting()
+            a.mine.name = "Ada"
+            for u in a.book.units { a.mine.owned.insert(u.id.clone(), 9) }
+            assert store(a.mine).is_empty()
+            a.choose_map(a.boards.find_index({ b => b.name == "Border Fort" }) ?? 0)
+            a.goal = .Siege
+            a.random_army()
+            a.start_alone()
+            let .Some(b) = std.mem.take(mut a.resumed) else { return assert false }
+            provide { FullDisk } { a.remember() }
+            assert !a.kept && a.trouble.contains("disk")
+            a.trouble = ""
+            a.pen.again = 0
+            a.remember()
+            assert a.kept
+            for t in mut a.line.table { t.ready() }
+            b.placing = false
+            for n in 0..5u64 {
+                b.m.end_turn()
+                for t in mut a.line.table { t.publish(b.m) }
+                a.pen.again = 0
+                if n % 2 == 0 { a.remember() } else { provide { FullDisk } { a.remember() } }
+                // The player hears of it once.
+                assert a.trouble.is_empty()
+            }
+            let (t, m) = online.Table.resume(std.sys.Fs.read_text("$save.alone")?, a.book, "", 0)?
+            assert m.orders == b.m.orders
+            t.close()
+
+            // The other gives up, and the screen still has to show that.
+            let coins = a.mine.coins
+            let foe = 1 - b.me
+            b.m.follow(.Leave { player: foe })?
+            for t in mut a.line.table { t.publish(b.m) }
+            let _ = b.show(a.book)
+            assert b.m.over && !b.done() && a.settle(mut b, false)
+            let paid = a.mine.coins - coins
+            assert paid > 0 && !std.sys.Fs.exists("$save.alone")? && load()?.mine.coins == coins + paid
+            assert !a.settle(mut b, false) && !a.settle(mut b, true)
+            a.remember()
+            let past = read_history(history_base() ?? "", mut a.notice)?
+            assert past.played == 1 && past.won == 1 && past.past[0].prize == paid && !std.sys.Fs.exists("$save.alone")?
+            a.closes()
+        }
+    }
+}
+
+test "a match alone waits for the next start, goes on as it was, and is only left when the player says so" {
+    provide { std.sys.Host } {
+        let save = "${std.r#test.TempDir.with_prefix("waits")?.keep()}/save.json"
+        provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
+            let a = load()?
+            a.look_for_waiting()
+            assert a.waiting is .None
+            a.mine.name = "Ada"
+            for u in a.book.units { a.mine.owned.insert(u.id.clone(), 9) }
+            assert store(a.mine).is_empty()
+            a.choose_map(a.boards.find_index({ b => b.name == "Border Fort" }) ?? 0)
+            a.goal = .Siege
+            a.attacks = true
+            a.rivals = [2, 1, 1]
+            a.clock = 45
+            a.random_army()
+            let army = a.army()
+            a.start_alone()
+            let .Some(b) = std.mem.take(mut a.resumed) else { return assert false }
+            for t in mut a.line.table { t.ready() }
+            b.placing = false
+            // Two turns: the player's own, and one of the computer.
+            for _ in 0..2u64 { b.give(a.book, mut a.line, .EndTurn); if !b.my_turn() { b.m.end_turn(); for t in mut a.line.table { t.publish(b.m) } } }
+            a.remember()
+            let file = std.sys.Fs.read_text("$save.alone")?
+            // Another open game leaves it alone, and doesn't write over it.
+            let z = load()?
+            z.look_for_waiting()
+            z.points = a.points
+            z.start_alone()
+            z.remember()
+            assert z.barred && z.waiting is .None && !z.kept && z.line.table.len() == 1 && std.sys.Fs.read_text("$save.alone")? == file
+            z.line.hang_up()
+            // The player may leave it and find it again without closing the game.
+            assert a.put_by() && a.line.alone() && a.screen is .Menu && a.waiting is .Some(_) && std.sys.Fs.read_text("$save.alone")? == file
+            a.closes()
+            assert z.must_ask() && !z.barred
+            z.closes()
+
+            // The next start.
+            let c = load()?
+            c.look_for_waiting()
+            assert c.waiting is .Some(w) && w.map == "Border Fort" && w.round == b.m.round && c.offer is .None
+            // Another match asks first.
+            c.start_alone()
+            assert c.popup is .Replace && c.resumed is .None && c.line.alone()
+            c.go_on()
+            let .Some(d) = std.mem.take(mut c.resumed) else { return assert false }
+            assert d.m.orders == b.m.orders && d.me == b.me && !d.placing && d.bots.len() == 2 && c.waiting is .None
+            assert c.goal is .Siege && c.attacks && c.rivals[0] == 2 && c.clock == 45 && c.points == a.points && c.army() == army
+            c.fresh_units()
+            assert c.army() == army
+            // Leaving it through the menu forgets it.
+            c.line.leave()
+            c.remember()
+            assert !std.sys.Fs.exists("$save.alone")?
+            c.closes()
+
+            // A host whose game was closed still has the army for the next match.
+            std.sys.Fs.write("$save.host", std.bytes.of_str(file))?
+            let h = load()?
+            h.rejoin(Offer { hosted: true, until: std.sys.Clock.now() + online.GRACE })
+            assert h.resumed is .Some(_) && h.army() == army && h.army_problem().is_empty()
+            h.closes()
+            forget(true)
+
+            // One that is given up for another stands among the past matches, like any other the player left.
+            std.sys.Fs.write("$save.alone", std.bytes.of_str(file))?
+            let e = load()?
+            e.look_for_waiting()
+            e.points = 1500
+            e.let_go()
+            assert e.waiting is .None && !std.sys.Fs.exists("$save.alone")? && e.line.alone() && e.points == 1500
+            let past = read_history(history_base() ?? "", mut e.notice)?
+            assert past.played == 1 && past.won == 0 && past.past[0].map == "Border Fort" && past.past[0].cut == GAVE_UP && e.notice.is_empty()
+            e.closes()
+
+            // Files that are no use are put aside, and the game says so.
+            for (bad, says) in [(file.replace(online.fingerprint(a.book), "older"), "another version"), ("{\"rules", "damaged"), ("${file}\"EndTurn\"\n{\"Leave\":{\"player\":9}}\n", "")] {
+                std.sys.Fs.write("$save.alone", std.bytes.of_str(bad))?
+                let f = load()?
+                f.look_for_waiting()
+                // The last one only turns out to be damaged when it is played again.
+                if says.is_empty() { f.go_on() }
+                assert f.waiting is .None && f.resumed is .None && f.line.alone() && f.notice.contains(says) && f.notice.ends_with(", so it can't go on.")
+                f.closes()
+                assert !std.sys.Fs.exists("$save.alone")?
+            }
+            assert std.sys.Fs.exists("$save.alone.damaged-3")?
+        }
+    }
+}
+
+test "whoever goes on with a match knows what they knew: where enemies vanished, and what happened since their turn" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let army: Vec<u64> = [u for u in 0..book.units.len() if u % 11 == 0]
+        let setup = rules.Setup { armies: [army.clone(), army], teams: [0, 1], seed: 5 }
+        let start = rules.Match.new(board, book, setup)
+        let b = Battle.new(start.clone(), 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+        b.placing = false
+        let bots = [rules.Bot.new(start, 4 + p, .Normal) for p in 0..2u64]
+        let (marks, told) = (0u64, 0u64)
+        for n in 0..160u64 {
+            if b.m.over { break }
+            bots[b.m.turn].play(mut b.m)?
+            let _ = b.show(book)
+            b.stage.skip(b.m, book, 0)
+            b.stage.play(b.m, book, 0, 0.0)
+            if n % 2 != 0 { continue }
+            let c = Battle.new(b.m.clone(), 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+            c.placing = false
+            c.recollect(book, Tape { version: "", board: board.clone(), setup: setup.clone(), orders: b.m.orders.clone() })
+            assert [(l.squad, l.was.at) for l in c.stage.lost] == [(l.squad, l.was.at) for l in b.stage.lost] && c.can_recall() == b.can_recall() && c.stage.log.is_empty()
+            if b.my_turn() { assert [f.orders.len() for f in c.recap.frames] == [f.orders.len() for f in b.recap.frames] }
+            marks += b.stage.lost.len()
+            if b.can_recall() { told += 1 }
+        }
+        assert marks > 5 && told > 3
+    }
+}

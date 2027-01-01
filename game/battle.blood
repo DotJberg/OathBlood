@@ -1,0 +1,2231 @@
+namespace game
+
+// A match on the screen: whose move it is, what the player is in the middle of, and the camera.
+
+/// What clicks on the board are aimed at.
+@derive(Copy, Eq)
+enum Aiming { Squads, Walls, Skill }
+
+pub struct Battle {
+    m: rules.Match
+    bots: Vec<rules.Bot>
+    me: u64
+    /// The tiles of the map as the match began.
+    land: Vec<rules.Tile>
+    names: Vec<str>
+    stage: Stage
+    /// The computer is thinking about its next move in this match, which has a number of its own.
+    thinking: bool = false
+    /// How long it may still think in this turn, in nanoseconds, and whose turn in which round that is.
+    patience: u64 = 0
+    pondered: Option<(i32, u64)> = .None
+    number: u64
+    /// Before the first turn the player may rearrange their squads.
+    placing: bool = true
+    /// Done placing, and waiting for the others.
+    readied: bool = false
+    /// The story of the map is on the screen.
+    telling: bool
+    /// What the houses and great trees show of their insides.
+    inside: Vec<Inside> = []
+    /// The tile under the mouse.
+    under: Option<(i32, i32)> = .None
+    /// The coins for this match are paid, and how many there were.
+    paid: bool = false
+    /// When the player gave up a match that ends with that.
+    gave_up: Option<f32> = .None
+    prize: i32 = 0
+    /// What the check of an online match found.
+    verdict: str = ""
+    picked: Option<u64> = .None
+    /// The squad that just got its order. When it has acted, the next one is picked.
+    onward: Option<u64> = .None
+    /// Where the tip or the note under the bar is.
+    told: Option<raylib.Rectangle> = .None
+    /// Until when a click gives no order, see `HUSH`.
+    hush: f32 = 0.0
+    reach: Option<rules.Reach> = .None
+    known: Vec<bool> = []
+    /// Where the picked squad will stand when it attacks.
+    to: Option<rules.Spot> = .None
+    /// The way there that the player drew, from where the squad stands. Empty for the shortest.
+    trail: Vec<rules.Spot> = []
+    drawing: bool = false
+    /// The way that is shown, and what is known about it.
+    shown_way: Vec<rules.Spot> = []
+    prospect: rules.Prospect = rules.Prospect { left: 0 }
+    aim: Aiming = .Squads
+    /// Everything the picked squad can aim at now, and the tiles its skill reaches.
+    targets: Vec<rules.Spot> = []
+    in_range: Vec<rules.Spot> = []
+    /// Who aims at whom, and what it would do. The bars of both show it.
+    aimed: Option<(u64, u64, rules.Forecast)> = .None
+    /// The skill as it is aimed now: by whom, from where, at what and on which way, the tiles it fills, and what it would do to whom.
+    foreseen: Option<(u64, rules.Spot, rules.Spot, u64)> = .None
+    fills: Vec<rules.Spot> = []
+    omens: Vec<rules.Omen> = []
+    /// The mouse is on the button of a skill that needs no target, and when a skill was chosen, on the clock of `age`.
+    peeking: bool = false
+    chosen: f32 = -9.0
+    /// Choosing where to keep the blood oath, and whether that is settled.
+    swearing: bool = false
+    /// Who was picked before that, to be picked again after it.
+    swearer: Option<u64> = .None
+    /// The places where the oath can be kept, while the player chooses one.
+    vows: Vec<rules.Spot> = []
+    /// The oath chosen at a full bowl, where there is more than one.
+    vow: Option<u64> = .None
+    vowed: bool = false
+    /// The blood bowl's displayed fill, last seen points, splash time, droplets, and whether the full-bowl bell has rung.
+    bowl_fill: f32 = 0.0
+    bowl_seen: i32 = -1
+    bowl_splash: f32 = -9.0
+    bowl_drops: Vec<BowlDrop> = []
+    bowl_rang: bool = false
+    /// The next map change hovered or last focused by its sign.
+    event_hover: Option<u64> = .None
+    /// The mouse is on the sign of the next wave.
+    wave_hover: bool = false
+    event_focus: Option<u64> = .None
+    /// The enemy under the mouse and the tiles it could hit next turn.
+    threat_of: Option<u64> = .None
+    threat: Vec<bool> = []
+    /// While T is held: how many enemies in sight could hit each tile next turn. Empty until it is asked for.
+    danger: Vec<i32> = []
+    alarmed: bool = false
+    /// How dark each tile is, from 0 to 1.
+    fog: Vec<f32>
+    /// The board stays dark until its pictures are there.
+    shroud: f32 = 1.0
+    /// The second of the turn's clock that ticked last, or ten.
+    ticked: u64 = 10
+    /// Seconds since it began. The clock of the stage runs faster with quick animations.
+    age: f32 = 0.0
+    /// The way the last order took, until its events arrive.
+    way: Vec<rules.Spot> = []
+    /// The squads that could still hit an enemy. Worked out after every order.
+    armed: Vec<u64> = []
+    /// The squads `undone` counts. Worked out with them.
+    left: Vec<u64> = []
+    /// For each of those that the player has asked about, all enemies it could hit, and what of it is shown now: who, and whom.
+    hunts: Vec<(u64, Vec<u64>)> = []
+    quarry: Vec<(u64, u64)> = []
+    /// What the squad whose go is open can still do, see `what_left`.
+    rest: str = ""
+    /// The mouse is on "Skip the round", and on the button that counts who can attack.
+    leaving: bool = false
+    hinting: bool = false
+    /// The question whether to skip the round is on the screen.
+    ending: bool = false
+    /// When the red button was last pressed or that question came up, on the clock of `age`.
+    pressed: f32 = -9.0
+    /// What the red button meant in the last frame, and since when.
+    meant: Close = Close.Wait
+    meant_at: f32 = -9.0
+    /// In which go, and for which squad, the player wants the go to end as soon as the squad stands.
+    wish: Option<(u64, u64)> = .None
+    /// When the player tried to use another squad than the one whose go is open, on the clock of `age`.
+    urged: f32 = -9.0
+    /// The health each of the player's squads lost in the goes of the others since the player's last one, whether the last
+    /// thing shown left it their turn, and which go that was.
+    wounds: Vec<i32> = []
+    had_turn: bool = false
+    tended: u64 = 0
+    /// Whether the player's last move can be taken back. Worked out after every order, not for every button.
+    undo: bool = false
+    /// The squad the player last gave an order in this part of the round.
+    moved: Option<u64> = .None
+    /// The same before the last order, for when that one is turned down, and the place it was about.
+    earlier: Option<u64> = .None
+    asked: Option<rules.Spot> = .None
+    /// Why something can't be done, where the player clicked, and since when. Without a place it stands at the mouse.
+    denied: Option<(str, Option<rules.Spot>, f32)> = .None
+    /// Z was pressed while the move was still on its way.
+    regret: bool = false
+    /// Which go was last announced, counted from the start of the match, and in which round. Then when the banner came
+    /// up, and whether it opens a round.
+    announced: Option<u64> = .None
+    told_round: i32 = 0
+    opening: bool = false
+    /// Who had the turn when it came up, and whether nobody had played in the round.
+    herald: u64 = 0
+    fresh: bool = false
+    banner: f32 = -9.0
+    /// A click or an order has sent it away.
+    waved_off: bool = false
+    /// The player's turn has just begun.
+    calling: bool = false
+    /// When the result came up.
+    closed: Option<f32> = .None
+    /// What to explain beside the mouse, where the mouse was, and when it last moved, on the clock of `age`.
+    tip: str = ""
+    mouse_at: Option<(i32, i32)> = .None
+    stirred: f32 = 0.0
+    /// The middle of the view in tiles, and how much closer than the whole board it is.
+    x: f32
+    y: f32
+    /// 0 until the first frame, when the view goes to the player's squads.
+    zoom: f32 = 0.0
+    /// Where the view was when it went after a deed of the others. It goes back there when the player's turn comes, unless they have moved it.
+    was_at: Option<(f32, f32)> = .None
+    /// It is on its way back, and the go that it has gone back for already.
+    homing: bool = false
+    returned: Option<u64> = .None
+    /// When the player last moved the view, on the clock of `age`.
+    steered: f32 = -9.0
+    /// What blows did, for the top of the screen, and when each came, on the clock of `age`.
+    tells: Vec<(Tell, f32)> = []
+    /// Where the camera is gliding to.
+    glide: Option<(f32, f32)> = .None
+    /// How many tiles the view shows to each side of its middle.
+    half: (f32, f32) = HERE
+    /// Fights of others outside the view: where, and the seconds each mark has left.
+    calls: Vec<(f32, f32, f32)> = []
+    /// How far the mouse went since the right button was pressed.
+    dragged: f32 = 0.0
+    /// The left button holds the board, after a press on ground where nothing was to be done.
+    grabbed: bool = false
+    /// The tile out of reach that this press was on, until the button is up or the board has moved, and how far it has.
+    missed: Option<rules.Spot> = .None
+    pulled: f32 = 0.0
+    /// The left button holds the small map.
+    steering: bool = false
+    /// Units along the top that hold the words of a lesson, and what its arrow points at. A match has neither.
+    band: i32 = 0
+    hint: Hint = .Nothing
+    /// Which lesson this is, as a position in `LESSONS`: what a later one brings isn't shown yet. A match shows everything.
+    lesson: u64 = 99
+    /// The orders of a match that is shown again. A list, because Blood can't change a value inside an `Option`.
+    reel: Vec<Reel> = []
+    /// Nobody plays it: it moves behind the menu, so nothing shows whose squads are still to go.
+    unplayed: bool = false
+    /// It stands among the past matches.
+    noted: bool = false
+    /// The names and records of the player's own squads, as the match began.
+    roll: Roll = Roll {}
+    /// Where the team points, and the seconds each mark has left.
+    marks: Vec<(online.Mark, f32)> = []
+    /// The next click on the board opens the wheel of signs, or it is open.
+    pointing: bool = false
+    wheel: Option<Wheel> = .None
+    recap: Recap
+    /// The squad panel is on the left. It changes sides only when it would cover what it is about.
+    panel_left: bool = false
+    /// The small map is folded away.
+    folded: bool = false
+    /// What the mouse rests on, for words that come after a moment.
+    dwell: Dwell = Dwell {}
+    /// Seconds of tips this match has shown.
+    tipped: f32 = 0.0
+    /// What lay over the board in the last frame, in points: no click goes through it.
+    covered: Vec<raylib.Rectangle> = []
+    /// The big things that are fading or faded, by their corner, and how solid each is now.
+    faded: Vec<(i32, i32, f32)> = []
+    /// How far the signs at the top left have reached down so far, in units.
+    eaves: i32 = 0
+    /// Where the view was before it went down for a squad under the orders, and how far down it went. See `aside`.
+    slid: Option<(f32, f32, f32)> = .None
+    /// An enemy stands in the player's base since this turn began, and the signs may lie over it. See `clear_base`.
+    besieged: bool = false
+    /// How tall the squad panel was in the last frame, in units.
+    panel_h: i32 = 380
+    /// The squad in the view that Tab or the game has just picked, until it is known to stand clear.
+    turned: Option<u64> = .None
+    /// The battle that shows the recap, while it does.
+    recalled: Vec<Battle> = []
+}
+
+/// A name without the word that tells an ally, for the middle of a sentence.
+fn bare(name: str) -> str { name.replace(" (ally)", "") }
+
+pub fn Battle.new(move m: rules.Match, me: u64, move names: Vec<str>, mut rng: std.rand.Rng) -> Battle {
+    let bots = [rules.Bot.new(m, rng.next(), .Normal) for _ in 0..m.players.len()]
+    let team = m.players[me].team
+    let shown = [if p == me { "You" } else if m.players[p].team == team { "${names[p]} (ally)" } else { names[p].clone() } for p in 0..names.len()]
+    let telling = !m.board.story.is_empty() || !m.board.happenings.is_empty()
+    let stage = Stage.new(m, shown)
+    let fog: Vec<f32> = Vec.filled(m.board.tiles.len(), 1.0)
+    let (x, y) = (m.board.w.to_f32() / 2.0, m.board.h.to_f32() / 2.0)
+    let b = Battle { recap: Recap { eve: m.clone() }, land: m.board.tiles.clone(), m, bots, me, names, stage, number: rng.next(), telling, fog, x, y }
+    b.take_stock()
+    b
+}
+
+fn Battle.team(b: Battle) -> u64 { b.m.players[b.me].team }
+fn Battle.my_turn(b: Battle) -> bool { b.reel.is_empty() && !b.placing && b.m.may_order(b.me) }
+fn Battle.ours(b: Battle) -> bool { !b.m.over && b.m.turn == b.me }
+/// Why this squad of the player's can't be given orders right now, or nothing.
+fn Battle.waits(b: Battle, book: rules.Book, i: u64) -> str {
+    if !b.my_turn() { return "Wait for your turn" }
+    if b.m.chosen is .Some(j) && j != i { "End the turn of your ${b.called(book, j)} first" } else { "" }
+}
+/// Says that another squad has the go: names it, marks it, and shows it if it is out of the view.
+fn Battle.urge(mut b: Battle, book: rules.Book, i: u64, at: rules.Spot) {
+    let j = b.m.chosen ?? return
+    b.urged = b.age
+    let seen = b.has_in_view(j)
+    if !seen { b.glide = .Some(home(b.m.squads[j].at)) }
+    b.deny(b.waits(book, i), .Some(if seen { at } else { b.m.squads[j].at }))
+}
+/// The match is over and everything has been shown.
+fn Battle.done(b: Battle) -> bool { b.m.over && b.stage.still() }
+fn Battle.say(mut b: Battle, move line: str) { b.stage.say(line) }
+
+/// One frame: the others' moves, the player's clicks, and the picture. True when leaving.
+pub fn Battle.frame(mut b: Battle, book: rules.Book, mut line: Line, mut kit: Kit) -> bool needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+    if !b.recalled.is_empty() {
+        b.hear(book, mut line)
+        // The clock may have ended the turn.
+        if !b.my_turn() { b.recalled.clear() } else {
+            b.relive(book, mut kit)?
+            return false
+        }
+    }
+    // Nothing waits for one player among several, but the computer can.
+    let halted = kit.paused && !line.table.is_empty() && !line.table[0].has_guests()
+    let dt = if halted { 0.0 } else if kit.tick > 0.0 { kit.tick } else { std.f32.min(raylib.RL.GetFrameTime(), 0.1) }
+    let (lands, most) = (b.m.board.lands.len().to_f64(), LANDS_WHOLE * kit.art.fine)
+    b.gather_art(book, mut kit.art, b.m.squads.len() > MANY, lands > most, lands < most && kit.art.light.fits(b.m.board, b.quality(kit.settings.quality)))
+    b.hear(book, mut line)
+    // Nothing is told again behind the curtain.
+    let up = b.shroud < 1.0
+    if !b.reel.is_empty() { if up { b.unwind(book) } } else if !halted { b.computer(book, mut line) }
+    // The others' turns go a little quicker than one's own. A guest who is behind catches up, because the clock runs.
+    let late = !line.guest.is_empty() && line.guest[0].behind()
+    let hurry: f32 = if late && line.guest[0].next_is(b.me) { 4.0 } else if late { 2.5 } else if b.shows_others() && b.stage.scene.is_empty() { 1.6 } else { 1.0 }
+    b.stage.slowly = if b.reel.is_empty() { .Touching } else if b.reel[0].brief { .Always } else { .Never }
+    b.stage.play(b.m, book, b.eyes(), dt * if !b.reel.is_empty() { PACES[b.reel[0].pace] * if b.reel[0].brief { 0.8 } else { 1.0 } } else if kit.settings.speed == 1 { hurry * 2.2 } else { hurry })
+    if kit.settings.speed == 2 && b.reel.is_empty() { b.stage.skip(b.m, book, b.team()) }
+    b.light(dt)
+    for t in move std.mem.take(mut b.stage.tells) { b.tells.push((t, b.age)) }
+    b.keep_tells()
+    if up { b.announce() }
+    b.line_up()
+    if Lettering.sheet().awake && clicked() { b.wave_off() }
+    // Whoever does something else meanwhile sees it in the taskbar.
+    if std.mem.take(mut b.calling) && !raylib.RL.IsWindowFocused() { raylib.RL.glfwRequestWindowAttention(raylib.RL.glfwGetCurrentContext()) }
+    b.tip = ""
+    let c = b.camera(dt)
+    if Lettering.watched() { Lettering.see(SEE_BOARD, rect(c.x, c.y, c.tile, c.w), "") }
+    b.go_on_map(c)
+    b.look_inside(c, dt)
+    b.fade(kit.art, dt)
+    b.look_out()
+    b.look_ahead(c)
+    b.look_for_prey(b.seen_at(b.spot_under(c)))
+    b.keep_land(mut kit.art, c)
+    b.shed_light(mut kit.art, c, b.quality(kit.settings.quality))
+    b.slide_bars(b.seen_at(b.spot_under(c)), dt)
+    b.step_bowl(dt)
+    b.draw(book, kit.art, c)
+    b.age += dt
+    if kit.art.ready() || b.age > 20.0 { b.shroud -= dt * 2.5 }
+    if b.shroud > 0.0 { paint(rect(0.0, 0.0, c.w, c.h), glass(0x120f0d, b.shroud)) }
+    b.fade_marks(dt)
+    if Lettering.sheet().awake && key('Z') { b.regret = true }
+    if !b.my_turn() { b.regret = false }
+    let here = b.shroud < 1.0
+    b.notice()
+    if here && !b.point(c, mut line) && !line.busy() && !b.telling { b.controls(book, c, mut line) }
+    let _ = b.keep_clear(c)
+    b.grant(book, mut line)
+    if kit.settings.onward { b.move_on(book, line.busy()) }
+    b.end_spent(book, mut line)
+    b.pick_again(line.busy())
+    if b.keep_clear(c) { b.hush = b.stage.now + HUSH }
+    if here { return b.interface(book, c, mut line, mut kit) }
+    // Nothing that could be clicked lies on a board that isn't there. A slow computer needs a while for the pictures.
+    if b.telling || b.age > 0.6 { b.tell(Lettering.sheet(), std.f32.min(kit.art.first_came.to_f32() / std.num.max(kit.art.first, 1).to_f32(), 0.99)) }
+    std.mem.take(mut kit.parted) && !b.m.over && line.lost() is .None
+}
+
+/// Above this many squads, whole pictures of every unit could fill a small graphics card.
+const MANY: u64 = 40
+/// The same for the pictures of the land, on a screen 1080 pixels high: more lands than this on one map come at half their size,
+/// and only with fewer the ground comes in its finer pictures.
+const LANDS_WHOLE: f64 = 6.0
+
+/// Asks for the pictures of every squad the match has shown so far, at half their size if `half`, and of what stands on
+/// the land, at half its size if `low`. The ground comes in its finer pictures if `sharp`.
+fn Battle.gather_art(b: Battle, book: rules.Book, mut art: Art, half: bool, low: bool, sharp: bool) needs { raylib.RL, raylib.Pixels, std.sys.Fs, Workshop } {
+    art.want_grounds(b.m.board, sharp)
+    art.lay(b)
+    // The player's own squads come first, then what they start beside. Later a row in each frame is enough to notice what was built.
+    let board = b.m.board
+    let first = art.asked.is_empty()
+    if first { art.want(book, [(s.kind, b.side(s.owner)) for s in b.m.squads if s.owner == b.me], half) }
+    let home = board.starts[b.m.players[b.me].start].base.y
+    let rows: Vec<i32> = if first { [y for y in 0..board.h] } else { [(b.stage.now * 60.0).to_i32() % board.h] }
+    if first { rows.sort_by_key { y => (y - home).abs() } }
+    let things = b.things(art, rows)
+    if first {
+        // What stands there now. Its ruins and stumps can come while the match goes on.
+        for t in things { art.want_one(t.0, t.1, low) }
+        art.early = false
+        for t in things { for kind in company(t.1) { art.want_one(t.0, kind, low) } }
+    } else { for t in things { art.want_thing(t.0, t.1, low) } }
+    art.want(book, b.cast(), half)
+}
+
+/// Every unit whose picture is needed, with its colour: who lives, and who still stands or lies on the board. The match
+/// is ahead of the show.
+fn Battle.cast(b: Battle) -> Vec<(u64, u64)> {
+    let cast = [(s.kind, b.side(s.owner)) for s in b.m.squads if s.hp > 0]
+    for a in b.stage.actors { if a.clear > 0.0 && !a.fighters.is_empty() { cast.push((a.kind, b.side(a.owner))) } }
+    for d in b.stage.bodies { cast.push((d.kind, b.side(d.owner))) }
+    cast
+}
+
+/// Everything that stands in these rows, each with its land and its picture.
+fn Battle.things(b: Battle, art: Art, rows: Vec<i32>) -> Vec<(u64, u64)> {
+    let board = b.m.board
+    let things: Vec<(u64, u64)> = []
+    for y in rows {
+        for x in 0..board.w {
+            if b.stage.tiles[board.tile_index(x, y)].spores { things.push((0, SPORES)) }
+            if art.part(board.tile_index(x, y)) is .Some(p) { things.push((p.land, large(p.what, p.size))) } else if b.thing(x, y) is .Some(kind) { things.push((board.land_at(x, y), kind)) }
+            if b.stage.tiles[board.tile_index(x, y)].ground is .Crops {
+                things.push((art.crop_land(board, x, y), CROPS))
+                things.push((art.crop_land(board, x, y), CROPS_FRONT))
+            }
+            if b.stage.tiles[board.tile_index(x, y)].ground is .Trench { things.push((board.land_at(x, y), TRENCH_FRONT)) }
+        }
+    }
+    things
+}
+
+/// Tiles go dark and light up gently.
+fn Battle.light(mut b: Battle, dt: f32) {
+    let team = b.eyes()
+    for t in 0..b.fog.len() {
+        let x = t.to_i32() % b.m.board.w
+        let goal = if b.m.sees_tile(team, x, t.to_i32() / b.m.board.w) { 0.0 } else { 1.0 }
+        b.fog[t] += std.f32.clamp(goal - b.fog[t], -dt * 4.0, dt * 4.0)
+    }
+}
+
+/// Notices a new turn, once what came before it has been shown.
+/// A round has begun and its banner isn't up yet, or has only just come. The others wait, so that banner, bar and board tell the same.
+fn Battle.unsaid(b: Battle) -> bool { b.reel.is_empty() && !b.placing && !b.m.over && (b.told_round != b.m.round || b.banner_up() && b.stage.now - b.banner < SAID) }
+
+/// Seconds the others wait for the banner of a round. They begin while it goes, or the board would stand still.
+const SAID: f32 = 0.9
+
+fn Battle.announce(mut b: Battle) {
+    if b.placing || b.m.over || !b.stage.still() || b.announced == .Some(b.m.goes) { return }
+    b.go_back()
+    if b.homing { return }
+    b.announced = .Some(b.m.goes)
+    b.opening = b.m.round != b.told_round
+    b.told_round = b.m.round
+    b.herald = b.m.turn
+    b.fresh = !b.m.squads.any({ q => q.hp > 0 && q.acted() })
+    b.ending = false
+    b.moved = .None
+    b.earlier = .None
+    // What couldn't be done in the last go may be possible now.
+    b.denied = .None
+    // The clock can end a turn in the middle of a choice. Whoever is picked stays so, to look at.
+    if !b.ours() {
+        b.swearing = false
+        b.aim = .Squads
+    }
+    // The turns of the others show in the bar. A banner for each would hide what they do.
+    if b.ours() || b.opening {
+        b.banner = b.stage.now
+        b.waved_off = false
+    }
+    if b.opening && b.falling(b.m.players[b.me].start) is .Some(left) {
+        b.say(base_warning(left, b.m.goal))
+        b.besieged = true
+        b.stage.noises.push(Noise { name: "base-attacked", x: b.x })
+    }
+    if b.ours() || b.opening { b.stage.noises.push(Noise { name: if b.ours() { "turn-ours" } else { "turn-theirs" }, x: b.x }) }
+    b.calling = b.my_turn()
+}
+
+/// Before a go is announced the view goes back to where the player had it, once, and the go waits for that. It stays if
+/// the player is in the middle of something, or a click would land on another tile.
+fn Battle.go_back(mut b: Battle) {
+    if b.returned == .Some(b.m.goes) { return }
+    b.returned = .Some(b.m.goes)
+    let new_round = b.m.round != b.told_round && b.m.round > 1
+    let was = if b.ours() { std.mem.take(mut b.was_at) } else { Option<(f32, f32)>.None }
+    if b.plans() || b.grabbed || b.steering { return }
+    if was is .Some(p) {
+        if (p.0 - b.x).abs() + (p.1 - b.y).abs() <= 0.5 { return }
+        b.glide = was
+    } else if new_round && b.was_at is .None {
+        b.look_home()
+        b.come_back()
+    }
+    if b.glide is .None || !b.reel.is_empty() { return }
+    b.homing = true
+    b.hush = b.stage.now + HUSH
+}
+
+/// Hands the match's events to the stage. True if the player could see any of them.
+fn Battle.show(mut b: Battle, book: rules.Book) -> bool {
+    let way = std.mem.take(mut b.way)
+    let team = b.eyes()
+    b.danger = []
+    b.alarmed = false
+    b.foreseen = .None
+    b.take_stock()
+    b.count_wounds()
+    let now: Option<rules.Match> = if b.reel.is_empty() { .Some(b.m.clone()) } else { .None }
+    let seen = b.stage.absorb(mut b.m, book, team, way)
+    b.undo = b.m.takes_back(b.me) is .Some(_)
+    if now is .Some(m) { b.recap.note(m, b.me, b.placing, seen) }
+    b.look_again()
+    seen
+}
+
+/// Adds up what the others do to each of the player's squads between two goes of the player's. What happens in their own
+/// they see, and with its end the old numbers go.
+fn Battle.count_wounds(mut b: Battle) {
+    let open = b.my_turn()
+    if b.had_turn && (!open || b.m.goes != b.tended) { b.wounds.clear() }
+    while b.wounds.len() < b.m.squads.len() { b.wounds.push(0) }
+    for e in b.m.events {
+        if e is .Hit { squad, damage, .. } && !b.had_turn && b.m.squads[squad].owner == b.me { b.wounds[squad] += damage }
+        if e is .Rose { squad, .. } { b.wounds[squad] = 0 }
+    }
+    b.had_turn = open
+    if open { b.tended = b.m.goes }
+}
+
+/// The others play while this player looks at a squad. What the picked squad can reach and hit is worked out again, so a
+/// click on an enemy who has just arrived attacks them, and the board doesn't offer a way that is closed now.
+fn Battle.look_again(mut b: Battle) {
+    let i = b.picked ?? return
+    if b.reach is .None || !b.reel.is_empty() { return }
+    if b.m.squads[i].hp == 0 || b.m.squads[i].done { return b.drop_choice() }
+    b.known = b.m.known_to(b.team())
+    let r = b.m.reach(i, b.known)
+    if b.to is .Some(s) && (r.cost[b.m.board.cell(s)] < 0 || !b.m.can_stop(i, b.known, s)) {
+        b.to = .None
+        b.trail = []
+        b.drawing = false
+    }
+    b.reach = .Some(r)
+    b.find_targets(i)
+}
+
+/// Takes in what arrived from the other players.
+fn Battle.hear(mut b: Battle, book: rules.Book, mut line: Line) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    // Nobody's time runs before they can see the board.
+    let here = b.shroud < 1.0
+    for t in mut line.table {
+        if here { t.sees() }
+        // Alone it also waits while the player reads the sheet, and while the others' deeds are shown.
+        if !here || b.telling || b.reel.is_empty() && b.shows_others() && !b.stage.still() || b.homing { t.hold(now) }
+    }
+    if here { for g in mut line.guest { g.sees() } }
+    b.stage.away = [gone.player for gone in line.away()]
+    for t in mut line.table {
+        let orders = t.pump(book, now)
+        for o in orders {
+            if t.obey(mut b.m, o.0, o.1) { let _ = b.show(book) }
+        }
+        t.catch_up(b.m)
+        for k in std.mem.take(mut t.marks) { b.take_mark(k) }
+        if t.phase is .Playing { b.begin() }
+    }
+    for g in mut line.guest {
+        g.pump(now)
+        if b.stage.ready() && !b.unsaid() && g.next_view() is .Some(v) {
+            b.m.show(v) catch { rules.Illegal { why } => g.ended = .Some(why) }
+            let _ = b.show(book)
+        }
+        if g.refusal is .Some(why) { b.turned_down(why) }
+        g.refusal = .None
+        for k in std.mem.take(mut g.marks) { b.take_mark(k) }
+        if g.playing { b.begin() }
+        if b.verdict.is_empty() && g.record is .Some(_) {
+            b.verdict = if g.judge(book) is .Some(why) { "This match doesn't count: $why." } else { "Checked: the host played fair." }
+        }
+    }
+}
+
+/// Everyone is ready, or the time for placing is up. The story has had its turn.
+fn Battle.begin(mut b: Battle) {
+    if b.placing && b.scouted() { b.say("Your scout's report shows you the whole map in this round") }
+    if b.placing {
+        b.telling = false
+        b.placing = false
+        b.take_stock()
+    }
+}
+
+/// Whether a scout's report shows the player's team the whole map now. It looks like a hole in the fog to whoever forgot
+/// that they have one: Random buys it too.
+fn Battle.scouted(b: Battle) -> bool { b.m.round == 1 && b.m.players.any({ p => p.team == b.team() && p.playing && p.extras & rules.EXTRA_SCOUT != 0 }) }
+
+/// Gives an order, or asks the host to.
+fn Battle.give(mut b: Battle, book: rules.Book, mut line: Line, order: rules.Order) {
+    b.wave_off()
+    b.asked = b.place_of(order)
+    b.earlier = b.moved
+    b.way = b.way_to(order)
+    b.drop_choice()
+    b.ending = false
+    b.moved = if order is .Act { squad, .. } { .Some(squad) } else { .None }
+    b.had_turn = b.my_turn()
+    if order is .Act { squad, .. } && squad < b.wounds.len() { b.wounds[squad] = 0 }
+    if order is .EndTurn { b.onward = b.m.chosen }
+    for g in mut line.guest { return g.order(order) }
+    let done = line.alone() && try { b.m.follow(order)?; true } catch { rules.Illegal { .. } => false }
+    let said: Option<str> = .None
+    for t in mut line.table {
+        done = t.obey(mut b.m, b.me, order)
+        said = std.mem.take(mut t.refusal)
+    }
+    if !done {
+        // The table says why. Without one the rules know.
+        let copy = b.m.clone()
+        let why = if said is .Some(w) { w.clone() } else { try { copy.follow_from(b.me, order)?; "you can't do that now" } catch { rules.Illegal { why } => why } }
+        b.turned_down(why)
+    }
+    let _ = b.show(book)
+}
+
+/// The tile the player clicked for an order, if it is about one.
+fn Battle.place_of(b: Battle, order: rules.Order) -> Option<rules.Spot> {
+    match order {
+        .Act { target: .Some(.Squad(i)), .. } => .Some(b.m.squads[i].at)
+        .Act { target: .Some(.Tile(s)), .. } | .Act { target: .Some(.Skill(s)), .. } => .Some(s)
+        .Act { to, .. } | .Place { to, .. } => .Some(to)
+        _ => .None
+    }
+}
+
+/// The last order counted for nothing.
+fn Battle.turned_down(mut b: Battle, why: str) {
+    b.moved = b.earlier
+    b.deny("Not allowed: $why", b.asked)
+}
+
+/// Says why something can't be done, where the player is looking, and only there.
+fn Battle.deny(mut b: Battle, why: str, at: Option<rules.Spot>) {
+    b.stage.noises.push(Noise { name: "ui-error", x: b.x })
+    b.denied = .Some((why.clone(), at, b.stage.now))
+}
+
+/// Seconds the reason stays.
+const DENY_TIME: f32 = 3.0
+
+fn Battle.draw_denied(mut b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let .Some(d) = b.denied.clone() else { return }
+    if b.telling || b.m.over || b.stage.now - d.2 > DENY_TIME || b.answered(d.0) { return b.denied = .None }
+    let room = Lettering.sheet()
+    let (x, y) = mouse()
+    if d.1 is .Some(s) {
+        let r = c.spot(s)
+        x = ((r.x + r.width / 2.0) / room.scale).to_i32()
+        y = (r.y / room.scale).to_i32()
+    }
+    let half = std.num.min(width(d.0, 20), 540) / 2 + 24
+    let _ = words_plate(d.0, std.num.clamp(x, half, room.w - half), std.num.clamp(y - 44, b.band + TOP + 8, room.h - 60), 540, 20, BAD, true)
+}
+
+/// The tiles an order walks over, first to last.
+fn Battle.way_to(b: Battle, order: rules.Order) -> Vec<rules.Spot> {
+    if order is .Act { way, .. } && way != 0 { return b.trail.slice(1, b.trail.len()) }
+    if order is .Act { to, .. } && b.reach is .Some(r) && r.cost[b.m.board.cell(to)] >= 0 {
+        let way = [b.m.board.spot(cell) for cell in r.path(b.m.board.cell(to))]
+        way.reverse()
+        return way
+    }
+    []
+}
+
+/// Lets the computer move. It thinks on another thread, with its own copy of the match.
+fn Battle.computer(mut b: Battle, book: rules.Book, mut line: Line) needs { Workshop } {
+    if b.band == 0 && !b.placing && b.m.turn != b.me && !line.is_person(b.m.turn) { b.think(book, mut line) }
+}
+
+/// The longest a computer player thinks in one turn, in nanoseconds, and how much longer for each point it has left.
+const THINKS: u64 = 750_000_000
+const THINKS_MORE: u64 = 750_000
+
+/// The computer's next move, whoever's turn it is.
+fn Battle.think(mut b: Battle, book: rules.Book, mut line: Line) needs { Workshop } {
+    let p = b.m.turn
+    if b.m.over || !b.stage.ready() || b.unsaid() { return }
+    if !b.thinking {
+        b.thinking = true
+        if b.pondered != .Some((b.m.round, p)) {
+            b.pondered = .Some((b.m.round, p))
+            b.patience = THINKS + THINKS_MORE * b.m.army_left(p).to_u64()
+        }
+        return Workshop.think(Thought { m: b.m.clone(), bot: b.bots[p].clone(), battle: b.number, after: b.m.orders.len(), left: b.patience })
+    }
+    let .Some(t) = Workshop.thought() else { return }
+    // The answer to a match that was left.
+    if t.battle != b.number { return }
+    b.thinking = false
+    b.patience = t.left
+    // Someone left the match in the meantime, so it has to think again.
+    if t.after != b.m.orders.len() { return }
+    if t.wrong is .Some(why) {
+        // Its mistake must not cost everyone the match.
+        b.say("${b.names[p]} lost its way and lets a squad stay: $why")
+        b.m.end_turn()
+    } else {
+        b.m = t.m
+        b.bots[p] = t.bot
+    }
+    for t in mut line.table {
+        t.publish(b.m)
+        t.save_bot(p, b.bots[p])
+    }
+    let _ = b.show(book)
+}
+
+// ---- The camera ----
+
+/// Tiles from top to bottom in the view a match starts with. Close enough to see who fights, and wide enough for a move.
+const ROWS_NEAR: f32 = 8.5
+/// Units the bar at the top takes, how wide the squad panel is, and how wide the orders at the bottom right are.
+const TOP: i32 = 40
+const PANEL_W: i32 = 320
+const ORDERS_W: i32 = 320
+/// Units at the bottom that the orders or the small map can cover, and how many tiles past the map's edge the view can go.
+const FOOT: i32 = 264
+const AIR: f32 = 2.0
+
+/// Moves the view with the wheel, a drag, the keys or the edge of a full screen, and after the action.
+fn Battle.camera(mut b: Battle, dt: f32) -> Camera needs { raylib.RL, Lettering } {
+    let sheet = Lettering.sheet()
+    let w = sheet.w.to_f32() * sheet.scale
+    let band = (b.band + TOP).to_f32() * sheet.scale
+    let h = sheet.h.to_f32() * sheet.scale - band
+    let (bw, bh) = (b.m.board.w.to_f32(), b.m.board.h.to_f32())
+    // A little air above, because fighters stand up from their tiles.
+    let fit = std.f32.min(w / (bw + 0.4), h / (bh + 0.9))
+    let most = std.f32.max(190.0 * sheet.scale / fit, 1.5)
+    let near = std.f32.max(h / ROWS_NEAR / fit, 1.0)
+    let was = b.zoom
+    if b.zoom == 0.0 {
+        b.zoom = near
+        b.go_home()
+        // Who watches a match again wants to see its first deed and not an idle camp.
+        if b.first_deed() is .Some(at) { b.glide = .Some(home(at)) }
+    }
+    let tile = fit * b.zoom
+    if sheet.awake {
+        let p = raylib.RL.GetMousePosition()
+        let over = p.x < w && p.x >= 0.0
+        let wheel = raylib.RL.GetMouseWheelMove()
+        if wheel != 0.0 && over {
+            let zoom = std.f32.clamp(b.zoom * std.f32.pow(1.16, std.f32.clamp(wheel, -3.0, 3.0)), 1.0, most)
+            // Keep the place under the mouse where it is.
+            let grow = 1.0 / tile - 1.0 / (fit * zoom)
+            b.x += (p.x - w / 2.0) * grow
+            b.y += (p.y - band - h / 2.0) * grow
+            b.zoom = zoom
+            b.glide = .None
+            b.steer()
+        }
+        if raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_RIGHT) || raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_MIDDLE) {
+            let d = raylib.RL.GetMouseDelta()
+            b.push(-d.x / tile, -d.y / tile)
+            b.dragged += d.x.abs() + d.y.abs()
+        }
+        // A trackpad has no other way to drag.
+        if !raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT) {
+            b.grabbed = false
+            if std.mem.take(mut b.missed) is .Some(s) && b.pulled < 6.0 && b.picked is .Some(i) { b.deny(b.why_no_way(i, s), .Some(s)) }
+        }
+        if b.grabbed {
+            let d = raylib.RL.GetMouseDelta()
+            b.pulled += d.x.abs() + d.y.abs()
+            b.push(-d.x / tile, -d.y / tile)
+        }
+        let step = 1.1 * dt * w / tile
+        if held(raylib.KEY_LEFT, 'A') { b.push(-step, 0.0) }
+        if held(raylib.KEY_RIGHT, 'D') { b.push(step, 0.0) }
+        if held(raylib.KEY_UP, 'W') { b.push(0.0, -step) }
+        if held(raylib.KEY_DOWN, 'S') { b.push(0.0, step) }
+        if covers_screen() && raylib.RL.IsWindowFocused() {
+            let (sw, sh) = (raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+            if p.x <= 1.0 { b.push(-step, 0.0) }
+            if p.x >= sw - 2.0 { b.push(step, 0.0) }
+            if p.y <= 1.0 { b.push(0.0, -step) }
+            if p.y >= sh - 2.0 { b.push(0.0, step) }
+        }
+        if raylib.RL.IsKeyPressed(raylib.KEY_HOME) {
+            b.steer()
+            b.zoom = if b.zoom > 1.05 { 1.0 } else { near }
+        }
+    }
+    let size = fit * std.f32.clamp(b.zoom, 1.0, most)
+    b.zoom = size / fit
+    b.half = (w / size / 2.0, h / size / 2.0)
+    b.follow(dt)
+    // A map that fits is centred when the view grows. It can still be moved off what covers it.
+    if b.zoom != was {
+        let (x, y) = b.glide ?? (b.x, b.y)
+        if bw <= w / size { x = bw / 2.0 }
+        if bh <= h / size { y = bh / 2.0 }
+        if b.glide is .Some(_) { b.glide = .Some((x, y)) } else {
+            b.x = x
+            b.y = y
+        }
+    }
+    // Far enough past the edge that no tile has to stay under the signs, the orders or the small map.
+    // As far as the orders and the small map are wide, a squad at the side can be moved out from under them.
+    let end = std.f32.min(AIR, h / size / 4.0)
+    let side = std.f32.max(std.f32.min(AIR, w / size / 4.0), std.f32.min((ORDERS_W + 36).to_f32() * sheet.scale / size, w / size / 3.0))
+    let above = std.f32.max(end, b.eaves.to_f32() * sheet.scale / size)
+    let below = std.f32.max(end, FOOT.to_f32() * sheet.scale / size)
+    if b.glide is .Some(to) {
+        let (x, y) = to
+        // The place a lesson means stays in view.
+        if b.hint is .Place(s) {
+            x = keep_near(x, s.x.to_f32() + 0.5, w / size / 2.0 - 0.7)
+            y = keep_near(y, s.y.to_f32() + 0.5, h / size / 2.0 - 0.7)
+        }
+        // As far as the view can go, or it would never arrive.
+        // Only the player goes farther to the side than a little.
+        let air = std.f32.min(AIR, w / size / 4.0)
+        x = inside(x, bw, w / size, air, air)
+        y = inside(y + 0.25, bh + 0.5, h / size, above, below) - 0.25
+        // The player waits while it goes back.
+        let pace: f32 = if b.homing { 9.0 } else { 5.0 }
+        b.x = mix(b.x, x, dt * pace)
+        b.y = mix(b.y, y, dt * pace)
+        if (b.x - x).abs() + (b.y - y).abs() < 0.1 { b.glide = .None }
+    }
+    b.x = inside(b.x, bw, w / size, side, side)
+    b.y = inside(b.y + 0.25, bh + 0.5, h / size, above, below) - 0.25
+    let quake = b.stage.shake * b.stage.shake * 0.12 * size
+    let left = w / 2.0 - b.x * size + quake * std.f32.sin(b.stage.now * 71.0)
+    let top = h / 2.0 - b.y * size + quake * std.f32.sin(b.stage.now * 57.0)
+    Camera { x: left, y: top + band, tile: size, w, h: h + band }
+}
+
+/// Whether a place is in the view and not at its very edge.
+fn Battle.on_screen(b: Battle, x: f32, y: f32) -> bool { (x - b.x).abs() <= b.half.0 - 0.5 && (y - b.y).abs() <= b.half.1 - 0.5 }
+
+/// Goes after what happens outside the view. While the player still has squads to play this round, only their own deeds move it, or a click
+/// would land on another tile. A fight of others leaves a mark instead, unless it hurts the player's squads and they plan nothing.
+fn Battle.follow(mut b: Battle, dt: f32) {
+    if b.glide is .None { b.homing = false }
+    for k in mut b.calls { k.2 -= dt }
+    b.calls = [k for k in b.calls if k.2 > 0.0 && !b.on_screen(k.0, k.1)]
+    let .Some((x, y)) = std.mem.take(mut b.stage.focus) else { return }
+    let busy = b.my_turn() || b.placing && !b.readied || b.reel.is_empty() && b.m.has_go(b.me)
+    // Whoever has clicked it away doesn't want to be taken there either.
+    let touched = !b.stage.scene.is_empty() && !b.stage.still() && !b.placing && !b.plans()
+    // For whoever only watches a little sooner, but never under the mouse of somebody who gives orders. The words about a
+    // blow are at the top, so it must not be there.
+    let top = if touched { 2.5f32 } else { 1.5 }
+    if b.on_screen(x, y) && (busy && !touched || (x - b.x).abs() <= b.half.0 - 1.5 && b.y - y <= b.half.1 - top && y - b.y <= b.half.1 - 1.5) { return }
+    // A squad of the player's that strikes back does so in somebody else's go.
+    let own = b.stage.mover == .Some(b.me) && b.stage.scene.is_empty()
+    if !busy || own || touched {
+        // The player gets their own view back when it is their turn.
+        if b.reel.is_empty() && !b.placing && !own {
+            if b.was_at is .None { b.was_at = .Some(b.glide ?? (b.x, b.y)) }
+            // The blow waits until the view is there.
+            if touched && b.stage.led { b.stage.busy += 0.35 }
+        }
+        return b.glide = .Some((x, y))
+    }
+    if !b.stage.fight { return }
+    // Blows at one place are one fight.
+    b.calls.retain { k => (k.0 - x).abs() + (k.1 - y).abs() > 3.0 }
+    b.calls.push((x, y, CALL_TIME))
+}
+
+/// Whether the player is in the middle of something the view must not take away. That it is their turn says nothing: the
+/// match is there already while the last go before theirs is still shown.
+fn Battle.plans(b: Battle) -> bool { b.to is .Some(_) || b.drawing || b.swearing || b.aim != Aiming.Squads || b.age - b.steered < 2.0 }
+
+/// The player has moved the view, so it stays where they put it.
+fn Battle.steer(mut b: Battle) {
+    b.was_at = .None
+    b.homing = false
+    b.steered = b.age
+}
+
+/// Seconds a mark for a fight outside the view stays.
+const CALL_TIME: f32 = 12.0
+
+/// The marks for fights outside the view, at its edge. A click goes there.
+fn Battle.draw_calls(mut b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    if b.telling || b.m.over { return b.calls.clear() }
+    let scale = Lettering.sheet().scale
+    let (mx, my) = (c.w / 2.0, (c.h + (b.band + TOP).to_f32() * scale) / 2.0)
+    let goes: Option<(f32, f32)> = .None
+    let news = b.news_place(Lettering.sheet(), c)
+    let deed: Option<raylib.Rectangle> = if b.decree_place(Lettering.sheet().w) is .Some(a) { .Some(place(a)) } else { .None }
+    for k in b.calls {
+        let p = c.at(k.0, k.1)
+        let (dx, dy) = (p.x - mx, p.y - my)
+        let far = std.f32.min((mx - 26.0 * scale) / std.f32.max(dx.abs(), 1.0), (c.h - my - 26.0 * scale) / std.f32.max(dy.abs(), 1.0))
+        // Towards the middle until nothing of the interface is under it.
+        let at = Area { x: 0, y: 0, w: 40, h: 40 }
+        for n in 0..16 {
+            let t = far * (1.0 - n.to_f32() * 0.05)
+            at = Area { x: ((mx + dx * t) / scale).to_i32() - 20, y: ((my + dy * t) / scale).to_i32() - 20, ..at }
+            let r = place(at)
+            if !b.covered.any({ o => shared(o, r) > 0.0 }) && (b.small_map(c) is .None || b.small_map(c) is .Some(o) && shared(o, r) == 0.0) && (news is .None || news is .Some(o) && shared(o, r) == 0.0) && (b.told is .None || b.told is .Some(o) && shared(o, r) == 0.0) && (deed is .None || deed is .Some(o) && shared(o, r) == 0.0) { break }
+        }
+        b.claim(at)
+        let (ux, uy) = mouse()
+        if at.has(ux, uy) { b.tip = "Something happens there\nClick to look at it." }
+        if icon_button(at, I_SWORDS, "", false, true) { goes = .Some((k.0, k.1)) }
+        outline(at, 2, glass(GOLD, b.pulse()))
+    }
+    if goes is .Some(_) {
+        b.steer()
+        b.glide = goes
+    }
+}
+
+/// At the start of a round the view stays, unless none of the player's squads is in it. Then it goes to the nearest.
+fn Battle.look_home(mut b: Battle) {
+    let best: Option<(f32, f32)> = .None
+    for q in b.m.squads {
+        if q.owner != b.me || q.hp <= 0 { continue }
+        let (x, y) = home(q.at)
+        if b.on_screen(x, y) { return }
+        if best is .None || best is .Some(p) && (x - b.x).abs() + (y - b.y).abs() < (p.0 - b.x).abs() + (p.1 - b.y).abs() { best = .Some((x, y)) }
+    }
+    if best is .Some(_) { b.glide = best }
+}
+
+/// The view goes to the middle of the player's squads, as the match begins.
+fn Battle.go_home(mut b: Battle) {
+    let (x, y, n): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for q in b.m.squads {
+        if q.owner != b.me || q.hp <= 0 { continue }
+        x += q.at.x.to_f32() + 0.5
+        y += q.at.y.to_f32() + 0.5
+        n += 1.0
+    }
+    if n > 0.0 { b.glide = .Some((x / n, y / n)) }
+}
+
+fn held(arrow: i32, letter: u8) -> bool needs { raylib.RL } { raylib.RL.IsKeyDown(arrow) || raylib.RL.IsKeyDown(letter.to_i32()) }
+
+fn Battle.push(mut b: Battle, dx: f32, dy: f32) {
+    b.x += dx
+    b.y += dy
+    b.glide = .None
+    if dx != 0.0 || dy != 0.0 { b.steer() }
+}
+
+/// Keeps the view from sliding farther off the board than `before` it and `after` it. A board with that much room around it stays in the middle.
+fn inside(middle: f32, board: f32, view: f32, before: f32, after: f32) -> f32 {
+    let half = board / 2.0
+    std.f32.min(std.f32.max(middle, std.f32.min(half, view / 2.0 - before)), std.f32.max(half, board - view / 2.0 + after))
+}
+
+test "the view goes only a little past the edge of the map, and a small map is centred" {
+    // Either end of a big one, and no farther.
+    assert inside(-50.0, 30.0, 10.0, 2.0, 3.0) == 3.0 && inside(90.0, 30.0, 10.0, 2.0, 3.0) == 28.0 && inside(12.0, 30.0, 10.0, 2.0, 3.0) == 12.0
+    for middle in [-50.0f32, 5.0, 90.0] { assert inside(middle, 10.0, 30.0, 2.0, 3.0) == 5.0 }
+    // One that just fits can still be moved out from under the orders.
+    assert inside(90.0, 10.0, 11.0, 2.0, 3.0) == 7.5 && inside(5.0, 10.0, 11.0, 2.0, 3.0) == 5.0
+}
+
+/// The middle of a view that still shows `place`, no farther from it than `room`.
+fn keep_near(middle: f32, place: f32, room: f32) -> f32 { std.f32.min(std.f32.max(middle, place - room), place + room) }
+
+fn Battle.draw(b: Battle, book: rules.Book, art: Art, c: Camera) needs { raylib.RL, Lettering } {
+    b.draw_ground(art, c)
+    b.draw_fog(art, c)
+    b.draw_edge(c)
+    b.draw_wave_edge(c)
+    b.draw_marks(c, false)
+    b.draw_doorsteps(c)
+    b.draw_squads(book, art, c)
+    b.draw_stairs(c)
+    b.draw_air(art, c)
+    // Over the numbers, or neither can be read.
+    b.draw_names(book, c)
+    b.draw_omens(c)
+}
+
+/// The tile under the mouse.
+fn Battle.tile_under(b: Battle, c: Camera) -> Option<(i32, i32)> needs { raylib.RL, Lettering } {
+    if !Lettering.sheet().awake { return .None }
+    let p = raylib.RL.GetMousePosition()
+    if b.steering || b.wheel is .Some(_) || b.small_map(c) is .Some(r) && holds(r, p.x, p.y) { return .None }
+    if p.x >= c.w || p.x < 0.0 || p.y < 0.0 || p.x < c.x || p.y < c.y || p.y < (b.band + TOP).to_f32() * Lettering.sheet().scale { return .None }
+    b.tile_at(c, p.x, p.y)
+}
+
+/// The tile at a point of the window, unless a plate of the interface lies there.
+fn Battle.tile_at(b: Battle, c: Camera, px: f32, py: f32) -> Option<(i32, i32)> {
+    if b.covered.any({ r => holds(r, px, py) }) { return .None }
+    let (x, y) = (((px - c.x) / c.tile).to_i32(), ((py - c.y) / c.tile).to_i32())
+    if b.m.board.has(x, y) { .Some((x, y)) } else { .None }
+}
+
+/// The place under the mouse, on the floor that is shown.
+fn Battle.spot_under(b: Battle, c: Camera) -> Option<rules.Spot> needs { raylib.RL, Lettering } {
+    if b.tab_under(c) is .Some(_) { return .None }
+    let (x, y) = b.tile_under(c)?
+    .Some(rules.Spot { x, y, floor: b.storey(x, y) })
+}
+
+/// The squad there that the player knows about.
+fn Battle.seen_at(b: Battle, s: Option<rules.Spot>) -> Option<u64> {
+    let j = b.m.squad_at(s?)?
+    if b.m.sees(b.eyes(), j) { .Some(j) } else { .None }
+}
+
+// ---- The player ----
+
+fn Battle.drop_choice(mut b: Battle) {
+    b.picked = .None
+    b.onward = .None
+    b.reach = .None
+    b.to = .None
+    b.trail = []
+    b.drawing = false
+    b.aim = .Squads
+    b.targets = []
+    b.in_range = []
+    b.swearing = false
+}
+
+fn Battle.pick(mut b: Battle, book: rules.Book, i: u64) {
+    b.take_up(i)
+    b.stage.noises.push(Noise { name: "select-squad", x: b.stage.actors[i].x })
+    b.stage.roar(book.units[b.m.squads[i].kind], i)
+}
+
+fn Battle.take_up(mut b: Battle, i: u64) {
+    b.drop_choice()
+    b.wave_off()
+    b.ending = false
+    b.picked = .Some(i)
+    // While the others play one can look what a squad could do, too.
+    if b.reel.is_empty() && !b.placing && !b.m.over && b.m.squads[i].owner == b.me && b.m.squads[i].hp > 0 && !b.m.squads[i].done {
+        b.known = b.m.known_to(b.team())
+        b.reach = .Some(b.m.reach(i, b.known))
+        b.find_targets(i)
+    }
+}
+
+/// The way the picked squad would take to `end`, from where it stands.
+fn Battle.planned(b: Battle, i: u64, end: rules.Spot) -> Vec<rules.Spot> {
+    let n = b.trail.len()
+    if n > 1 && (b.drawing || b.trail[n - 1] == end) { return b.trail.clone() }
+    let .Some(r) = b.reach else { return [] }
+    if r.cost[b.m.board.cell(end)] < 0 { return [] }
+    let way = [b.m.board.spot(c) for c in r.path(b.m.board.cell(end))]
+    way.push(b.m.squads[i].at)
+    way.reverse()
+    way
+}
+
+/// Finds out about the way that is planned, or that would lead to the tile under the mouse.
+fn Battle.look_ahead(mut b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let way: Vec<rules.Spot> = []
+    if b.picked is .Some(i) && b.reach is .Some(_) && !b.placing && b.calm() && !(b.aim is .Skill) {
+        let under = b.spot_under(c)
+        // A structure that a click would attack is no place to walk to.
+        if b.aim is .Walls && under is .Some(s) && (b.target_at(i, s) is .Some(_) || b.approach(under) is .Some(_)) { under = .None }
+        if b.drawing { way = b.trail.clone() } else if b.to is .Some(s) { way = b.planned(i, s) } else if under is .Some(s) && b.can_go(i, s) { way = b.planned(i, s) }
+    }
+    if way == b.shown_way { return }
+    b.shown_way = way
+    if b.picked is .Some(i) && b.shown_way.len() > 1 { b.prospect = b.m.prospect(i, b.shown_way.slice(1, b.shown_way.len()), b.known) }
+}
+
+/// Draws the way of the picked squad while the button is down: on to the next tile, or back over the last ones.
+fn Battle.draw_on(mut b: Battle, under: Option<rules.Spot>) needs { raylib.RL } {
+    let i = b.picked ?? return
+    if under is .Some(s) && s != b.trail[b.trail.len() - 1] {
+        if b.trail.find_index({ t => t == s }) is .Some(n) { b.trail.truncate(n + 1) } else {
+            // A quick hand skips tiles.
+            for _ in 0..12u64 {
+                let last = b.trail[b.trail.len() - 1]
+                if last.floor != s.floor && last.steps_to(s) > 0 || last == s { break }
+                let (dx, dy) = (s.x - last.x, s.y - last.y)
+                let straight = if dx.abs() >= dy.abs() { rules.Spot { x: last.x + rules.sign(dx), ..last } } else { rules.Spot { y: last.y + rules.sign(dy), ..last } }
+                // Across the corner where the hand goes that way, and straight on where a corner is shut.
+                let tries: Vec<rules.Spot> = if last.floor != s.floor { [rules.Spot { floor: last.floor + if s.floor > last.floor { 1 } else { -1 }, ..last }] } else if dx != 0 && dy != 0 { [rules.Spot { x: last.x + rules.sign(dx), y: last.y + rules.sign(dy), ..last }, straight] } else { [straight] }
+                let went = false
+                for next in tries {
+                    if went || b.trail.contains(next) { continue }
+                    b.trail.push(next)
+                    if b.m.trace(i, rules.way_of(b.trail), b.known) is .None { b.trail.truncate(b.trail.len() - 1) } else { went = true }
+                }
+                if !went { break }
+            }
+        }
+    }
+    if raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_LEFT) { return }
+    b.drawing = false
+    // Friends may be passed, but not stood on.
+    while b.trail.len() > 1 && !b.m.can_stop(i, b.known, b.trail[b.trail.len() - 1]) { b.trail.truncate(b.trail.len() - 1) }
+    b.to = if b.trail.len() > 1 { .Some(b.trail[b.trail.len() - 1]) } else { .None }
+    b.find_targets(i)
+}
+
+/// The way the player drew to `to`, as orders have it, or 0.
+fn Battle.drawn_to(b: Battle, to: rules.Spot) -> u64 {
+    let n = b.trail.len()
+    if n > 1 && b.trail[n - 1] == to { rules.way_of(b.trail) } else { 0 }
+}
+
+/// Where the picked squad would attack from.
+fn Battle.stand(b: Battle, i: u64) -> rules.Spot { b.to ?? b.m.squads[i].at }
+
+fn Battle.can_go(b: Battle, i: u64, s: rules.Spot) -> bool {
+    b.reach is .Some(r) && r.cost[b.m.board.cell(s)] >= 0 && b.m.can_stop(i, b.known, s)
+}
+
+/// Why the picked squad can't go to `s`.
+fn Battle.why_no_way(b: Battle, i: u64, s: rules.Spot) -> str {
+    if b.m.steps_left(i, b.known) == 0 { return "No moves left" }
+    if !b.m.can_stop(i, b.known, s) { return "Can't stand there" }
+    "Too far"
+}
+
+/// The squad, wall or place at `s` that the picked squad can aim at now.
+fn Battle.target_at(b: Battle, i: u64, s: rules.Spot) -> Option<rules.Target> {
+    if b.reach is .None { return .None }
+    let t: rules.Target = match b.aim {
+        .Skill => .Skill(if b.breathes(i) { b.m.breath_at(b.stand(i), s)? } else { s })
+        .Walls => .Tile(rules.Spot { floor: 0, ..s })
+        .Squads => .Squad(b.m.squad_at(s) ?? return .None)
+    }
+    if b.m.can_attack(i, b.stand(i), t, b.known) { .Some(t) } else { .None }
+}
+
+/// An enemy in range that the picked squad has no clear shot at: where it is, and the first tile in the way. For
+/// someone on another floor of the same house that is their own.
+fn Battle.stopped(b: Battle, under: Option<rules.Spot>) -> Option<(rules.Spot, rules.Spot)> {
+    let i = b.picked?
+    let j = b.seen_at(under)?
+    if b.placing || b.reach is .None || b.aim != Aiming.Squads || b.m.team_of(j) == b.team() { return .None }
+    let u = b.m.stats[b.m.squads[i].kind]
+    let class = b.m.stats[b.m.squads[j].kind].class
+    let (from, to) = (b.stand(i), b.m.squads[j].at)
+    let d = from.steps_to(to)
+    if u.far == 1 || u.attack == rules.SIEGE || d < u.near || d > u.far + if b.m.board.eye(from, u.gait == rules.FLY) > 0 { 1 } else { 0 } || b.m.free_way(u, from, to, class) { return .None }
+    .Some((to, b.m.in_the_way(u, from, to, class) ?? to))
+}
+
+/// Why the picked squad can't attack an enemy in sight from where it would stand, in a few words.
+fn Battle.why_not(b: Battle, i: u64, j: u64) -> str {
+    let q = b.m.squads[i]
+    let u = b.m.stats[q.kind]
+    let (from, to) = (b.stand(i), b.m.squads[j].at)
+    let class = b.m.stats[b.m.squads[j].kind].class
+    if b.aim is .Skill {
+        let v = b.m.stats[b.m.squads[j].kind]
+        if u.skill == rules.SNARE && b.m.squads[j].has(rules.FREED) { return "It has just been freed" }
+        if u.skill == rules.SHOVE && (class == rules.ENGINE || v.is_huge()) { return "Too heavy to throw" }
+        if rules.SKILLS[u.skill].range > 0 && from.steps_to(to) > b.m.skill_reach(i) { return "Too far" }
+        if u.skill == rules.SNARE && !b.m.takes(j, rules.SNARED) { return "It is already snared" }
+        if u.skill == rules.HEX && !b.m.takes(j, rules.SUNDERED) { return "It is already hexed" }
+        if u.skill is rules.SNARE | rules.SHOVE && !b.m.free_way(u, from, to, class) { return b.what_stops(b.m.in_the_way(u, from, to, class) ?? to) }
+        return "Not a target for this skill"
+    }
+    if b.aim is .Walls { return "Choose a structure" }
+    if q.struck { return "Already attacked" }
+    if u.attack == rules.SIEGE && (from != q.at || q.has(rules.MOVED)) { return "Can't attack after moving" }
+    if rules.matchup(b.m.matchups, u.attack, class) == 0 { return "Can't hit this kind of squad" }
+    let d = from.steps_to(to)
+    if u.far == 1 { return if d > 1 { "Too far" } else { "No way to it" } }
+    if d < u.near { return "Too close" }
+    if b.stopped(.Some(to)) is .Some(p) { return if p.1 == p.0 { "They are on another floor" } else { b.what_stops(p.1) } }
+    "Too far"
+}
+
+/// Why the picked squad's skill does nothing for a friend in its reach, in a few words. Empty if it is no skill for
+/// friends or that one is too far away.
+fn Battle.why_no_help(b: Battle, i: u64, j: u64) -> str {
+    let skill = b.skill_of(i)
+    if j == i || !(b.aim is .Skill) || !(rules.SKILLS[skill].aim is .Friend) || b.m.squads[i].struck || b.stand(i).steps_to(b.m.squads[j].at) > b.m.skill_reach(i) { return "" }
+    match skill {
+        rules.SURGE => "It is not hurt"
+        rules.BARRIER => "Its barrier is still whole"
+        rules.GATE => "No free tile beside your squad"
+        _ => if !b.m.stats[b.m.squads[j].kind].has(rules.CLOCKWORK) { "It is no clockwork" } else if b.m.squads[j].owner != b.me { "It is not yours" } else { "It has not acted yet" }
+    }
+}
+
+/// Why a skill that needs no target would do nothing where the picked squad would stand, going by what the player knows,
+/// or nothing if it would do something.
+fn Battle.why_idle(b: Battle, i: u64) -> str {
+    if !b.surrounds(i) || b.m.can_attack(i, b.stand(i), .Skill(b.stand(i)), b.known) { return "" }
+    match b.skill_of(i) {
+        rules.RALLY => "no friend to help here"
+        rules.WARCRY => "no enemy to shake here"
+        _ => if b.m.riser(b.me) is .None { "nobody has fallen" } else { "no free tile beside it" }
+    }
+}
+
+/// A click on an enemy or a structure at `s` that is out of reach. It chooses the tile that the forecast marks, so that the next click attacks. Without one it says why not.
+fn Battle.go_at(mut b: Battle, i: u64, s: rules.Spot, why: str) {
+    if b.approach(.Some(s)) is .Some(way) {
+        b.to = .Some(way.2)
+        b.trail = []
+        return b.find_targets(i)
+    }
+    b.deny(why, .Some(s))
+}
+
+/// Why the picked squad can't attack the structure at `s` from where it would stand.
+fn Battle.why_no_breach(b: Battle, i: u64, s: rules.Spot) -> str {
+    let q = b.m.squads[i]
+    let u = b.m.stats[q.kind]
+    let from = b.stand(i)
+    if q.struck { return "Already attacked" }
+    if u.attack == rules.SIEGE && (from != q.at || q.has(rules.MOVED)) { return "Can't attack after moving" }
+    if !b.m.sees_tile(b.team(), s.x, s.y) { return "None of your squads sees it" }
+    let d = from.steps_to(s)
+    if u.far == 1 { return if d > 1 { "Too far" } else { "No way to it" } }
+    if d < u.near { return "Too close" }
+    if d > u.far + if b.m.board.eye(from, u.gait == rules.FLY) > 0 { 1 } else { 0 } { return "Too far" }
+    if b.m.in_the_way(u, from, rules.Spot { floor: 0, ..s }, rules.STRUCTURE) is .Some(at) { return b.what_stops(at) }
+    "Can't damage this"
+}
+
+/// Works out everything the picked squad can aim at from where it would stand.
+fn Battle.find_targets(mut b: Battle, i: u64) {
+    b.targets = []
+    b.in_range = []
+    let from = b.stand(i)
+    let u = b.m.stats[b.m.squads[i].kind]
+    for y in 0..b.m.board.h {
+        for x in 0..b.m.board.w {
+            for floor in 0..std.num.max(b.m.board.tile(x, y).floors, 1) {
+                let s = rules.Spot { x, y, floor }
+                if b.target_at(i, s) is .Some(_) { b.targets.push(s) }
+            }
+            if b.aim is .Skill && rules.SKILLS[u.skill].aim is .Enemy | .Friend {
+                let s = rules.Spot { x, y }
+                if if rules.SKILLS[u.skill].range == 0 { b.m.can_hit(u, from, s, 0) } else { from.steps_to(s) <= b.m.skill_reach(i) } { b.in_range.push(s) }
+            }
+        }
+    }
+}
+
+/// Why the picked squad can't use its skill, or nothing if it can.
+fn Battle.skill_block(b: Battle, i: u64) -> str {
+    let q = b.m.squads[i]
+    if q.struck { return "already attacked" }
+    if b.jumps(i) && q.has(rules.SNARED) { return "can't move" }
+    if q.wait > 0 { if q.wait == 1 { "ready next round" } else { "ready in ${q.wait} rounds" } } else { "" }
+}
+
+/// Whether it has a skill that the player has heard of.
+fn Battle.offers_skill(b: Battle, i: u64) -> bool { b.skill_of(i) != rules.NO_SKILL && b.lesson >= SKILL_LESSON }
+
+/// Whether its skill takes the place of a walk.
+fn Battle.jumps(b: Battle, i: u64) -> bool { b.m.stats[b.m.squads[i].kind].skill is rules.LEAP | rules.TUNNEL }
+
+/// Whether its skill is aimed in a direction.
+fn Battle.breathes(b: Battle, i: u64) -> bool { b.m.stats[b.m.squads[i].kind].skill == rules.BREATH }
+
+fn Battle.skill_of(b: Battle, i: u64) -> u64 { b.m.stats[b.m.squads[i].kind].skill }
+
+/// Whether its skill works all around it and needs no target.
+fn Battle.surrounds(b: Battle, i: u64) -> bool { rules.SKILLS[b.skill_of(i)].aim is .Around }
+
+/// Works out what the picked squad's skill would do on `at`, or its attack on the structure there, from the tile `from`, once for every place. It
+/// goes by what the player knows.
+fn Battle.foresee(mut b: Battle, i: u64, from: rules.Spot, at: rules.Spot) {
+    let aimed = Option<(u64, rules.Spot, rules.Spot, u64)>.Some((i, from, at, b.drawn_to(from)))
+    if b.foreseen == aimed { return }
+    b.foreseen = aimed
+    let m = b.foresight()
+    if b.aim is .Walls {
+        b.fills = []
+        return b.omens = m.foresee_wreck(i, from, at, b.drawn_to(from))
+    }
+    b.fills = m.skill_tiles(i, from, at)
+    b.omens = [o for o in m.foresee_skill(i, from, at, b.drawn_to(from)) if b.skill_of(i) != rules.RALLY || m.rallies(i, o.squad)]
+}
+
+fn Battle.aim_at(mut b: Battle, i: u64, aim: Aiming) {
+    b.aim = if b.aim == aim { .Squads } else { aim }
+    b.chosen = b.age
+    b.foreseen = .None
+    if b.aim is .Skill && b.jumps(i) { b.to = .None }
+    b.find_targets(i)
+}
+
+/// What the skill's button and its key do: the first time they aim. The second time takes that back, or uses a skill
+/// that works around the squad and needs no target.
+fn Battle.reach_for_skill(mut b: Battle, book: rules.Book, mut line: Line, i: u64) {
+    if b.aim is .Skill && b.surrounds(i) {
+        // A double click has only chosen it: nobody could see yet whom it reaches.
+        if b.age - b.chosen <= 0.4 { return }
+        let why = b.why_idle(i)
+        return if !why.is_empty() { b.deny("${title(rules.SKILLS[b.skill_of(i)].name)}: $why", .Some(b.stand(i))) } else { b.act(book, mut line, i, .Some(.Skill(b.stand(i)))) }
+    }
+    b.aim_at(i, .Skill)
+}
+
+/// Whether there is anything a squad could still do from where it stands.
+fn Battle.ready(b: Battle, i: u64) -> bool {
+    let q = b.m.squads[i]
+    if q.owner != b.me || q.hp == 0 || q.done || b.m.chosen is .Some(j) && b.my_turn() && j != i { return false }
+    let known = b.m.known_to(b.team())
+    !q.acted() || !b.what_left(i).is_empty()
+}
+
+/// What a squad that has begun its go can still do, in the words of the red button and the card. Nothing once the go can
+/// end by itself.
+fn Battle.what_left(b: Battle, i: u64) -> str {
+    let q = b.m.squads[i]
+    let known = b.m.known_to(b.team())
+    if !q.struck {
+        if b.prey(i, known, b.foes(known)) is .Some(_) { return "can still attack" }
+        if b.skill_left(i, known) { return "can still use ${title(rules.SKILLS[b.skill_of(i)].name)}" }
+    }
+    // Steps are worth nothing where no free tile is near enough for them.
+    if b.m.steps_left(i, known) > 0 && b.m.reach(i, known).cells.any({ c => b.m.board.spot(c) != q.at && b.m.can_stop(i, known, b.m.board.spot(c)) }) { return "can still move" }
+    let far = b.m.stats[q.kind].far + 1
+    for y in q.at.y - far..q.at.y + far + 1 {
+        for x in q.at.x - far..q.at.x + far + 1 {
+            if b.m.can_attack(i, q.at, .Tile(rules.Spot { x, y }), known) { return "can still attack a structure" }
+        }
+    }
+    ""
+}
+
+/// Whether a squad could use its skill from where it stands.
+fn Battle.skill_left(b: Battle, i: u64, known: Vec<bool>) -> bool {
+    let q = b.m.squads[i]
+    let skilled = b.skill_block(i).is_empty() && b.m.stats[q.kind].skill != rules.NO_SKILL
+    if skilled && b.breathes(i) {
+        for j in 0..known.len() {
+            if known[j] && b.m.team_of(j) != b.team() && b.m.breath_at(q.at, b.m.squads[j].at) is .Some(_) { return true }
+        }
+    } else if skilled {
+        let far = b.m.skill_reach(i)
+        for y in q.at.y - far..q.at.y + far + 1 {
+            for x in q.at.x - far..q.at.x + far + 1 {
+                if b.m.can_use(i, q.at, rules.Spot { x, y }, known) { return true }
+            }
+        }
+    }
+    false
+}
+
+fn Battle.has_in_view(b: Battle, i: u64) -> bool {
+    let (x, y) = home(b.m.squads[i].at)
+    b.on_screen(x, y)
+}
+
+/// The next squad that can still act, those that have done nothing first.
+fn Battle.next_squad(mut b: Battle, book: rules.Book) {
+    let n = b.m.squads.len()
+    let from = b.picked ?? b.onward ?? n - 1
+    for acted in [false, true] {
+        for k in 1..n + 1 {
+            let i = (from + k) % n
+            let q = b.m.squads[i]
+            if q.acted() == acted && b.ready(i) { return b.turn_to(book, i) }
+        }
+    }
+}
+
+/// Picks a squad for the player, and moves the view only if it is out of it, or hidden there, see `keep_clear`.
+fn Battle.turn_to(mut b: Battle, book: rules.Book, i: u64) {
+    b.pick(book, i)
+    let (x, y) = home(b.m.squads[i].at)
+    if b.on_screen(x, y) { b.turned = .Some(i) } else { b.glide = .Some((x, y)) }
+}
+
+/// The squad to go on with after `i`: one that has done nothing before one that has, one in the view before others,
+/// and then the nearest.
+fn Battle.next_near(b: Battle, i: u64) -> Option<u64> {
+    let best: Option<(i32, u64)> = .None
+    for k in 0..b.m.squads.len() {
+        if !b.ready(k) { continue }
+        let q = b.m.squads[k]
+        let (x, y) = home(q.at)
+        let far = q.at.steps_to(b.m.squads[i].at) + if b.on_screen(x, y) { 0 } else { 1000 } + if q.acted() { 10_000 } else { 0 }
+        if best is .None || best is .Some(p) && far < p.0 { best = .Some((far, k)) }
+    }
+    if best is .Some(p) { .Some(p.1) } else { .None }
+}
+
+/// Seconds after the view has gone to the next squad by itself in which a click gives no order: it was meant for what
+/// was there before.
+const HUSH: f32 = 0.8
+
+/// Once the host has answered, so nobody is `waiting`, and everything was shown, a squad that can go on stays picked, and otherwise the next one is, as soon as it is the player's turn again.
+fn Battle.move_on(mut b: Battle, book: rules.Book, waiting: bool) {
+    if waiting { return }
+    let i = b.onward ?? return
+    if !b.my_turn() || !b.stage.still() { return }
+    // The view goes back first: who is in it counts from there.
+    if b.homing && b.glide is .Some(_) { return }
+    b.homing = false
+    if b.m.squads[i].acted() || b.m.squads[i].hp == 0 {
+        // The view stays where the player has it: whoever is out of it waits for Tab.
+        if b.ready(i) { b.take_up(i) } else if b.next_near(i) is .Some(k) && b.has_in_view(k) {
+            b.turn_to(book, k)
+            // Whoever has just moved the view keeps it.
+            if b.plans() { b.turned = .None }
+        }
+    }
+    b.onward = .None
+}
+
+/// How many squads have done nothing yet.
+fn Battle.unmoved(b: Battle) -> i32 { [q for q in b.m.squads if q.owner == b.me && q.hp > 0 && !q.acted()].len().to_i32() }
+
+/// The enemies the player knows of.
+fn Battle.foes(b: Battle, known: Vec<bool>) -> Vec<u64> { [j for j in 0..b.m.squads.len() if known[j] && b.m.squads[j].hp > 0 && b.m.team_of(j) != b.team()] }
+
+/// The squads that have not struck, and could hit an enemy they know of with the steps they have left.
+fn Battle.find_armed(b: Battle) -> Vec<u64> {
+    if !b.my_turn() { return [] }
+    let known = b.m.known_to(b.team())
+    let foes = b.foes(known)
+    let armed: Vec<u64> = []
+    for i in 0..b.m.squads.len() {
+        let q = b.m.squads[i]
+        if q.owner != b.me || q.hp == 0 || q.done || q.struck || b.m.chosen is .Some(j) && j != i { continue }
+        if b.prey(i, known, foes) is .Some(_) { armed.push(i) }
+    }
+    armed
+}
+
+/// The first of these enemies that a squad could hit with the steps it has left.
+fn Battle.prey(b: Battle, i: u64, known: Vec<bool>, foes: Vec<u64>) -> Option<u64> {
+    for c in b.m.reach(i, known).cells {
+        let from = b.m.board.spot(c)
+        if b.m.can_stop(i, known, from) && foes.find({ j => b.m.can_attack(i, from, .Squad(j), known) }) is .Some(j) { return .Some(j) }
+    }
+    .None
+}
+
+/// All enemies that a squad could hit with the steps it has left. Worked out once after every order, when somebody asks.
+fn Battle.hunt(mut b: Battle, i: u64) -> Vec<u64> {
+    if b.hunts.find({ h => h.0 == i }) is .Some(h) { return h.1.clone() }
+    let known = b.m.known_to(b.team())
+    let stands = [b.m.board.spot(c) for c in b.m.reach(i, known).cells if b.m.can_stop(i, known, b.m.board.spot(c))]
+    let all = [j for j in b.foes(known) if stands.any({ s => b.m.can_attack(i, s, .Squad(j), known) })]
+    b.hunts.push((i, all.clone()))
+    all
+}
+
+/// Whose targets are outlined: those of all whom the button counts, or of the squad under the mouse, or of the picked one
+/// until it has a tile to go to.
+fn Battle.look_for_prey(mut b: Battle, over: Option<u64>) {
+    b.quarry = []
+    if b.telling || !b.calm() || b.aim != Aiming.Squads || b.to is .Some(_) || b.drawing { return }
+    let who: Vec<u64> = if b.hinting { b.armed.clone() } else if over is .Some(i) && b.armed.contains(i) { [i] } else if b.picked is .Some(i) && b.armed.contains(i) { [i] } else { [] }
+    for i in who { for j in move b.hunt(i) { b.quarry.push((i, j)) } }
+}
+
+/// Picks a squad that can attack, and moves the view so that an enemy it could hit is in it, too.
+fn Battle.show_prey(mut b: Battle, book: rules.Book, i: u64) {
+    b.turn_to(book, i)
+    let known = b.m.known_to(b.team())
+    let .Some(j) = b.prey(i, known, b.foes(known)) else { return }
+    let ((x, y), (u, v)) = (home(b.m.squads[i].at), home(b.m.squads[j].at))
+    let (was_x, was_y) = b.glide ?? (b.x, b.y)
+    // Clear of the edge, where the bar and the orders are. The squad itself comes last, so it is in the view for sure.
+    let (w, h) = (std.f32.max(b.half.0 - 2.0, 0.5), std.f32.max(b.half.1 - 2.0, 0.5))
+    let (to_x, to_y) = (keep_near(keep_near(was_x, u, w), x, w), keep_near(keep_near(was_y, v, h), y, h))
+    if (to_x, to_y) == (b.x, b.y) { return }
+    b.glide = .Some((to_x, to_y))
+    b.turned = .None
+}
+
+/// Works out after an order who can still attack, and who is left to play: the squad that has begun its turn, or all
+/// that haven't had theirs in this round.
+fn Battle.take_stock(mut b: Battle) {
+    b.armed = b.find_armed()
+    b.hunts.clear()
+    b.left = if b.m.chosen is .Some(_) { [i for i in 0..b.m.squads.len() if b.ready(i)] } else { [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == b.me && b.m.squads[i].hp > 0 && !b.m.squads[i].done] }
+    b.rest = if b.m.chosen is .Some(i) && b.ready(i) { b.what_left(i) } else { "" }
+}
+
+/// Whether squad `i` is left to play in the go that is open, or in this round if none is.
+fn Battle.is_left(b: Battle, i: u64) -> bool { b.my_turn() && b.left.contains(i) }
+
+fn Battle.act(mut b: Battle, book: rules.Book, mut line: Line, i: u64, target: Option<rules.Target>) {
+    let why = b.waits(book, i)
+    if !why.is_empty() { return if b.my_turn() { b.urge(book, i, b.stand(i)) } else { b.deny(why, .Some(b.m.squads[i].at)) } }
+    b.stage.noises.push(Noise { name: "order-given", x: b.stage.actors[i].x })
+    let to = b.stand(i)
+    b.give(book, mut line, .Act { squad: i, to, target, way: b.drawn_to(to) })
+    b.onward = .Some(i)
+}
+
+/// Whether what is being shown is somebody else's deed.
+fn Battle.shows_others(b: Battle) -> bool { !b.placing && b.stage.mover is .Some(p) && p != b.me }
+
+/// Whether what helps with a choice shows: when nothing moves, and while the others play, so one can plan ahead.
+fn Battle.calm(b: Battle) -> bool { b.stage.still() || b.reel.is_empty() && b.shows_others() }
+
+fn Battle.controls(mut b: Battle, book: rules.Book, c: Camera, mut line: Line) needs { raylib.RL, Lettering } {
+    if !Lettering.sheet().awake { return }
+    if clicked() && b.tab_under(c) is .Some(t) { b.ask_floor(t.0, t.1) }
+    for n in 0..rules.FLOORS {
+        if key('1' + n.to_u8()) && b.under is .Some(t) && b.m.board.tile(t.0, t.1).floors > n { b.ask_floor(b.m.board.tile(t.0, t.1).house.to_u64(), n) }
+    }
+    let under = b.spot_under(c)
+    // Choosing a target needs a clear view.
+    b.watch(if b.aim is .Skill || under is .Some(s) && b.targets.contains(s) { Option<u64>.None } else { b.seen_at(under) })
+    let right = raylib.RL.IsMouseButtonReleased(raylib.MOUSE_BUTTON_RIGHT) || Lettering.sheet().tapped_right
+    // A right click that didn't drag the board takes the last choice back.
+    if right && b.dragged < 6.0 && under.is_some() { b.step_back() }
+    if !raylib.RL.IsMouseButtonDown(raylib.MOUSE_BUTTON_RIGHT) { b.dragged = 0.0 }
+    if b.drawing { return b.draw_on(under) }
+    let hit = clicked() && under.is_some()
+    // The keys of the red button work while the squad still walks, as the button does.
+    if b.my_turn() && !b.ending && (entered() || raylib.RL.IsKeyPressed(raylib.KEY_SPACE)) { return b.end_turn(book, mut line) }
+    if !b.stage.still() {
+        let theirs = b.shows_others()
+        if hit { b.stage.skip(b.m, book, b.eyes()) }
+        // A click while the others' deeds are shown means the board. One during the player's own only wants to see it end.
+        if !hit || !theirs { return }
+    }
+    if raylib.RL.IsKeyPressed(raylib.KEY_TAB) && !b.placing { b.next_squad(book) }
+    if b.my_turn() { b.keys(book, mut line) }
+    if std.mem.take(mut b.vowed) { return b.give(book, mut line, .Swear { at: rules.Spot { x: 0, y: 0 }, oath: b.vow }) }
+    if !hit { return }
+    let s = under ?? return
+    if b.stage.now < b.hush || b.homing { return }
+    // The question about the round is answered with no by a click on the board.
+    if std.mem.take(mut b.ending) { return }
+    if b.placing { return b.rearrange(book, mut line, s) }
+    if b.swearing {
+        if b.oath_place(under) is .Some(at) && !(rules.OATHS[b.oath()].aim is .Around) { return b.give(book, mut line, .Swear { at, oath: b.vow }) }
+        return b.no_deed(s)
+    }
+    if b.picked is .Some(i) {
+        // Another squad has the go, so this one can only be looked at. The first click says so, and not the one that would send it off.
+        if b.my_turn() && b.reach is .Some(_) && !b.waits(book, i).is_empty() && (b.target_at(i, s) is .Some(_) || b.can_go(i, s) && s != b.m.squads[i].at || b.seen_at(under) is .Some(j) && b.m.team_of(j) != b.team() || b.approach(under) is .Some(_)) { return b.urge(book, i, s) }
+        if b.target_at(i, s) is .Some(t) { return b.act(book, mut line, i, .Some(t)) }
+        // The same for a structure, before a walk into it or over it.
+        if b.aim is .Walls && b.approach(under) is .Some(_) { return b.go_at(i, s, "") }
+        // A click on an enemy means an attack. Who they are shows under the mouse anyway, so the squad stays picked.
+        if b.seen_at(under) is .Some(j) && b.reach is .Some(_) && b.m.team_of(j) != b.team() { return b.go_at(i, s, b.why_not(i, j)) }
+        if b.seen_at(under) is .Some(j) && b.reach is .Some(_) && !b.why_no_help(i, j).is_empty() { return b.deny(b.why_no_help(i, j), .Some(s)) }
+        // A second click on the same spot moves there without attacking, unless a skill is still to be used from there.
+        if b.to == .Some(s) && !(b.aim is .Skill) { return b.act(book, mut line, i, .None) }
+        if b.can_go(i, s) && s != b.m.squads[i].at {
+            b.to = .Some(s)
+            b.trail = []
+            if b.aim is .Skill && b.jumps(i) { b.aim = .Squads }
+            return b.find_targets(i)
+        }
+        if b.aim is .Walls && b.seen_at(under) is .None && b.m.board.tile(s.x, s.y).hp > 0 { return b.deny(b.why_no_breach(i, s), .Some(s)) }
+    }
+    if b.seen_at(under) is .Some(j) {
+        b.pick(book, j)
+        // Pulling at a squad draws its way.
+        if b.reach is .Some(_) {
+            b.trail = [b.m.squads[j].at]
+            b.drawing = true
+        }
+    } else {
+        // Whoever clicks too far still means the squad. A right click or Esc lets go of it.
+        if b.reach is .None {
+            if b.picked is .Some(i) && b.m.squads[i].owner == b.me && b.m.squads[i].done && !b.m.over { b.deny("Already played", .Some(s)) }
+            b.drop_choice()
+        } else if b.aim is .Squads { b.missed = .Some(s) }
+        b.pulled = 0.0
+        b.grabbed = true
+    }
+}
+
+fn Battle.rearrange(mut b: Battle, book: rules.Book, mut line: Line, s: rules.Spot) {
+    if b.readied { return }
+    if b.picked is .Some(i) && b.m.squads[i].owner == b.me {
+        // The rules say why not, at once and with the squad still picked for the next try.
+        let copy = b.m.clone()
+        try { copy.place(i, s)? } catch { rules.Illegal { why } => return b.deny("Not allowed: $why", .Some(s)) }
+        b.give(book, mut line, .Place { squad: i, to: s })
+    } else if b.seen_at(.Some(s)) is .Some(j) {
+        b.pick(book, j)
+    } else {
+        b.grabbed = true
+    }
+}
+
+fn Battle.keys(mut b: Battle, book: rules.Book, mut line: Line) needs { raylib.RL } {
+    if key('O') && b.m.brims(b.me) { b.reach_for_bowl() }
+    if key('R') && b.can_recall() { return b.recall() }
+    if std.mem.take(mut b.regret) {
+        if b.can_take_back() { return b.give(book, mut line, .TakeBack) }
+        b.deny(b.no_way_back(), if b.moved is .Some(i) { .Some(b.m.squads[i].at) } else { .None })
+    }
+    let .Some(i) = b.picked else { return }
+    if b.reach is .None { return }
+    if key('Q') && b.offers_skill(i) && b.skill_block(i).is_empty() { return b.reach_for_skill(book, mut line, i) }
+    if key('F') && b.lesson >= WALLS_LESSON && !b.m.squads[i].struck { b.aim_at(i, .Walls) }
+}
+
+fn Battle.can_take_back(b: Battle) -> bool { b.my_turn() && b.undo }
+
+/// Whether the button for it is there: grey, with the reason, when the last move has to stand.
+fn Battle.shows_undo(b: Battle) -> bool { b.can_take_back() || b.my_turn() && b.moved is .Some(i) && b.m.squads[i].hp > 0 }
+
+/// Why Z takes nothing back, by what the player knows.
+fn Battle.no_way_back(b: Battle) -> str {
+    let i = b.moved ?? return "There is no move to take back"
+    let q = b.m.squads[i]
+    if q.hp <= 0 { return "There is no move to take back" }
+    if q.struck { return "Can't take back: the squad has attacked." }
+    if q.has(rules.RETRIED) { return "Can't take back: a squad can do that only once a turn." }
+    "Can't take back: this move showed you new ground or an enemy."
+}
+
+
+/// The squad has no steps, no blow and no way back, so its turn ends without a click.
+fn Battle.end_spent(mut b: Battle, book: rules.Book, mut line: Line) {
+    if b.band > 0 || !b.my_turn() || !b.stage.still() || line.busy() || b.undo || b.m.brims(b.me) { return }
+    if b.m.chosen is .Some(i) && !b.left.contains(i) { b.give(book, mut line, .EndTurn) }
+}
+
+/// Takes back the last choice: a question, the wheel of signs, the aim, then the tile, then the squad. False if there was none.
+fn Battle.step_back(mut b: Battle) -> bool {
+    if !b.recalled.is_empty() {
+        if !b.recalled[0].step_back() { b.recalled.clear() }
+        return true
+    }
+    if std.mem.take(mut b.ending) { return true }
+    if std.mem.take(mut b.pointing) || std.mem.take(mut b.wheel) is .Some(_) { return true }
+    if b.swearing {
+        b.swearing = false
+        return true
+    }
+    let .Some(i) = b.picked else { return false }
+    if b.aim != Aiming.Squads {
+        b.aim_at(i, .Squads)
+    } else if b.to is .Some(_) {
+        b.to = .None
+        b.trail = []
+        b.find_targets(i)
+    } else {
+        b.drop_choice()
+    }
+    true
+}
+
+/// Finds the tiles an enemy could hit on its next turn.
+fn Battle.watch(mut b: Battle, over: Option<u64>) {
+    let foe = if over is .Some(j) && b.m.team_of(j) != b.team() && !b.placing { over } else { Option<u64>.None }
+    if foe == b.threat_of { return }
+    b.threat_of = foe
+    b.threat = []
+    let .Some(j) = foe else { return }
+    b.threat = threat(b.foresight(), b.team(), j)
+}
+
+/// Counts for each tile the enemies in sight that could hit it on their next turn, while T is held.
+fn Battle.look_out(mut b: Battle) needs { raylib.RL, Lettering } {
+    let letter: u8 = 'T'
+    b.alarmed = Lettering.sheet().awake && !b.telling && !b.placing && !b.m.over && raylib.RL.IsKeyDown(letter.to_i32())
+    if !b.alarmed || !b.danger.is_empty() { return }
+    b.danger = b.dangers()
+}
+
+fn Battle.dangers(b: Battle) -> Vec<i32> {
+    let m = b.foresight()
+    let out: Vec<i32> = Vec.filled(m.board.tiles.len(), 0)
+    for j in 0..m.squads.len() {
+        if m.squads[j].hp <= 0 || m.team_of(j) == b.team() || !m.sees(b.team(), j) { continue }
+        let hits = threat(m, b.team(), j)
+        for t in 0..out.len() { if hits[t] { out[t] += 1 } }
+    }
+    out
+}
+
+/// The tiles squad `j` could hit after one move, going by what `team` knows.
+fn threat(m: rules.Match, team: u64, j: u64) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(m.board.tiles.len(), false)
+    let u = m.stats[m.squads[j].kind]
+    let known = m.known_to(team)
+    let r = m.reach(j, known)
+    let far = u.far + 1
+    for cell in r.cells {
+        let from = m.board.spot(cell)
+        if u.attack == rules.SIEGE && from != m.squads[j].at || !m.can_stop(j, known, from) { continue }
+        for y in std.num.max(from.y - far, 0)..std.num.min(from.y + far + 1, m.board.h) {
+            for x in std.num.max(from.x - far, 0)..std.num.min(from.x + far + 1, m.board.w) {
+                let t = m.board.tile_index(x, y)
+                if !out[t] && m.can_hit(u, from, rules.Spot { x, y }, 0) { out[t] = true }
+            }
+        }
+        if !m.breathes_next(j) { continue }
+        for side in [(0i32, -1i32), (1, 0), (0, 1), (-1, 0)] {
+            for s in m.board.breath_tiles(from, rules.Spot { x: from.x + side.0, y: from.y + side.1 }) { out[m.board.tile_index(s.x, s.y)] = true }
+        }
+    }
+    out
+}
+
+// ---- The end ----
+
+/// Their army is gone while the others fight on. They may go with the coins for losing, unless they host for friends.
+fn Battle.beaten(b: Battle, line: Line) -> bool {
+    !b.placing && !b.m.over && !b.m.players[b.me].playing && (line.table.is_empty() || !line.table[0].has_guests())
+}
+
+/// The coins this match earned, once: when it ends, a winner's when the host walks out on it, or a loser's when
+/// they go because their army is gone. A match that fails its check pays nothing.
+fn Battle.reward(mut b: Battle, line: Line, points: i32, leave: bool) -> i32 {
+    let abandoned = !b.m.over && line.lost() is .Some(_)
+    let unchecked = b.m.over && !line.guest.is_empty() && line.guest[0].record is .None && line.lost() is .None
+    let beaten = b.beaten(line)
+    if b.paid || unchecked || !(b.m.over || abandoned || leave && beaten) { return 0 }
+    b.paid = true
+    if b.verdict.starts_with("This match") || b.gave_up is .Some(_) { return 0 }
+    let sides = b.m.score.len() == 2 && b.m.players.len() > 2
+    let walked = if b.m.over || line.guest.is_empty() { 0 } else { line.guest[0].abandoned_pay() }
+    b.prize = if walked > 0 { walked } else if b.m.over || beaten { rules.pay(points, sides, b.m.pay_rounds(b.me), b.m.over && b.m.winner == .Some(b.team())) } else { 0 }
+    b.prize
+}
+
+/// Whether the match ends when this player gives up: everybody else still in it is one side.
+fn Battle.hangs_on_me(b: Battle) -> bool {
+    let left = [b.m.players[p].team for p in 0..b.m.players.len() if p != b.me && b.m.players[p].playing]
+    !b.m.over && b.m.players[b.me].playing && !left.is_empty() && left.find_index({ t => t == b.team() || t != left[0] }) is .None
+}
+
+/// Whether the player goes now, if they want to. Whoever gives up a match that ends with that waits a moment for the
+/// host's record, and with it the replay.
+fn Battle.goes(mut b: Battle, mut line: Line, leave: bool, now: f32) -> bool needs { std.sys.Net } {
+    if b.m.over || line.guest.is_empty() { return leave }
+    let .Some(since) = b.gave_up else {
+        if !leave || line.lost() is .Some(_) || !b.hangs_on_me() { return leave }
+        line.guest[0].leave()
+        b.gave_up = .Some(now)
+        return false
+    }
+    // With the record here, only the last moves still have to be shown.
+    if line.guest[0].record is .Some(_) { return leave }
+    // Whoever's host walks out at the same moment has won.
+    if line.lost() is .Some(_) && line.guest[0].won {
+        b.gave_up = .None
+        return leave
+    }
+    leave || now > since + 3.0
+}
+
+/// The question before someone goes: the title, what it means, and the button that does it.
+fn Battle.parting(b: Battle, line: Line) -> (str, str, str) {
+    let host = !line.table.is_empty() && line.table[0].has_guests()
+    let more = !b.hangs_on_me()
+    if host { return ("End it for everyone?", "You are the host, so the match ends for everyone, and all go back to the room. The others get the winner's coins, and you get none.", "End the match") }
+    if b.beaten(line) { return ("Leave the battle?", "Your army is gone. You get the coins for losing, and the others play on.", "Leave") }
+    ("Give up?", "You lose this match and get no coins for it.${if !more { "" } else if line.guest.is_empty() { " The others play on." } else { " The others play on, and you wait for them in the room." }}", "Give up")
+}
+
+test "the second time, a skill that needs no target is used and any other aim is taken back" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        for (skill, used) in [("rally", true), ("volley", false)] {
+            let kind = book.units.find_index({ u => rules.SKILLS[u.stats.skill].name == skill }) ?? 0
+            let b = Battle.new(rules.Match.new(board, book, rules.Setup { armies: [[kind, kind], [kind]], teams: [0, 1], seed: 4 }), 0, ["A", "B"], mut std.rand.seeded(1))
+            b.placing = false
+            if b.m.turn != 0 { b.m.end_turn() }
+            let i = b.m.squads.find_index({ s => s.owner == 0 }) ?? 0
+            b.pick(book, i)
+            b.reach_for_skill(book, mut Line {}, i)
+            assert b.aim is .Skill && b.m.squads[i].wait == 0
+            // The second half of a double click does nothing.
+            if used {
+                b.reach_for_skill(book, mut Line {}, i)
+                assert b.aim is .Skill && b.m.squads[i].wait == 0
+            }
+            b.age += 1.0
+            b.reach_for_skill(book, mut Line {}, i)
+            assert !(b.aim is .Skill) && b.m.squads[i].wait > 0 == used
+        }
+    }
+}
+
+/// The first unit with a skill.
+fn who_can(book: rules.Book, skill: str) -> str { if book.units.find({ u => rules.SKILLS[u.stats.skill].name == skill }) is .Some(u) { u.id.clone() } else { "" } }
+
+test "a skill that would do nothing says why and stays ready, for host and guest" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        for (skill, words) in [("rally", "Rally: no friend to help here"), ("warcry", "Warcry: no enemy to shake here"), ("raise", "Raise: nobody has fallen")] {
+            let (_, m) = skirmish("................\n................", [(who_can(book, skill), 0, ground_at(1, 0)), ("footmen", 1, ground_at(12, 0))])?
+            for g in [m.clone(), guest_of(m, 0)?] {
+                let b = Battle { placing: false, ..Battle.new(g.clone(), 0, ["You", "Red"], mut std.rand.seeded(1)) }
+                b.pick(book, 0)
+                b.reach_for_skill(book, mut Line {}, 0)
+                b.age += 1.0
+                b.reach_for_skill(book, mut Line {}, 0)
+                assert b.denied is .Some(d) && d.0 == words
+                assert b.m.squads[0].wait == 0 && !b.m.squads[0].struck && b.aim is .Skill
+            }
+        }
+        // One that is pointed at a friend says it when they are clicked.
+        let (_, m) = skirmish("................\n................", [(who_can(book, "surge"), 0, ground_at(1, 0)), ("footmen", 0, ground_at(2, 0)), ("raiders", 0, ground_at(9, 0)), ("footmen", 1, ground_at(14, 0))])?
+        let b = Battle { placing: false, ..Battle.new(m, 0, ["You", "Red"], mut std.rand.seeded(1)) }
+        b.pick(book, 0)
+        assert b.why_no_help(0, 1).is_empty()
+        b.aim_at(0, .Skill)
+        assert b.why_no_help(0, 1) == "It is not hurt" && b.why_no_help(0, 2).is_empty() && b.why_no_help(0, 0).is_empty()
+        // And at an enemy.
+        let (_, m) = skirmish("................\n................", [(who_can(book, "hex"), 0, ground_at(1, 0)), ("footmen", 1, ground_at(3, 0))])?
+        let b = Battle { placing: false, ..Battle.new(m, 0, ["You", "Red"], mut std.rand.seeded(1)) }
+        b.pick(book, 0)
+        b.m.squads[1].effects = rules.SUNDERED | rules.SNARED
+        b.aim_at(0, .Skill)
+        assert b.targets.is_empty() && b.why_not(0, 1) == "It is already hexed"
+        b.m.stats[b.m.squads[0].kind].skill = rules.SNARE
+        assert b.why_not(0, 1) == "It is already snared"
+    }
+}
+
+test "whoever gives up waits for the record, and has won if the host walks out" {
+    provide { std.sys.Host } {
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let book = test_book()?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0, 1], [0, 1]], teams: [0, 1], seed: 4 })
+        for recorded in [false, true] {
+            let b = Battle.new(m.clone(), 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+            b.placing = false
+            let line = Line { guest: [online.Guest.join(.Near { ip: 0x7f000001, port: 9 }, book, "Ada", std.sys.Clock.now())?] }
+            assert !b.goes(mut line, false, 9.0) && b.gave_up is .None
+            assert !b.goes(mut line, true, 10.0) && b.gave_up is .Some(_) && !b.goes(mut line, false, 12.9)
+            if recorded {
+                // The last moves may take their time.
+                line.guest[0].record = .Some(online.Record { secret: "", salts: [], picks: [], orders: [] })
+                assert !b.goes(mut line, false, 30.0) && b.gave_up is .Some(_)
+            } else {
+                assert b.goes(mut line, false, 13.1)
+                line.guest[0].won = true
+                line.guest[0].ended = .Some("The host has ended the match.")
+                assert !b.goes(mut line, false, 13.2) && b.gave_up is .None
+                assert b.look_back(book, line, 1000).cut == "The host has ended the match."
+            }
+            line.hang_up()
+        }
+    }
+}
+
+test "while the player gives orders, only their own deeds move the view, and a fight of others leaves a mark" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0, 1], [0, 1]], teams: [0, 1], seed: 4, people: [0, 1] })
+        let b = Battle { placing: false, x: 4.0, y: 4.0, half: (4.0, 3.0), ..Battle.new(m, 0, ["A", "B"], mut std.rand.seeded(1)) }
+        assert b.my_turn()
+        // Somebody else walks there, then fights there, twice.
+        b.stage.mover = .Some(1)
+        assert b.shows_others()
+        for (fight, marks) in [(false, 0u64), (true, 1), (true, 1)] {
+            b.stage.fight = fight
+            b.stage.focus = .Some((12.0, 9.0))
+            b.follow(0.1)
+            assert b.glide is .None && b.calls.len() == marks
+        }
+        // What is in view needs no mark, and old ones go.
+        b.stage.focus = .Some((5.0, 4.0))
+        b.follow(CALL_TIME)
+        assert b.glide is .None && b.calls.is_empty()
+        // The player's own deed.
+        b.stage.mover = .Some(0)
+        assert !b.shows_others()
+        b.stage.focus = .Some((12.0, 9.0))
+        b.follow(0.1)
+        assert b.glide == .Some((12.0, 9.0)) && b.calls.is_empty()
+        // But not while it is on the screen, even at its edge: the next click is already on its way.
+        b.glide = .None
+        b.stage.mover = .Some(0)
+        b.stage.focus = .Some((7.4, 6.4))
+        b.follow(0.1)
+        assert b.glide is .None
+        // Whoever is done only watches.
+        b.m.follow_from(0, .EndTurn)?
+        b.glide = .None
+        b.stage.mover = .Some(1)
+        b.stage.focus = .Some((12.0, 9.0))
+        b.follow(0.1)
+        assert !b.my_turn() && b.shows_others() && b.glide is .Some(_) && b.calls.is_empty()
+    }
+}
+
+test "a round's start and the next squad move the view only to what is out of it" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0, 1], [0, 1]], teams: [0, 1], seed: 4, people: [0, 1] })
+        let b = Battle { placing: false, half: (4.0, 3.0), ..Battle.new(m, 0, ["A", "B"], mut std.rand.seeded(1)) }
+        let i = b.m.squads.find_index({ q => q.owner == 0 }) ?? 0
+        let at = home(b.m.squads[i].at)
+        b.x = at.0
+        b.y = at.1
+        b.look_home()
+        assert b.glide is .None
+        b.x = at.0 + 40.0
+        b.look_home()
+        assert b.glide is .Some(_)
+        // Wide enough for everybody: the next squad is picked and nothing moves.
+        b.glide = .None
+        b.half = (99.0, 99.0)
+        b.next_squad(book)
+        // It may stand under the orders. A squad the player clicked may too, and nothing moves for that.
+        assert b.picked is .Some(_) && b.glide is .None && b.turned == b.picked
+        b.turned = .None
+        b.pick(book, i)
+        assert b.turned is .None
+        b.half = (0.0, 0.0)
+        b.next_squad(book)
+        assert b.glide is .Some(_)
+        // After an order the next one is picked if it is in the view, which never moves for it.
+        let i = b.picked ?? 0
+        b.m.squads[i].done = true
+        for (wide, found) in [(99.0f32, true), (0.0, false)] {
+            b.half = (wide, wide)
+            b.drop_choice()
+            b.glide = .None
+            b.hush = 0.0
+            b.onward = .Some(i)
+            b.move_on(book, false)
+            assert b.onward is .None && b.glide is .None && b.hush == 0.0 && (b.picked is .Some(k) && k != i) == found
+        }
+    }
+}
+
+test "a click on an enemy who can't be attacked says why" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let army: Vec<u64> = [book.find("footmen") ?? 0, book.find("archers") ?? 0, book.find("catapult") ?? 0]
+        let m = rules.Match.new(board, book, rules.Setup { armies: [army.clone(), army], teams: [0, 1], seed: 4 })
+        let b = Battle { placing: false, ..Battle.new(m, 0, ["A", "B"], mut std.rand.seeded(1)) }
+        let foe = b.m.squads.find_index({ q => q.owner == 1 }) ?? 0
+        b.pick(book, 0)
+        assert b.why_not(0, foe) == "Too far"
+        b.pick(book, 1)
+        assert b.why_not(1, foe) == "Too far"
+        b.aim = .Walls
+        assert b.why_not(1, foe) == "Choose a structure"
+        // A skill says it too: too far, just out of a snare, or too heavy.
+        b.aim = .Skill
+        assert b.why_not(1, foe) == "Not a target for this skill"
+        let bow = b.m.squads[1].kind
+        b.m.stats[bow].skill = rules.SNARE
+        assert b.why_not(1, foe) == "Too far"
+        b.m.squads[foe].effects |= rules.FREED
+        assert b.why_not(1, foe) == "It has just been freed"
+        b.m.squads[foe].effects = 0
+        b.m.stats[bow].skill = rules.SHOVE
+        let heavy = b.m.squads.find_index({ q => q.owner == 1 && b.m.stats[q.kind].class == rules.ENGINE }) ?? 0
+        assert b.why_not(1, heavy) == "Too heavy to throw"
+        b.aim = .Squads
+        b.m.squads[1].struck = true
+        assert b.why_not(1, foe) == "Already attacked"
+        b.pick(book, 2)
+        b.m.squads[2].effects |= rules.MOVED
+        assert b.why_not(2, foe) == "Can't attack after moving"
+        b.m.squads[2].effects = 0
+        b.m.squads[foe].at = rules.Spot { x: b.m.squads[2].at.x + 1, y: b.m.squads[2].at.y }
+        assert b.why_not(2, foe) == "Too close"
+    }
+}
+
+test "Z says why a move can't be taken back" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = lesson_battle(book, 0)?
+        let line = Line {}
+        assert !b.can_take_back() && b.no_way_back() == "There is no move to take back"
+        let from = b.m.squads[0].at
+        // One tile back from the enemy, where nothing new comes into sight.
+        let step = rules.Spot { x: from.x - 1, ..from }
+        b.give(book, mut line, .Act { squad: 0, to: step, target: .None, way: 0 })
+        assert b.moved == .Some(0) && b.can_take_back()
+        b.give(book, mut line, .TakeBack)
+        assert b.moved is .None && !b.can_take_back() && b.no_way_back().starts_with("There is no")
+        b.give(book, mut line, .Act { squad: 0, to: step, target: .None, way: 0 })
+        assert !b.can_take_back() && b.no_way_back().ends_with("only once a turn.") && b.shows_undo()
+        for (struck, words) in [(true, "has attacked."), (false, "new ground or an enemy.")] {
+            b.m.squads[0].effects = 0
+            b.m.squads[0].struck = struck
+            assert b.no_way_back().ends_with(words)
+        }
+        // An order that is turned down says so at its tile, and the move before it is still the last one.
+        let far = rules.Spot { x: 0, y: 0 }
+        b.m.squads[0].done = true
+        b.give(book, mut line, .Act { squad: 0, to: far, target: .None, way: 0 })
+        assert b.moved == .Some(0) && b.denied is .Some(d) && d.0.starts_with("Not allowed: ") && d.1 == .Some(far)
+        assert b.glide is .None
+    }
+}
+
+test "a squad needs its picture until its last fallen has faded" {
+    provide { std.sys.Host } {
+        let book = rules.Book { units: rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?, matchups: rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let b = Battle.new(rules.Match.new(board, book, rules.Setup { armies: [[0], [1]], teams: [0, 1], seed: 1 }), 0, ["A", "B"], mut std.rand.seeded(1))
+        for _ in 0..2 { b.stage.play(b.m, book, 0, 0.1) }
+        let i = b.m.squads.find_index({ s => s.owner == 0 }) ?? 0
+        let its = (b.m.squads[i].kind, b.side(0))
+        // Dead in the match, and the blow is still to be shown.
+        b.m.squads[i].hp = 0
+        assert b.cast().contains(its)
+        b.stage.actors[i].hp = 0
+        assert b.stage.drop(b.m, i, 0.0) > 0 && b.stage.actors[i].fighters.is_empty() && b.cast().contains(its)
+        b.stage.bodies.clear()
+        assert !b.cast().contains(its) && b.cast().len() > 0
+    }
+}
+
+test "a tile under a plate of the interface is not under the mouse" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [[0], [0]], teams: [0, 1], seed: 1 })
+        let b = Battle.new(m, 0, ["A", "B"], mut std.rand.seeded(1))
+        let c = Camera { x: 0.0, y: 0.0, tile: 100.0, w: 1280.0, h: 720.0 }
+        assert b.tile_at(c, 250.0, 150.0) == .Some((2, 1))
+        b.covered.push(rect(200.0, 100.0, 300.0, 200.0))
+        assert b.tile_at(c, 250.0, 150.0) is .None && b.tile_at(c, 450.0, 290.0) is .None
+        // Beside the plate and just under its lower edge the board is there again.
+        assert b.tile_at(c, 150.0, 150.0) == .Some((1, 1)) && b.tile_at(c, 250.0, 301.0) == .Some((2, 3))
+    }
+}
+
+test "the screen knows whose turn it is, who has squads left, and which of the player's squads waits" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = Battle { placing: false, telling: false, ..Battle.new(two_people(book)?, 0, ["A", "B"], mut std.rand.seeded(1)) }
+        b.m.order = [0, 1]
+        b.m.turn = 0
+        b.take_stock()
+        let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == 0]
+        // Nobody plays before the banner of a round is up.
+        b.told_round = 0
+        assert b.unsaid()
+        b.announce()
+        assert b.unsaid() && b.banner_up() && b.opening && b.fresh && b.herald == b.m.turn
+        // The others begin while it still stands.
+        b.stage.now += 1.0
+        assert b.banner_up() && !b.unsaid()
+        b.stage.now += 0.6
+        assert !b.unsaid()
+        // A turn inside a round has no banner, only a small note, and nobody waits for that.
+        b.announced = .None
+        b.announce()
+        assert b.calls_turn() && !b.banner_up() && !b.unsaid()
+        assert b.my_turn() && b.ours() && b.to_play(0, true) == "2 left" && b.to_play(1, false) == "2 to play" && !b.ticked(1)
+        assert b.waits(book, mine[0]).is_empty() && b.left.len() == 2 && b.is_left(mine[1])
+        // One takes a step: the turn is its own now, and the other has to wait.
+        let r = b.m.reach(mine[0], b.m.known_to(0))
+        let near = [b.m.board.spot(c) for c in r.cells if r.cost[c] == 1 && b.m.can_stop(mine[0], b.m.known_to(0), b.m.board.spot(c))][0]
+        b.give(book, mut Line {}, .Act { squad: mine[0], to: near, target: .None, way: 0 })
+        assert b.m.chosen == .Some(mine[0]) && b.waits(book, mine[0]).is_empty() && b.waits(book, mine[1]) == "End the turn of your ${b.called(book, mine[0])} first" && !b.ready(mine[1]) && b.left == [mine[0]]
+        // Trying the other one shows the open one, and gives no order.
+        b.half = (2.0, 2.0)
+        b.x = -40.0
+        b.act(book, mut Line {}, mine[1], .None)
+        assert b.glide == .Some(home(near)) && b.denied is .Some(d) && d.1 == .Some(near) && b.urged == b.age && b.m.chosen == .Some(mine[0])
+        b.stage.now = 9.0
+        b.stage.skip(b.m, book, 0)
+        b.end_turn(book, mut Line {})
+        // While the others play, the squad that is left can be looked at, but gets no orders.
+        assert !b.my_turn() && !b.ending && b.to_play(0, true) == "1 left" && b.rests(mine[0]) && !b.rests(mine[1])
+        b.pick(book, mine[1])
+        assert b.reach is .Some(_) && b.waits(book, mine[1]) == "Wait for your turn"
+        let n = b.m.orders.len()
+        b.act(book, mut Line {}, mine[1], .None)
+        assert b.m.orders.len() == n && b.denied is .Some(_) && b.picked == .Some(mine[1])
+    }
+}
+
+/// Two people, each with two squads, far apart.
+fn two_people(book: rules.Book) -> rules.Match needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rules.BadData } {
+    let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+    rules.Match.new(board, book, rules.Setup { armies: [[0, 1], [0, 1]], teams: [0, 1], seed: 4, people: [0, 1] })
+}
+
+test "an oath kept and a wall struck in the fog give the host no place, as they give a guest none" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let m = two_people(book)?
+        m.players[1].people = 0
+        let foe = m.squads.find_index({ q => q.owner == 1 }) ?? 0
+        let at = m.squads[foe].at
+        assert !m.sees_tile(0, at.x, at.y)
+        for e in [rules.Event.Swore { player: 1, at: .Some(at) }, rules.Event.Struck { by: foe, at, damage: 9 }] {
+            m.events = [e]
+            let v = m.clone()
+            v.show(m.view_for(0, m.board))?
+            for g in [m.clone(), move v] {
+                let b = Battle { placing: false, x: 0.0 - 50.0, half: (1.0, 1.0), ..Battle.new(g.clone(), 0, ["You", "B"], mut std.rand.seeded(1)) }
+                b.m.events = g.events.clone()
+                let _ = b.show(book)
+                b.stage.play(b.m, book, 0, 0.01)
+                assert b.stage.focus is .None
+                b.follow(0.01)
+                assert b.calls.is_empty() && b.glide is .None
+            }
+        }
+        // Whoever sees the place is told of it.
+        m.players[0].people = 0
+        let home = m.squads[m.squads.find_index({ q => q.owner == 0 }) ?? 0].at
+        m.events = [.Swore { player: 0, at: .Some(home) }]
+        let b = Battle { placing: false, ..Battle.new(m.clone(), 0, ["You", "B"], mut std.rand.seeded(1)) }
+        b.m.events = m.events.clone()
+        let _ = b.show(book)
+        b.stage.play(b.m, book, 0, 0.01)
+        assert b.stage.focus is .Some(_)
+    }
+}
+
+test "host and guest hear the same reason when a move has to stand" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let m = two_people(book)?
+        let i = m.squads.find_index({ q => q.owner == 0 }) ?? 0
+        // The other team knows of it since the last round, which its player can't know.
+        m.squads[i].hunted = 2
+        let v = m.clone()
+        v.show(m.view_for(0, m.board))?
+        let said = [Battle { placing: false, moved: .Some(i), ..Battle.new(g.clone(), 0, ["You", "B"], mut std.rand.seeded(1)) }.no_way_back() for g in [m, v]]
+        assert said[0] == said[1] && !said[0].contains("has seen")
+    }
+}
+
+test "a kill out of view: one's own moves the view, and so does another's while it is shown, but skipped it leaves a mark" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        for skip in [false, true] {
+            for killer in 0..2u64 {
+                let b = Battle { placing: false, x: 0.0 - 50.0, y: 4.0, half: (1.0, 1.0), ..Battle.new(two_people(book)?, 0, ["You", "B"], mut std.rand.seeded(1)) }
+                let by = b.m.squads.find_index({ q => q.owner == killer }) ?? 0
+                let squad = b.m.squads.find_index({ q => q.owner != killer }) ?? 0
+                // The player's own squad sees who strikes it.
+                if killer == 1 { b.m.squads[by].hunted = 1 }
+                b.m.squads[squad].hp = 0
+                b.m.events = [.Hit { by, squad, at: b.m.squads[squad].at, damage: 9, soaked: 0, teams: 3 }, .Fell { squad, teams: 3 }]
+                let _ = b.show(book)
+                if skip { b.stage.skip(b.m, book, 0) } else { b.stage.play(b.m, book, 0, 0.01) }
+                assert b.my_turn() && b.stage.mover == .Some(killer) && b.stage.fight
+                b.follow(0.01)
+                assert b.glide is .Some(_) == (killer == 0 || !skip) && b.calls.len() == (if killer == 1 && skip { 1u64 } else { 0 })
+                // From a blow of others the view comes back.
+                assert b.was_at is .Some(_) == (killer == 1 && !skip)
+            }
+        }
+    }
+}
+
+test "an order that is turned down leaves the move before it the last one, but not across rounds" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = Battle { placing: false, ..Battle.new(two_people(book)?, 0, ["You", "B"], mut std.rand.seeded(1)) }
+        let line = Line {}
+        let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == 0]
+        b.moved = .Some(mine[0])
+        b.m.squads[mine[1]].done = true
+        let there = b.m.squads[mine[1]].at
+        b.give(book, mut line, .Act { squad: mine[1], to: there, target: .None, way: 0 })
+        assert b.denied is .Some(d) && d.1 == .Some(there) && b.moved == .Some(mine[0])
+        // A new round begins: the view stays, and an answer that comes late brings nothing back.
+        b.m.round = 2
+        let place = home(there)
+        b.x = place.0
+        b.y = place.1
+        b.half = (4.0, 3.0)
+        b.announce()
+        assert b.my_turn() && b.glide is .None
+        b.turned_down("the time was up")
+        assert b.moved is .None && !b.shows_undo()
+    }
+}
+
+test "a squad placed outside the starting area is told why at that tile, and stays picked" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = Battle.new(two_people(book)?, 0, ["You", "B"], mut std.rand.seeded(1))
+        let line = Line {}
+        let i = b.m.squads.find_index({ q => q.owner == 0 }) ?? 0
+        let was = b.m.squads[i].at
+        b.picked = .Some(i)
+        let out = rules.Spot { x: b.m.board.w / 2, y: b.m.board.h / 2 }
+        b.rearrange(book, mut line, out)
+        assert b.denied is .Some(d) && d.0.contains("outside your starting area") && d.1 == .Some(out)
+        assert b.picked == .Some(i) && b.m.squads[i].at == was && b.m.orders.is_empty()
+        // Once is enough: the news at the edge doesn't repeat it.
+        assert b.stage.log.is_empty()
+    }
+}
+
+test "a click on an enemy out of reach chooses the tile that the forecast marks" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("field", "name: Field\npoints: 1000\nmode: rout\nstart: 0 0 1 1 0 0\nstart: 3 0 1 1 3 0\nmap:\n............\n............\n")?
+        let army: Vec<u64> = [book.find("footmen") ?? 0]
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [army.clone(), army], teams: [0, 1], seed: 3 })
+        let b = Battle { placing: false, ..Battle.new(m, 0, ["You", "B"], mut std.rand.seeded(1)) }
+        let foe = b.m.squads[1].at
+        b.pick(book, 0)
+        assert b.target_at(0, foe) is .None
+        assert b.why_no_way(0, rules.Spot { x: 11, y: 1 }) == "Too far" && b.why_no_way(0, foe) == "Can't stand there"
+        let later = b.m.clone()
+        b.m.squads[0].spent = 99
+        assert b.why_no_way(0, rules.Spot { x: 11, y: 1 }) == "No moves left"
+        b.m = later
+        b.go_at(0, foe, b.why_not(0, 1))
+        assert b.to is .Some(s) && s.steps_to(foe) == 1 && b.target_at(0, foe) is .Some(_)
+        // From a tile of the player's own choice it still says why not.
+        b.to = .Some(b.m.squads[0].at)
+        b.go_at(0, foe, b.why_not(0, 1))
+        assert b.to == .Some(b.m.squads[0].at)
+    }
+}
+
+test "a click on a structure out of reach chooses the tile to hit it from, too" {
+    provide { std.sys.Host } {
+        let (book, m) = skirmish("................\n......#........#", [("footmen", 0, ground_at(2, 0)), ("footmen", 1, ground_at(15, 0))])?
+        let i = m.squad_at(ground_at(2, 0)) ?? 9
+        let wall = ground_at(6, 1)
+        let b = Battle { placing: false, ..Battle.new(m, 0, ["You", "Red"], mut std.rand.seeded(1)) }
+        b.pick(book, i)
+        // Only while structures are the targets.
+        assert b.approach(.Some(wall)) is .None
+        b.aim_at(i, .Walls)
+        assert b.target_at(i, wall) is .None && b.approach(.Some(wall)) is .Some((_, .Tile(t), _)) && t == wall
+        b.go_at(i, wall, b.why_no_breach(i, wall))
+        assert b.denied is .None && b.to is .Some(s) && s.steps_to(wall) == 1 && b.target_at(i, wall) is .Some(.Tile(_))
+        b.to = .None
+        // What the blow does is foreseen from there, not from where the squad stands now.
+        b.foresee(i, ground_at(5, 0), wall)
+        assert b.foreseen is .Some(f) && f.1 == ground_at(5, 0)
+        // Without the steps to get there it is too far.
+        b.m.squads[i].spent = 99
+        b.pick(book, i)
+        b.aim_at(i, .Walls)
+        b.go_at(i, wall, b.why_no_breach(i, wall))
+        assert b.to is .None && b.denied is .Some(d) && d.0 == "Too far"
+    }
+}
+
+test "a structure that can't be attacked says why" {
+    provide { std.sys.Host } {
+        let book = rules.Book { units: rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?, matchups: rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+        let board = rules.parse_board("wall", "name: Wall\npoints: 1000\nmode: rout\nstart: 0 0 1 1 0 0\nstart: 11 0 1 1 11 0\nmap:\n............\n#....#...#..\n")?
+        let army: Vec<u64> = [book.find("archers") ?? 0]
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies: [army.clone(), army], teams: [0, 1], seed: 3, people: [0] })
+        let b = Battle { placing: false, ..Battle.new(m, 0, ["You", "B"], mut std.rand.seeded(1)) }
+        assert b.why_no_breach(0, rules.Spot { x: 0, y: 1 }) == "Too close" && b.why_no_breach(0, rules.Spot { x: 5, y: 1 }) == "Too far"
+        assert b.why_no_breach(0, rules.Spot { x: 9, y: 1 }) == "None of your squads sees it"
+        b.m.squads[0].struck = true
+        assert b.why_no_breach(0, rules.Spot { x: 4, y: 1 }) == "Already attacked"
+    }
+}

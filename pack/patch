@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Writes a small update: pack/patch SYSTEM OLD NEW OUT, where OLD and NEW are two versions' packages for that system.
+game/patch.blood says what is in it. Then it makes the new version out of the old one and OUT, and compares all of it."""
+import hashlib, os, re, subprocess, sys, tempfile
+import numpy as np
+
+system, old, new, out = sys.argv[1:]
+LEAST = 4096  # a shorter piece isn't worth its line
+LONGEST_LIST = 16_000_000  # as in game/patch.blood
+
+def in_game(path):
+    """The same rule as in game/patch.blood: a name that it refuses would cost every player the whole package."""
+    def plain(name): return re.fullmatch("[A-Za-z0-9.-]+", name) and ".." not in name
+    return path == "." or all(not p.endswith(".") and plain(p.replace("_", "")) for p in path.split("/"))
+
+def files(package, folder):
+    """The files the game consists of on a player's computer, by their names there."""
+    if system == "linux": return {".": package}
+    subprocess.run(["7z", "x", "-y", "-bso0", "-bsp0", "-bse0", f"-o{folder}", package], check=system == "windows")
+    top = os.path.join(folder, "Blood.app" if system == "mac" else "")
+    found = {os.path.relpath(os.path.join(d, f), top): os.path.join(d, f) for d, _, names in os.walk(top) for f in names}
+    if system == "windows": found = {n: p for n, p in found.items() if n == "Blood.exe" or n.startswith("data/")}
+    assert ("Blood.exe" if system == "windows" else "Contents/MacOS/Blood") in found and len(found) > 100
+    return found
+
+def bytes_of(path): return np.memmap(path, np.uint8, "r") if os.path.getsize(path) else np.zeros(0, np.uint8)
+def sum_of(path): return hashlib.file_digest(open(path, "rb"), "sha256").hexdigest()
+
+def anchors(x):
+    """Places that the 16 bytes behind them pick, so that they are found again after everything moved."""
+    found = [np.zeros(0, np.int64)]
+    for s in range(0, max(len(x) - 15, 0), 1 << 24):
+        c = x[s:s + (1 << 24) + 15]
+        h = np.zeros(len(c) - 15, np.uint32)
+        for i in range(16): h = h * np.uint32(16777619) + c[i:len(c) - 15 + i]
+        h = (h ^ h >> 15) * np.uint32(2246822519)
+        found.append(np.flatnonzero(h >> 21 == 0) + s)
+    return np.concatenate(found).tolist()
+
+def same(a, b):
+    """How long two arrays are the same from their beginning."""
+    n, long = 0, min(len(a), len(b))
+    while n < long:
+        differs = np.flatnonzero(a[n:n + 65536][:long - n] != b[n:n + 65536][:long - n])
+        if len(differs): return n + int(differs[0])
+        n = min(n + 65536, long)
+    return n
+
+def pieces(a, b):
+    """What of `b` is somewhere in `a`: (start in b, start in a, length), in order."""
+    at, places = 0, {}
+    for p in anchors(a): places.setdefault(a[p:p + 32].tobytes(), p)
+    for q in anchors(b):
+        p = places.get(b[q:q + 32].tobytes()) if q >= at else None
+        if p is None: continue
+        back = same(a[max(p - (q - at), 0):p][::-1], b[at:q][::-1])
+        long = back + same(a[p:], b[q:])
+        if long < LEAST: continue
+        yield q - back, p - back, long
+        at = q - back + long
+
+with tempfile.TemporaryDirectory(dir=os.path.dirname(os.path.abspath(out))) as temp:
+    was, now = files(old, f"{temp}/old"), files(new, f"{temp}/new")
+    twins = {} if system == "linux" else {sum_of(p): n for n, p in was.items()}
+    lines, fresh = [], []
+    for name, path in sorted(now.items()):
+        b, digest = bytes_of(path), sum_of(path)
+        lines.append(f"file {'x' if name in ('.', 'Contents/MacOS/Blood', 'Blood.exe') else '-'} {len(b)} {digest} {name}")
+        twin, at = twins.get(digest, name), 0
+        found = [(0, 0, len(b))] if digest in twins and len(b) else pieces(bytes_of(was[name]), b) if name in was else []
+        for start, there, long in [*found, (len(b), 0, 0)]:
+            if start > at: lines.append(f"new {start - at}"); fresh.append(b[at:start].tobytes())
+            if long: lines.append(f"old {there} {long} {twin}")
+            at = start + long
+    text = "".join(l + "\n" for l in lines).encode()
+    odd = [n for n in {*now, *(l.split(" ", 3)[3] for l in lines if l.startswith("old "))} if not in_game(n)]
+    assert not odd, f"the game would refuse these names: {odd}"
+    assert len(text) <= LONGEST_LIST, "the game would refuse a list this long"
+    assert sum(map(os.path.getsize, now.values())) <= 2 * os.path.getsize(new), "the game would refuse files this large"
+    with open(out, "wb") as f: f.write(b"patch %09d\n" % len(text) + text + b"".join(fresh))
+
+    # Now as the game does it, from the file alone.
+    patch = open(out, "rb").read()
+    at = 16 + int(patch[6:15])
+    made, parts = {}, None
+    for w in (l.split(" ") for l in patch[16:at].decode().splitlines()):
+        if w[0] == "file": parts = made[w[4]] = []
+        elif w[0] == "old": parts.append(bytes_of(was[w[3]])[int(w[1]):int(w[1]) + int(w[2])])
+        else: parts.append(np.frombuffer(patch, np.uint8, int(w[1]), at)); at += int(w[1])
+    assert at == len(patch) and made.keys() == now.keys()
+    for name, parts in made.items(): assert np.array_equal(np.concatenate([bytes_of(os.devnull), *parts]), bytes_of(now[name])), name
+print(f"{out}: {len(patch)} bytes, of which the list has {len(text)}")

@@ -1,0 +1,1596 @@
+namespace game
+
+// What the player sees happen. The rules decide an order at once; the stage plays its events one after the
+// other: squads walk, strike, flinch and fall. It holds its own copy of what is on the board, always a little
+// behind the match, and catches up when nothing is left to play. Nothing here draws or makes a sound itself.
+//
+// Places are in tiles: the middle of tile (3, 2) is (3.5, 2.56), a little low because fighters stand up from it.
+
+const REST: u64 = 0
+const WALK: u64 = 1
+const STRIKE: u64 = 2
+const FLINCH: u64 = 3
+const BREATHE: u64 = 4
+const HERE: (f32, f32) = (0.0, 0.0)
+/// Seconds of one strike, and the share of it before the blow lands or the arrow leaves.
+const SWING_TIME: f32 = 0.52
+const SWING_LAND: f32 = 0.55
+const FLINCH_TIME: f32 = 0.3
+/// A breath, and the share of it that is over when it leaves the mouth.
+/// Seconds before another roar, so that it stays special.
+const ROAR_REST: f32 = 15.0
+const BREATH_TIME: f32 = 1.2
+const BREATH_LAND: f32 = 0.375
+const FALL_TIME: f32 = 0.55
+/// How long a body lies there, with the fall and the fading.
+const BODY_TIME: f32 = 3.2
+const POP_TIME: f32 = 1.3
+/// How far above the middle of its tile a number begins, and how fast it rises, in tiles.
+const POP_UP: f32 = 0.05
+const POP_RISE: f32 = 0.1
+/// Seconds to cross a tile, and the most a whole walk may take.
+const STEP_TIME: f32 = 0.13
+const WALK_MOST: f32 = 0.95
+/// Fighters at the back of a squad start this much later, in seconds.
+const RAGGED: f32 = 0.16
+
+/// How a squad gets from one place to another.
+@derive(Copy, Eq)
+enum Gait { March, Glide, Vanish, Dig, Jump, Thrown }
+
+@derive(Copy, Eq)
+enum Missile { Arrow, Bolt, Axe, Dart, Javelin, Pebble, Bullet, Thread, Boulder, Ball, Skull, Egg, Pod, Glob, Water, Ice, Orb, Flame, Leaf, Ray, Lightning, Wave }
+
+@derive(Copy, Eq)
+enum Cloud { Dust, Blood, Sparks, Fire, Smoke, Light, Shards, Ring, Roots, Curse, Splash, Portal, Dome, Rubble, Planks, Web, Net, Arms, Spores, Feathers, Bones, Cogs, Slime }
+
+/// A fighter of a squad: where it stands in the tile, and how late it does things, from 0 to 1.
+@derive(Copy)
+struct Fighter { x: f32, y: f32, late: f32, seed: u32, to_x: f32 = 0.0, to_y: f32 = 0.0 }
+
+struct Actor {
+    kind: u64 = 0
+    owner: u64 = 0
+    at: rules.Spot = rules.Spot { x: 0, y: 0 }
+    /// Where its middle is now, and how big it is drawn there.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    /// How far it is off the ground, in tiles.
+    lift: f32 = 0.0
+    hp: i32 = 0
+    /// What its shield and a friend's barrier soak up together.
+    shield: i32 = 0
+    /// Its bar: how far it is open, the health it is filled to, where the lost part ends, and when it was last hit or healed.
+    open: f32 = 0.0
+    filled: f32 = 0.0
+    pale: f32 = 0.0
+    hit: f32 = -9.0
+    /// 1 when it looks right, -1 when it looks left.
+    face: f32 = 1.0
+    /// Poisoned when the match last told something.
+    sick: bool = false
+    /// 0 is unseen, 1 is in plain sight.
+    clear: f32 = 0.0
+    seen: bool = false
+    /// The player knew where it was when it last stood still.
+    known: bool = false
+    doing: u64 = REST
+    since: f32 = 0.0
+    /// Where a melee squad lunges to.
+    toward: (f32, f32) = HERE
+    trail: Vec<(f32, f32)> = []
+    gait: Gait = .March
+    /// Seconds the walk takes.
+    pace: f32 = 0.0
+    /// Until then, only the stage decides what it does.
+    held: f32 = 0.0
+    fighters: Vec<Fighter> = []
+}
+
+/// Someone who fell. They lie there a moment and fade.
+@derive(Copy)
+struct Body { kind: u64, owner: u64, x: f32, y: f32, face: f32, seed: u32, born: f32 }
+
+@derive(Copy)
+struct Shot { missile: Missile, x: f32, y: f32, to_x: f32, to_y: f32, arc: f32, born: f32, time: f32, hue: u32 = 0xffffff }
+
+/// What flies about when something on a tile breaks.
+fn debris(t: rules.Tile) -> Cloud { if t.ground is .Building | .Crates | .Bridge { .Planks } else { .Rubble } }
+
+@derive(Copy)
+struct Puff { cloud: Cloud, x: f32, y: f32, size: f32, born: f32, time: f32, seed: u32 }
+
+/// A number that floats up, but never out of its tile: above it, it would seem to belong to whoever stands there.
+struct Pop { x: f32, y: f32, words: str, color: u32, born: f32, cause: Cause = .Plain }
+
+/// Where a number comes from, if not from a blow or a skill. The match only tells enough of it for these.
+@derive(Copy, Eq)
+enum Cause { Plain, Thorns, Drain, Poison }
+
+/// One hit out of an attack. `gone` is where it happened to a squad that has since walked out of sight.
+@derive(Copy)
+struct Wound { squad: u64, damage: i32, soaked: i32, deadly: bool, gone: Option<rules.Spot>, cause: Cause = .Plain }
+
+/// One thing that happens, waiting for its turn.
+enum Cue {
+    Walk { squad: u64, route: Vec<rules.Spot>, gait: Gait }
+    /// `calm` means nobody swings: poison, thorns, an explosion or a spell already cast. `touches` means that others hurt
+    /// the player's squads in a go of theirs.
+    Blow { by: u64, wounds: Vec<Wound>, skill: u64, calm: bool, touches: bool }
+    Wreck { by: u64, at: rules.Spot, damage: i32, left: rules.Tile }
+    Cast { squad: u64, skill: u64, at: rules.Spot, left: rules.Tile }
+    Heal { squad: u64, amount: i32, cause: Cause }
+    Burn { at: rules.Spot }
+    Blast { at: rules.Spot }
+    /// A giant walks through what stood there.
+    Crumble { at: rules.Spot, left: rules.Tile }
+    Change { what: u64 }
+    /// A player keeps their oath. The place is known only to those who can tell.
+    Oath { player: u64, at: Option<rules.Spot> }
+    Rise { squad: u64 }
+    /// A fight that a squad with keen ears hears, and the round it is in.
+    Hark { at: rules.Spot, round: i32 }
+    /// A wave comes from a side, or from all.
+    Horde { wave: i32, side: Option<u64> }
+    /// Someone's bowl is full.
+    Brim { line: str, yours: bool }
+    Say { line: str }
+}
+
+/// Which blows are shown slowly enough to read: none, those of others on the player's squads, or all.
+@derive(Copy, Eq)
+enum Slowly { Never, Touching, Always }
+
+/// Seconds between the marks on both squads and the blow, and how long everything stands still after it.
+const LEAD: f32 = 0.4
+const HOLD: f32 = 0.5
+
+/// What a blow did, in words for the top of the screen: whose deed, if the player knows, and whether a squad is gone.
+struct Tell { line: str, owner: Option<u64>, gone: bool }
+
+/// Something that happens at a certain moment.
+enum Deed {
+    Hurt { wound: Wound, by: u64, calm: bool }
+    Mend { squad: u64, amount: i32, cause: Cause }
+    Loose { shot: Shot }
+    Cloudy { puff: Puff }
+    Noise { name: str, x: f32 }
+    Ground { x: i32, y: i32, tile: rules.Tile }
+}
+
+struct Timed { at: f32, deed: Deed }
+
+/// A sound to play, and where on the board it comes from.
+struct Noise { name: str, x: f32 }
+
+pub struct Stage {
+    actors: Vec<Actor>
+    /// What each player is called, and "You".
+    names: Vec<str>
+    /// The players whose connection is lost.
+    away: Vec<u64> = []
+    queue: Vec<Cue> = []
+    todo: Vec<Timed> = []
+    bodies: Vec<Body> = []
+    shots: Vec<Shot> = []
+    puffs: Vec<Puff> = []
+    /// Marks on the ground where something is gone: their middles, and how big they are. Large ones are black from powder.
+    scars: Vec<(f32, f32, f32)> = []
+    /// Where the earth split: the middle, how far, and when.
+    cracks: Vec<(f32, f32, f32, f32)> = []
+    pops: Vec<Pop> = []
+    lost: Vec<Lost> = []
+    din: Vec<Din> = []
+    noises: Vec<Noise> = []
+    /// When a great beast may roar again.
+    hushed: f32 = 0.0
+    log: Vec<(str, f32)> = []
+    tiles: Vec<rules.Tile>
+    shrines: Vec<Option<u64>> = []
+    now: f32 = 0.0
+    /// What `now` was too coarse to take in.
+    behind: f32 = 0.0
+    /// The next cue waits until then.
+    busy: f32 = 0.0
+    shake: f32 = 0.0
+    /// Where the camera should look, if something happens there.
+    focus: Option<(f32, f32)> = .None
+    /// Whose deed that is, if the player can tell, and whether it is more than a walk.
+    mover: Option<u64> = .None
+    fight: bool = false
+    /// The squad whose deed is shown, if the player can tell, and whom a blow that is shown slowly hits.
+    acting: Option<u64> = .None
+    scene: Vec<u64> = []
+    slowly: Slowly = .Touching
+    /// The blow that comes next has been announced by its marks.
+    led: bool = false
+    /// Words for the battle to show, newest last.
+    tells: Vec<Tell> = []
+    /// Who kept an oath last, and when.
+    decree: Option<(u64, f32)> = .None
+    /// The wave that came last, from which side, and when.
+    wave: Option<(i32, Option<u64>, f32)> = .None
+    /// The player's own bowl filled and rang its bell.
+    brimmed: bool = false
+    seed: u32 = 1
+}
+
+/// A number from 0 to 1 that is always the same for the same seed.
+@overflow(wrap)
+fn chance(seed: u32) -> f32 {
+    let h = seed * 2654435761
+    h = (h ^ (h >> 15)) * 2246822519
+    h = (h ^ (h >> 13)) * 3266489917
+    ((h ^ (h >> 16)) & 0xffff).to_f32() / 65535.0
+}
+
+fn mix(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * std.f32.clamp(t, 0.0, 1.0) }
+
+/// Where a squad stands. On every floor of a house it is the same place, because the house shows one floor at a time.
+fn home(s: rules.Spot) -> (f32, f32) { (s.x.to_f32() + 0.5, s.y.to_f32() + 0.56) }
+
+/// Places for `n` fighters in a tile: a loose ring round a middle, never quite the same twice.
+/// Up to four are mostly riders, machines and beasts. They need more room, so they stand well apart.
+fn formation(n: i32, seed: u32) -> Vec<Fighter> {
+    let apart: [(f32, f32); 9] = [(-0.27, -0.02), (0.27, 0.14), (-0.3, -0.1), (0.3, -0.02), (-0.02, 0.26), (-0.31, 0.02), (0.05, -0.15), (0.32, 0.1), (-0.04, 0.27)]
+    let side: f32 = if seed % 2 == 0 { 1.0 } else { -1.0 }
+    let out: Vec<Fighter> = []
+    let turn = chance(seed) * std.f32.TAU
+    for i in 0..n {
+        let k = seed * 16 + i.to_u32()
+        let r = if n == 1 { 0.0 } else { 0.37 * std.f32.sqrt((i.to_f32() + 0.45) / n.to_f32()) }
+        let a = turn + i.to_f32() * 2.39996
+        let x = r * std.f32.cos(a) + if n == 1 { 0.0 } else { 0.06 * (chance(k) - 0.5) }
+        let y = r * 0.72 * std.f32.sin(a) + if n == 1 { 0.12 } else { 0.1 + 0.06 * (chance(k + 7) - 0.5) }
+        let (x, y) = if n > 1 && n < 5 {
+            let (dx, dy) = apart[(i + n * (n - 1) / 2 - 1).to_u64()]
+            (side * dx + 0.05 * (chance(k) - 0.5), dy + 0.04 * (chance(k + 7) - 0.5))
+        } else { (x, y) }
+        out.push(Fighter { x, y, late: chance(k + 13), seed: k, to_x: x, to_y: y })
+    }
+    out
+}
+
+pub fn Stage.new(m: rules.Match, move names: Vec<str>) -> Stage {
+    Stage {
+        names
+        actors: [Actor {} for _ in m.squads]
+        tiles: m.board.tiles.clone()
+        shrines: [s.team for s in m.shrines]
+    }
+}
+
+/// Nothing is playing and nothing waits.
+fn Stage.still(s: Stage) -> bool { s.queue.is_empty() && s.todo.is_empty() && s.now >= s.busy }
+
+/// Ready for the next order. The last one may still be walking.
+fn Stage.ready(s: Stage) -> bool { s.queue.is_empty() && s.now >= s.busy }
+
+fn Stage.next_seed(mut s: Stage) -> u32 {
+    s.seed += 1
+    s.seed
+}
+
+fn Stage.at(mut s: Stage, wait: f32, move deed: Deed) { s.todo.push(Timed { at: s.now + wait, deed }) }
+
+/// A great beast lets itself be heard, if the player sees it and none has roared lately. A chain may rattle instead.
+fn Stage.roar(mut s: Stage, u: rules.UnitType, i: u64) {
+    let cry = roar_sound(u)
+    if cry.is_empty() || !s.actors[i].seen { return }
+    if s.now >= s.hushed {
+        s.hushed = s.now + ROAR_REST
+        s.noise(0.0, cry, s.actors[i].x)
+    } else if u.id == "chained-dragon" && chance(s.next_seed()) < 0.3 {
+        s.noise(0.0, "chains", s.actors[i].x)
+    }
+}
+
+fn Stage.noise(mut s: Stage, wait: f32, name: str, x: f32) { if !name.is_empty() { s.at(wait, .Noise { name: name.clone(), x }) } }
+
+fn Stage.puff(mut s: Stage, wait: f32, cloud: Cloud, x: f32, y: f32, size: f32, time: f32) {
+    let seed = s.next_seed()
+    s.at(wait, .Cloudy { puff: Puff { cloud, x, y, size, born: 0.0, time, seed } })
+}
+
+/// Dust and debris where something on a tile falls. No two tiles look the same, or a whole house of them shows a grid.
+fn Stage.wreck(mut s: Stage, wait: f32, bits: Cloud, x: i32, y: i32) {
+    let seed = (y * 97 + x).to_u32()
+    let (u, v) = (x.to_f32() + 0.2 + 0.6 * chance(seed), y.to_f32() + 0.2 + 0.6 * chance(seed + 31))
+    s.puff(wait + 0.15 * chance(seed + 93), .Dust, u, v, 0.9 + 0.9 * chance(seed + 62), 1.2)
+    s.puff(wait + 0.05 + 0.2 * chance(seed + 124), bits, u, v - 0.1, 1.0, 0.9)
+}
+
+fn Stage.say(mut s: Stage, move line: str) {
+    let now = s.now
+    // One event can change several places, but it is one piece of news.
+    if !s.log.is_empty() && s.log[s.log.len() - 1].0 == line { return s.log[s.log.len() - 1].1 = now }
+    s.log.push((line, now))
+    if s.log.len() > 6 { s.log = std.slice.to_vec(s.log[1..]) }
+}
+
+// ---- What the rules reported ----
+
+/// Whether the walls, buildings or trees at two tiles look different.
+fn differs(a: rules.Tile, b: rules.Tile) -> bool { a.ground != b.ground || a.floors != b.floors }
+
+/// The way a squad most likely walked, for walks whose steps nobody reported.
+fn route(m: rules.Match, u: rules.Stats, from: rules.Spot, to: rules.Spot) -> Vec<rules.Spot> {
+    if from.floor > 0 || to.floor > 0 && from.steps_to(to) == 0 { return [to] }
+    let ground = rules.Spot { floor: 0, ..to }
+    let n = m.board.tiles.len()
+    let cost: Vec<i32> = Vec.filled(n, 999)
+    let back: Vec<u64> = Vec.filled(n, 0)
+    let first = m.board.tile_index(from.x, from.y)
+    let goal = m.board.tile_index(to.x, to.y)
+    let next: Vec<u64> = [first]
+    cost[first] = 0
+    let at: u64 = 0
+    // A tile may be looked at again when a cheaper way to it turns up. Boards are small.
+    while at < next.len() {
+        let here = next[at]
+        at += 1
+        let x = (here % m.board.w.to_u64()).to_i32()
+        let y = (here / m.board.w.to_u64()).to_i32()
+        for side in [(0i32, -1i32), (1, 0), (0, 1), (-1, 0), (1, -1), (1, 1), (-1, 1), (-1, -1)] {
+            if !m.board.has(x + side.0, y + side.1) { continue }
+            if side.0 != 0 && side.1 != 0 && !m.board.corner(u, rules.Spot { x, y }, rules.Spot { x: x + side.0, y: y + side.1 }) { continue }
+            let there = m.board.tile_index(x + side.0, y + side.1)
+            let step = u.step(m.board.tiles[there])
+            if step >= rules.NO_WAY && there != goal { continue }
+            // The wall of a house turns a walk aside as it does in the rules, or the squad is shown going through it.
+            if !u.passes() && !u.has(rules.TRAMPLE) && !m.board.next_to(rules.Spot { x, y }, rules.Spot { x: x + side.0, y: y + side.1 }) { continue }
+            let total = cost[here] + step
+            if total < cost[there] && total < 60 {
+                cost[there] = total
+                back[there] = here
+                next.push(there)
+            }
+        }
+    }
+    let out: Vec<rules.Spot> = []
+    if cost[goal] == 999 { return [to] }
+    let c = goal
+    while c != first {
+        out.push(rules.Spot { x: (c % m.board.w.to_u64()).to_i32(), y: (c / m.board.w.to_u64()).to_i32() })
+        c = back[c]
+    }
+    out.reverse()
+    if to != ground { out.push(to) }
+    if out.is_empty() { [to] } else { out }
+}
+
+/// Makes sure every squad has an actor. A guest hears of the squads only after the match has begun.
+fn Stage.cast_all(mut s: Stage, m: rules.Match) {
+    while s.actors.len() < m.squads.len() { s.actors.push(Actor {}) }
+}
+
+/// Turns the events of the match into cues, and forgets them. `walk` is the way the player chose, if this was
+/// their own order. True if the player could see any of it.
+fn Stage.absorb(mut s: Stage, mut m: rules.Match, book: rules.Book, team: u64, walk: Vec<rules.Spot>) -> bool {
+    s.cast_all(m)
+    // The host's match knows more than its player. They hear what a guest would.
+    let events = m.heard(team, std.mem.take(mut m.events))
+    let before = s.queue.len()
+    let own = s.own_deed(m, events)
+    // Whom the player knows about. Where the others are, or what they aim at, must not show.
+    let told = m.told(team, events)
+    let skill = rules.NO_SKILL
+    let caster: u64 = 0
+    let last: (u64, u64) = (std.u64.MAX, std.u64.MAX)
+    let last_blow: i32 = 0
+    let blasting = false
+    // Walls that fall under a giant, before it is told that it walked. Nobody swings at whoever falls with them.
+    let crumbled: Option<u64> = .None
+    // The people whose deed this is, if it is one. Nobody swings for it.
+    let deed = rules.NO_OATH
+    let i: u64 = 0
+    while i < events.len() {
+        let e = events[i]
+        i += 1
+        match e {
+            .Moved { squad, from, to, .. } => {
+                // Of someone out of sight a guest only knows what it was when last seen.
+                let u = m.stats[if told[squad] { m.squads[squad].kind } else { s.actors[squad].kind }]
+                // Whoever walks out of sight is shown as far as the player could follow. A tunnel or a gate leaves no trace.
+                let out: Option<rules.Spot> = .None
+                if !told[squad] {
+                    for n in events { if n is .Vanished { squad: q, at, .. } && q == squad { out = .Some(at) } }
+                    if out is .None { s.actors[squad].known = false }
+                }
+                let to = if told[squad] { to } else { out ?? from }
+                let gait = match skill {
+                    rules.TUNNEL => Gait.Dig
+                    rules.LEAP => Gait.Jump
+                    rules.GATE => Gait.Vanish
+                    rules.SHOVE => Gait.Thrown
+                    _ => if deed != rules.NO_OATH && rules.OATHS[deed].people == "gnawers" { Gait.Dig } else if deed != rules.NO_OATH { Gait.Thrown } else if u.has(rules.BLINK) { Gait.Vanish } else if u.gait == rules.FLY { Gait.Glide } else { Gait.March }
+                }
+                let way: Vec<rules.Spot> = if from == to || gait != Gait.March { [to] } else if walk.find_index({ p => p == to }) is .None { route(m, u, from, to) } else { walk.clone() }
+                // A walk can end early, when someone hidden stands in the way.
+                if way.find_index({ p => p == to }) is .Some(end) { way.truncate(end + 1) } else { way = [to] }
+                if from != to { way.insert(0, from) ?? {} }
+                let cue: Cue = .Walk { squad, route: way, gait }
+                // Shots at a squad that walks past are reported before the walk itself, and so is what its death set off.
+                let first = if s.queue.find_index({ c => c.kills(squad) }) is .Some(k) { k + 1 } else { s.queue.len() }
+                // Whoever swoops has been hit where it struck, not on its way home.
+                let again = std.slice.to_vec(s.queue[before..]).find_index({ c => c is .Walk { squad: q, .. } && q == squad }) is .Some(_)
+                while !again && first > before && s.queue[first - 1].hits(squad) { first -= 1 }
+                if u.has(rules.TRAMPLE) && crumbled is .Some(k) {
+                    first = std.num.min(first, k)
+                    crumbled = .None
+                }
+                // Each of those shots gets a word, but not one by somebody the player doesn't see: that one names its victim.
+                let k = if skill == rules.NO_SKILL && deed == rules.NO_OATH { first } else { s.queue.len() }
+                while k < s.queue.len() {
+                    if s.queue[k] is .Blow { by, .. } && s.queue[k].hits(squad) && m.stats[m.squads[by].kind].has(rules.OVERWATCH) && m.team_of(by) != m.team_of(squad) {
+                        s.queue.insert(k, .Say { line: "${s.whose(m, book, by)} shot from overwatch" }) ?? {}
+                        k += 1
+                    }
+                    k += 1
+                }
+                s.queue.insert(first, move cue) ?? {}
+            }
+            .Hit { by, squad, at, damage, soaked, .. } => {
+                let wounds: Vec<Wound> = [Wound { squad, damage, soaked, deadly: false, gone: if told[squad] { .None } else { .Some(at) } }]
+                let lost: Vec<u64> = []
+                // Everyone hit by the same blow is hit together.
+                while i < events.len() {
+                    match events[i] {
+                        .Hit { by: b, squad: o, at: p, damage: d, soaked: k, .. } => {
+                            if b != by || (wounds.find_index({ w => w.squad == o }) is .Some(_)) { break }
+                            wounds.push(Wound { squad: o, damage: d, soaked: k, deadly: false, gone: if told[o] { .None } else { .Some(p) } })
+                        }
+                        .Fell { squad: o, .. } => {
+                            let .Some(w) = wounds.find_index({ w => w.squad == o }) else { break }
+                            wounds[w].deadly = true
+                            lost.push(o)
+                        }
+                        _ => break
+                    }
+                    i += 1
+                }
+                let spell = by == caster && skill is rules.FIRESTORM | rules.SHOVE | rules.BREATH
+                let thorns = last == (squad, by) && m.stats[m.squads[by].kind].has(rules.THORNS) && wounds.len() == 1 && damage + soaked < 12
+                let calm = by == squad || spell || thorns || blasting || crumbled is .Some(_) || deed != rules.NO_OATH || s.fallen(m, by)
+                // A blow by somebody unseen names its victim as well, but it hardly ever takes just what poison would.
+                if by == squad && s.actors[squad].sick && wounds.len() == 1 && damage + soaked == m.poison_of(squad) { wounds[0].cause = .Poison }
+                if thorns && last_blow / rules.THORNS_SHARE == damage + soaked && m.stats[m.squads[squad].kind].far == 1 { wounds[0].cause = .Thorns }
+                last = (by, squad)
+                last_blow = damage + soaked
+                // A blow by somebody unseen names its victim as the one who struck, and poison does too.
+                let known = wounds[0].squad != by
+                let touches = !own && wounds[0].cause != Cause.Poison && wounds.any({ w => s.names[m.squads[w.squad].owner] == "You" })
+                s.queue.push(.Blow { by, wounds, skill: if by == caster { skill } else { rules.NO_SKILL }, calm, touches })
+                for o in lost { s.queue.push(.Say { line: if deed != rules.NO_OATH { "${rules.OATHS[deed].name} destroyed ${s.whose(m, book, o).replace("Your ", "your ")}" } else if known { "${s.whose(m, book, by)} destroyed ${s.whose(m, book, o).replace("Your ", "your ")}" } else { "${s.whose(m, book, o)} destroyed" } }) }
+            }
+            .Struck { by, at, damage } => {
+                s.queue.push(.Wreck { by, at, damage, left: m.board.tile(at.x, at.y) })
+            }
+            .Healed { squad, amount, .. } => {
+                // Nothing else heals whoever has just struck.
+                let drains = last.0 == squad && i > 1 && events[i - 2] is .Hit { .. } | .Fell { .. } | .Brimmed { .. } && m.stats[m.squads[squad].kind].has(rules.DRAIN)
+                s.queue.push(.Heal { squad, amount, cause: if drains { .Drain } else { .Plain } })
+            }
+            .Fell { .. } | .Vanished { .. } => {}
+            .Used { squad, skill: k, at, .. } => {
+                skill = k
+                caster = squad
+                s.queue.push(.Say { line: "${s.whose(m, book, squad)} ${if k == rules.BREATH { "breathed ${breath_of(m.stats[m.squads[squad].kind]).0}" } else { "used ${rules.SKILLS[k].name}" }}" })
+                s.queue.push(.Cast { squad, skill: k, at, left: m.board.tile(at.x, at.y) })
+            }
+            .Burned { at } => s.queue.push(.Burn { at })
+            .Trampled { at } => {
+                if crumbled is .None { crumbled = .Some(s.queue.len()) }
+                s.queue.push(.Crumble { at, left: m.board.tile(at.x, at.y) })
+            }
+            .Heard { at, .. } => s.queue.push(.Hark { at, round: m.round })
+            .Exploded { at } => {
+                blasting = true
+                s.queue.push(.Blast { at })
+            }
+            .Happened { what } => s.queue.push(.Change { what })
+            .Swore { player, at } => {
+                deed = m.players[player].people
+                s.queue.push(.Oath { player, at })
+            }
+            .Rose { squad, .. } => if told[squad] {
+                s.queue.push(.Say { line: "${s.whose(m, book, squad)} can fight again" })
+                s.queue.push(.Rise { squad })
+            }
+            .Came { wave, side } => s.queue.push(.Horde { wave, side })
+            .Brimmed { player } => {
+                let yours = s.names[player] == "You"
+                s.queue.push(.Brim { line: if yours { "The blood of your fallen fills the bowl. You can keep your oath." } else { "${bare(s.names[player])}'s bowl is full: they can keep their blood oath, once" }, yours })
+            }
+            .Ambushed { squad, met } => s.queue.push(.Say { line: "${s.whose(m, book, squad)} ${if met { "ran into a hidden enemy" } else { "couldn't finish its order" }}" })
+            .Captured { player } => s.queue.push(.Say { line: if m.goal is .Waves { "The last shrine has fallen" } else if s.names[player] == "You" { "You lost your base" } else { "${s.names[player]} lost their base" } })
+            .Fled { player } => s.queue.push(.Say { line: "${s.names[player]} fled the field" })
+            .Left { player } => s.queue.push(.Say { line: "${s.names[player]} left the match" })
+            .OutOfTime { player } => s.queue.push(.Say { line: if s.away.contains(player) { "${s.names[player]}'s connection is lost, their squads wait this round" } else { "${s.names[player]} ran out of time" } })
+        }
+    }
+    for j in 0..s.actors.len() { s.actors[j].sick = told[j] && m.squads[j].has(rules.POISONED) }
+    s.queue.len() > before
+}
+
+fn Stage.whose(s: Stage, m: rules.Match, book: rules.Book, squad: u64) -> str {
+    let q = m.squads[squad]
+    let id = book.units[q.kind].id.replace("-", " ")
+    if s.names[q.owner] == "You" { "Your $id" } else { "${bare(s.names[q.owner])}'s $id" }
+}
+
+/// Whether these events are the player's own deed. Shots at a squad that walks come before its walk, so the walk or the
+/// skill tells it, and only without one the first blow. One that hides who struck was somebody else's.
+fn Stage.own_deed(s: Stage, m: rules.Match, events: Vec<rules.Event>) -> bool {
+    let mine: fn(rules.Match, Vec<str>, u64) -> bool = { m, names, i => names[m.squads[i].owner] == "You" }
+    for e in events { if e is .Moved { squad, .. } | .Used { squad, .. } | .Struck { by: squad, .. } { return mine(m, s.names, squad) } }
+    for e in events {
+        if e is .Swore { player, .. } { return s.names[player] == "You" }
+        if e is .Hit { by, squad, .. } { return by != squad && mine(m, s.names, by) }
+    }
+    false
+}
+
+/// What a blow did, for the top of the screen: "Wind blades destroyed your Shortbows". Whoever struck unseen stays so.
+/// Of a blow that is not slow only the player's losses are told.
+fn Stage.tell_blow(mut s: Stage, m: rules.Match, book: rules.Book, by: u64, wounds: Vec<Wound>, slow: bool) {
+    let mine: fn(Stage, rules.Match, u64) -> bool = { s, m, i => s.names[m.squads[i].owner] == "You" }
+    let known = wounds[0].squad != by
+    let who = if wounds[0].cause is .Poison { "Poison" } else if !known { "Someone unseen" } else { "${if mine(s, m, by) { "Your " } else { "" }}${title(book.units[m.squads[by].kind].id)}" }
+    for gone in [true, false] {
+        let hit = [w.squad for w in wounds if w.deadly == gone && (mine(s, m, w.squad) && (slow || gone) || s.slowly is .Always)]
+        if hit.is_empty() { continue }
+        // The dearest of the player's own gives its name.
+        let one = hit.find({ i => mine(s, m, i) }) ?? hit[0]
+        for i in hit { if mine(s, m, i) && m.stats[m.squads[i].kind].cost > m.stats[m.squads[one].kind].cost { one = i } }
+        let whom = "${if mine(s, m, one) { "your" } else { "${bare(s.names[m.squads[one].owner])}'s" }} ${title(book.units[m.squads[one].kind].id)}"
+        s.tells.push(Tell { line: "$who ${if gone { "destroyed" } else { "hit" }} $whom${if hit.len() > 1 { " and ${hit.len() - 1} more" } else { "" }}", owner: if known { .Some(m.squads[by].owner) } else { .None }, gone })
+    }
+}
+
+/// Whether the one who strikes is already gone, as when a squad explodes.
+fn Stage.fallen(s: Stage, m: rules.Match, by: u64) -> bool { m.squads[by].hp <= 0 && m.stats[s.actors[by].kind].has(rules.BURST) }
+
+fn Cue.hits(c: Cue, squad: u64) -> bool { c is .Blow { wounds, .. } && (wounds.find_index({ w => w.squad == squad }) is .Some(_)) }
+
+fn Cue.kills(c: Cue, squad: u64) -> bool { c is .Blow { wounds, .. } && (wounds.find_index({ w => w.squad == squad && w.deadly }) is .Some(_)) }
+
+/// Whether a cue is about this squad.
+fn Cue.about(c: Cue, i: u64) -> bool {
+    match c {
+        .Walk { squad, .. } | .Cast { squad, .. } | .Heal { squad, .. } | .Rise { squad } => squad == i
+        .Blow { by, .. } => by == i || c.hits(i)
+        .Wreck { by, .. } => by == i
+        _ => false
+    }
+}
+
+/// Whose deed a cue shows. A blow whose striker nobody knows, or that nobody struck, names its victim, so it is nobody's.
+fn Cue.mover(c: Cue, m: rules.Match) -> Option<u64> {
+    match c {
+        .Blow { by, wounds, .. } => if wounds[0].squad == by { .None } else { .Some(m.squads[by].owner) }
+        .Walk { squad, .. } | .Cast { squad, .. } | .Rise { squad } => .Some(m.squads[squad].owner)
+        .Wreck { by, .. } => .Some(m.squads[by].owner)
+        .Oath { player, .. } => .Some(player)
+        _ => .None
+    }
+}
+
+/// The squad whose deed a cue shows, if the player can tell.
+fn Cue.actor(c: Cue) -> Option<u64> {
+    match c {
+        .Blow { by, wounds, .. } => if wounds[0].squad == by { .None } else { .Some(by) }
+        .Walk { squad, .. } | .Cast { squad, .. } => .Some(squad)
+        .Wreck { by, .. } => .Some(by)
+        _ => .None
+    }
+}
+
+/// Whether this blow is shown slowly.
+fn Stage.dwells(s: Stage, touches: bool) -> bool { s.slowly is .Always || s.slowly is .Touching && touches }
+
+// ---- Playing it ----
+
+/// Moves everything on by `dt` seconds.
+fn Stage.play(mut s: Stage, m: rules.Match, book: rules.Book, team: u64, dt: f32) {
+    // After hours, a thousandth of a second added to `now` alone would count twice or not at all.
+    let was = s.now
+    s.behind += dt
+    s.now += s.behind
+    s.behind -= s.now - was
+    s.shake = std.f32.max(s.shake - dt * 2.5, 0.0)
+    s.due(m, book, s.now)
+    while !s.queue.is_empty() && s.now >= s.busy {
+        if s.walking(s.queue[0]) { break }
+        s.start(m, book, team)
+        s.due(m, book, s.now)
+    }
+    for i in 0..s.actors.len() {
+        s.carry(m, team, i, dt)
+        s.sync(m, i, team)
+    }
+    if s.queue.is_empty() { s.catch_up(m, team) }
+    s.forget(m, team)
+    let now = s.now
+    s.bodies.retain { b => now - b.born < BODY_TIME }
+    s.shots.retain { x => now - x.born < x.time }
+    s.puffs.retain { p => now - p.born < p.time }
+    s.pops.retain { p => now - p.born < POP_TIME }
+}
+
+/// Plays everything that waits at once. The results stay, the show doesn't.
+fn Stage.skip(mut s: Stage, m: rules.Match, book: rules.Book, team: u64) {
+    let forever = s.now + 100_000.0
+    let heard = s.noises.len()
+    let was_brimmed = s.brimmed
+    s.due(m, book, forever)
+    while !s.queue.is_empty() {
+        // Whoever strikes at the end of its walk strikes from there.
+        for a in mut s.actors { if a.doing == WALK { a.arrive() } }
+        s.start(m, book, team)
+        s.due(m, book, forever)
+    }
+    for a in mut s.actors {
+        if a.doing == WALK { a.arrive() }
+        a.held = 0.0
+        a.lift = 0.0
+    }
+    s.shots.clear()
+    s.puffs.clear()
+    s.noises.truncate(heard + 2)
+    if !was_brimmed && s.brimmed && !s.noises.any({ n => n.name == "bowl-full" }) { s.noises.push(Noise { name: "bowl-full", x: m.board.w.to_f32() / 2.0 }) }
+    s.busy = s.now
+    s.shake = 0.0
+}
+
+/// Whether someone a cue is about is still on the way.
+fn Stage.walking(s: Stage, c: Cue) -> bool {
+    for i in 0..s.actors.len() {
+        if s.actors[i].doing == WALK && c.about(i) { return true }
+    }
+    false
+}
+
+/// Does everything whose time has come, the earliest first.
+fn Stage.due(mut s: Stage, m: rules.Match, book: rules.Book, until: f32) {
+    loop {
+        let first: Option<u64> = .None
+        for i in 0..s.todo.len() {
+            if s.todo[i].at <= until && (first is .None || first is .Some(f) && s.todo[i].at < s.todo[f].at) { first = .Some(i) }
+        }
+        let .Some(f) = first else { return }
+        let t = s.todo.remove(f) ?? return
+        s.perform(m, book, t.deed)
+    }
+}
+
+fn Stage.perform(mut s: Stage, m: rules.Match, book: rules.Book, deed: Deed) {
+    let now = s.now
+    match deed {
+        .Hurt { wound, by, calm } => s.hurt(m, book, wound, by, calm)
+        .Mend { squad, amount, cause } => {
+            let a = s.actors[squad].clone()
+            s.actors[squad].hp = std.num.min(a.hp + amount, m.stats[a.kind].hp)
+            s.actors[squad].hit = now
+            s.muster(m, squad)
+            s.pop(a, "+$amount", GOOD, cause)
+        }
+        .Loose(shot) => s.shots.push(Shot { born: now, ..shot })
+        .Cloudy(puff) => s.puffs.push(Puff { born: now, ..puff })
+        .Noise { name, x } => s.noises.push(Noise { name: name.clone(), x })
+        .Ground { x, y, tile } => {
+            let all = m.board.whole(x, y)
+            let changed: Vec<(i32, i32)> = []
+            for j in all.y..all.y + all.h { for i in all.x..all.x + all.w {
+                if s.tiles[m.board.tile_index(i, j)].ground != tile.ground { changed.push((i, j)) }
+            } }
+            s.din.retain { d => !changed.contains((d.at.x, d.at.y)) }
+            let old = s.tiles[m.board.tile_index(x, y)].ground
+            if tile.ground is .Plain && old is .Powder | .Crates | .Hedge { s.scars.push((x.to_f32() + 0.5, y.to_f32() + 0.5, if old is .Powder { 1.25 } else { 0.8 })) }
+            // A house or a great tree changes as one.
+            for j in all.y..all.y + all.h {
+                for i in all.x..all.x + all.w {
+                    let t = m.board.tile_index(i, j)
+                    s.tiles[t] = tile
+                }
+            }
+        }
+    }
+}
+
+/// A number over a squad. A second one stands beside the first, and of three the oldest goes, so each can be read.
+fn Stage.pop(mut s: Stage, a: Actor, move words: str, color: u32, cause: Cause) {
+    let y = a.y - POP_UP
+    let here = [n for n in 0..s.pops.len() if s.pops[n].y == y && (s.pops[n].x - a.x).abs() < 0.24 + 0.005]
+    if here.len() > 1 { let _ = s.pops.remove(here[0]) ?? return }
+    let x = a.x
+    if !here.is_empty() {
+        let last = here[here.len() - 1] - if here.len() > 1 { 1u64 } else { 0 }
+        s.pops[last].x = a.x - 0.24
+        x += 0.24
+    }
+    s.pops.push(Pop { x, y, words, color, born: s.now, cause })
+}
+
+fn Stage.hurt(mut s: Stage, m: rules.Match, book: rules.Book, w: Wound, by: u64, calm: bool) {
+    let now = s.now
+    let a = s.actors[w.squad].clone()
+    let unit = book.units[a.kind]
+    let shield = std.num.max(a.shield - w.soaked, 0)
+    s.actors[w.squad].shield = shield
+    s.actors[w.squad].hit = now
+    s.actors[w.squad].hp = if w.deadly { 0 } else { std.num.max(a.hp - w.damage, 1) }
+    if a.doing != WALK {
+        s.actors[w.squad].doing = FLINCH
+        s.actors[w.squad].since = now
+    }
+    if w.soaked > 0 {
+        s.pops.push(Pop { x: a.x + 0.25, y: a.y - POP_UP - 0.2, words: "${w.soaked}", color: 0x9fdcff, born: now })
+        if shield == 0 {
+            s.puff(0.0, .Shards, a.x, a.y - 0.4, 0.6, 0.6)
+            s.noise(0.0, if unit.stats.guard == rules.SHELL { "shell-cracks" } else { "ward-breaks" }, a.x)
+        } else {
+            s.puff(0.0, .Dome, a.x, a.y - 0.35, 0.6, 0.35)
+        }
+    }
+    if w.damage > 0 {
+        s.pop(a, "-${w.damage}", 0xffffff, w.cause)
+        s.puff(0.0, chips(unit), a.x, a.y - 0.3, 0.45, 0.4)
+    }
+    let from = s.actors[by].x
+    let fell = s.drop(m, w.squad, if calm { a.x } else { from })
+    if fell > 0 { s.noise(0.05, fall_sound(unit), a.x) } else if w.damage > 0 { s.noise(0.05, hurt_sound(unit), a.x) }
+    // The last of a squad: a drum under it, so a kill never sounds like a wound.
+    if w.deadly { s.noise(0.32, "squad-lost", a.x) }
+}
+
+/// What flies off a unit that is hit.
+fn chips(u: rules.UnitType) -> Cloud {
+    if u.stats.has(rules.CLOCKWORK) { return .Cogs }
+    if u.stats.class == rules.ENGINE { return .Sparks }
+    match u.id {
+        "corpse-lights" => return .Sparks
+        "oakwalkers" | "old-oak" | "thorn-guard" => return .Planks
+        "gargoyles" => return .Rubble
+        "ghouls" | "shamblers" | "gravediggers" => return .Blood
+        _ => {}
+    }
+    match u.faction {
+        "undead" => .Bones
+        "sporelings" => .Spores
+        "hive" => .Slime
+        _ => if u.stats.armour >= 3 { .Sparks } else { .Blood }
+    }
+}
+
+/// Lays down the fighters that fell, those nearest to `from` first. Returns how many.
+fn Stage.drop(mut s: Stage, m: rules.Match, i: u64, from: f32) -> i32 {
+    let a = s.actors[i].clone()
+    let left = std.num.max(living(a.hp, m.stats[a.kind]), 0).to_u64()
+    let fell: i32 = 0
+    while s.actors[i].fighters.len() > left {
+        let first: u64 = 0
+        for f in 1..s.actors[i].fighters.len() {
+            if (a.x + s.actors[i].fighters[f].x - from).abs() < (a.x + s.actors[i].fighters[first].x - from).abs() { first = f }
+        }
+        let f = s.actors[i].fighters.remove(first) ?? break
+        s.bodies.push(Body { kind: a.kind, owner: a.owner, x: a.x + f.x, y: a.y + f.y, face: a.face, seed: f.seed, born: s.now + f.late * RAGGED })
+        fell += 1
+    }
+    fell
+}
+
+/// The fighters still standing with this much health.
+fn living(hp: i32, u: rules.Stats) -> i32 { (hp + u.health - 1) / u.health }
+
+/// Gives a squad as many fighters as its health says, in a fresh formation if the number changed.
+fn Stage.muster(mut s: Stage, m: rules.Match, i: u64) {
+    let n = std.num.max(living(s.actors[i].hp, m.stats[s.actors[i].kind]), 0)
+    let old = s.actors[i].fighters.len()
+    if old == n.to_u64() { return }
+    let fresh = formation(n, i.to_u32() + 1)
+    for f in 0..fresh.len() {
+        if f >= old { continue }
+        // Those already there walk to their new place.
+        let was = s.actors[i].fighters[f]
+        fresh[f].x = was.x
+        fresh[f].y = was.y
+    }
+    s.actors[i].fighters = fresh
+}
+
+/// Brings an actor in line with the match, unless something about it still has to be shown.
+fn Stage.sync(mut s: Stage, m: rules.Match, i: u64, team: u64) {
+    if s.actors[i].doing == WALK || s.now < s.actors[i].held { return }
+    for c in s.queue {
+        if c.about(i) { return }
+    }
+    for t in s.todo {
+        if t.deed is .Hurt { wound, .. } && wound.squad == i || t.deed is .Mend { squad, .. } && squad == i { return }
+    }
+    let q = m.squads[i]
+    let seen = q.hp > 0 && m.sees(team, i)
+    let was = s.actors[i].seen
+    s.actors[i].seen = seen
+    if !seen && s.actors[i].known { s.remember(m, i, team) }
+    s.actors[i].known = seen
+    if !seen { return }
+    let (x, y) = home(q.at)
+    let moved = s.actors[i].at != q.at
+    s.actors[i].kind = q.kind
+    s.actors[i].owner = q.owner
+    s.actors[i].hp = q.hp
+    s.actors[i].shield = q.shield + q.barrier
+    if was && moved {
+        // Put somewhere else before the match, or thrown there by a falling floor.
+        s.walk(m, i, [q.at], .Glide, 0.2)
+    } else if s.actors[i].doing == REST {
+        s.actors[i].at = q.at
+        s.actors[i].x = x
+        s.actors[i].y = y
+        if !was { s.actors[i].face = if x * 2.0 < m.board.w.to_f32() { 1.0 } else { -1.0 } }
+    }
+    s.muster(m, i)
+}
+
+/// Takes over what nobody reported: tiles that changed, and shrines that changed hands.
+fn Stage.catch_up(mut s: Stage, m: rules.Match, team: u64) {
+    if !s.todo.is_empty() { return }
+    for t in 0..s.tiles.len() {
+        if s.tiles[t] == m.board.tiles[t] { continue }
+        if m.board.tiles[t].spores && !s.tiles[t].spores {
+            let at = m.board.spot(t * rules.FLOORS.to_u64())
+            let (x, y) = home(at)
+            if m.sees_tile(team, at.x, at.y) { s.puff(chance(t.to_u32()) * 0.4, .Spores, x, y, 0.7, 1.2) }
+        }
+        s.tiles[t] = m.board.tiles[t]
+    }
+    for i in 0..m.shrines.len() {
+        if s.shrines[i] == m.shrines[i].team { continue }
+        s.shrines[i] = m.shrines[i].team
+        let x = m.shrines[i].at.x.to_f32() + 0.5
+        s.puff(0.0, .Ring, x, m.shrines[i].at.y.to_f32() + 0.5, 1.0, 0.8)
+        s.noise(0.0, if m.shrines[i].team == .Some(team) { "shrine-ours" } else { "shrine-theirs" }, x)
+    }
+}
+
+/// Moves an actor along its way and ends what it was doing.
+fn Stage.carry(mut s: Stage, m: rules.Match, team: u64, i: u64, dt: f32) {
+    let now = s.now
+    let a = s.actors[i].clone()
+    let age = now - a.since
+    if a.doing == WALK {
+        let t = age / std.f32.max(a.pace, 0.01)
+        let (x, y) = along(a.trail, if a.gait == .Vanish || a.gait == .Dig { if t < 0.5 { 0.0 } else { 1.0 } } else { t })
+        a.x = x
+        a.y = y
+        a.lift = if a.gait == .Jump { 1.1 * std.f32.sin(std.f32.clamp(t, 0.0, 1.0) * std.f32.PI) } else { 0.0 }
+        if m.squads[i].hp <= 0 || m.team_of(i) != team {
+            let tx = std.num.clamp(x.to_i32(), 0, m.board.w - 1)
+            let ty = std.num.clamp(y.to_i32(), 0, m.board.h - 1)
+            a.seen = m.sees_tile(team, tx, ty)
+        }
+        // The last fighter arrives a little later than the first.
+        if age >= a.pace + if a.fighters.len() > 1 { RAGGED } else { 0.0 } { a.arrive() }
+    } else if a.doing == STRIKE && age > SWING_TIME + RAGGED || a.doing == FLINCH && age > FLINCH_TIME + RAGGED || a.doing == BREATHE && age > BREATH_TIME {
+        a.doing = REST
+    }
+    a.clear = if a.seen { std.f32.min(a.clear + dt * 6.0, 1.0) } else { std.f32.max(a.clear - dt * 5.0, 0.0) }
+    for f in mut a.fighters {
+        f.x = mix(f.x, f.to_x, dt * 6.0)
+        f.y = mix(f.y, f.to_y, dt * 6.0)
+    }
+    s.actors[i] = a
+}
+
+fn Actor.arrive(mut a: Actor) {
+    let (x, y) = along(a.trail, 1.0)
+    a.x = x
+    a.y = y
+    a.lift = 0.0
+    a.doing = REST
+}
+
+/// The place at share `t` of a way.
+fn along(trail: Vec<(f32, f32)>, t: f32) -> (f32, f32) {
+    let last = trail.len() - 1
+    let p = std.f32.clamp(t, 0.0, 1.0) * last.to_f32()
+    let i = std.num.min(p.to_u64(), last)
+    if i == last { return trail[last] }
+    let part = p - i.to_f32()
+    (mix(trail[i].0, trail[i + 1].0, part), mix(trail[i].1, trail[i + 1].1, part))
+}
+
+/// Sends an actor along a way.
+fn Stage.walk(mut s: Stage, m: rules.Match, i: u64, spots: Vec<rules.Spot>, gait: Gait, pace: f32) {
+    let trail: Vec<(f32, f32)> = []
+    if s.actors[i].clear > 0.0 || s.actors[i].seen { trail.push((s.actors[i].x, s.actors[i].y)) }
+    for p in spots {
+        let (x, y) = home(p)
+        trail.push((x, y))
+    }
+    if trail.len() == 1 { trail.push(trail[0]) }
+    let dx = trail[trail.len() - 1].0 - trail[0].0
+    s.actors[i].at = spots[spots.len() - 1]
+    s.actors[i].trail = trail
+    s.actors[i].gait = gait
+    s.actors[i].pace = pace
+    s.actors[i].doing = WALK
+    s.actors[i].since = s.now
+    if dx.abs() > 0.2 && gait != Gait.Thrown { s.actors[i].face = std.f32.signum(dx) }
+}
+
+/// Turns someone towards a place.
+fn Stage.look_at(mut s: Stage, i: u64, x: f32) {
+    if (x - s.actors[i].x).abs() > 0.3 { s.actors[i].face = std.f32.signum(x - s.actors[i].x) }
+}
+
+/// The health and shield a squad had before what still waits to be shown.
+fn Stage.before(s: Stage, q: rules.Squad, squad: u64) -> (i32, i32) {
+    let hp = q.hp
+    let shield = q.shield + q.barrier
+    for c in s.queue {
+        match c {
+            .Heal { squad: i, amount } => if i == squad { hp -= amount }
+            .Blow { wounds, .. } => {
+                for w in wounds {
+                    if w.squad == squad {
+                        hp += w.damage
+                        shield += w.soaked
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (std.num.max(hp, 1), shield)
+}
+
+/// Dresses an actor as the squad was before what still waits to be shown.
+fn Stage.dress(mut s: Stage, m: rules.Match, i: u64) {
+    let q = m.squads[i]
+    s.actors[i].kind = q.kind
+    s.actors[i].owner = q.owner
+    let (hp, shield) = s.before(q, i)
+    s.actors[i].hp = hp
+    s.actors[i].shield = shield
+    s.actors[i].clear = 0.0
+    s.muster(m, i)
+}
+
+/// Puts someone new where the match says, as when a hidden squad gives itself away by a shot.
+fn Stage.appear(mut s: Stage, m: rules.Match, team: u64, i: u64) {
+    let q = m.squads[i]
+    if s.actors[i].seen && s.actors[i].hp > 0 || !m.sees(team, i) { return }
+    // The dead only come into sight to be seen falling.
+    if q.hp <= 0 && (s.queue.find_index({ c => c.kills(i) }) is .None) { return }
+    s.dress(m, i)
+    let (x, y) = home(q.at)
+    s.actors[i].at = q.at
+    s.actors[i].x = x
+    s.actors[i].y = y
+    s.actors[i].doing = REST
+    s.actors[i].seen = true
+}
+
+/// Begins the next cue: plans its deeds and says how long the one after it waits.
+fn Stage.start(mut s: Stage, m: rules.Match, book: rules.Book, team: u64) {
+    if !(s.queue[0] is .Walk { .. }) {
+        for i in 0..s.actors.len() {
+            if s.queue[0].about(i) { s.appear(m, team, i) }
+        }
+    }
+    // Before a blow that matters both squads are marked for a moment, and the view can get there.
+    if s.queue[0] is .Blow { wounds, calm, touches, .. } && s.dwells(touches) && !s.led {
+        s.led = true
+        s.mover = s.queue[0].mover(m)
+        s.fight = true
+        s.acting = s.queue[0].actor()
+        s.scene = [w.squad for w in wounds]
+        if wounds[0].gone is .None { s.focus = .Some((s.actors[wounds[0].squad].x, s.actors[wounds[0].squad].y)) }
+        if !calm { return s.busy = s.now + LEAD }
+    }
+    let cue = s.queue.remove(0) ?? return
+    // What has no place belongs to what was shown before it, such as the words after a blow.
+    if !(cue is .Say { .. } | .Heal { .. } | .Brim { .. } | .Burn { .. } | .Horde { .. } | .Rise { .. } | .Oath { at: .None, .. }) {
+        s.mover = cue.mover(m)
+        s.fight = !(cue is .Walk { .. })
+        s.acting = cue.actor()
+        if !s.led { s.scene = [] }
+    }
+    let slow = std.mem.take(mut s.led)
+    match cue {
+        .Walk { squad, route: way, gait } => {
+            let known = s.actors[squad].seen && s.actors[squad].hp > 0
+            if !known {
+                // Someone new comes into sight.
+                s.dress(m, squad)
+                s.actors[squad].seen = false
+            }
+            let unit = book.units[s.actors[squad].kind]
+            let steps = std.num.max(way.len().to_i32() - 1, 1).to_f32()
+            let far = way[0].steps_to(way[way.len() - 1]).to_f32()
+            let pace = match gait {
+                .March => std.f32.min(steps * STEP_TIME * if unit.stats.gait == rules.HOOF { 0.75 } else { 1.0 }, WALK_MOST)
+                .Glide => std.f32.min(0.2 + far * 0.08, WALK_MOST)
+                .Thrown => 0.22
+                .Jump => 0.42
+                _ => 0.5
+            }
+            let (x, y) = home(way[0])
+            let (to_x, to_y) = home(way[way.len() - 1])
+            // Its first place is where it already stands.
+            let on = if known && way.len() > 1 { std.slice.to_vec(way[1..]) } else { way.clone() }
+            s.walk(m, squad, on, gait, pace)
+            match gait {
+                .March | .Glide => {
+                    let end = way[way.len() - 1]
+                    let wet = unit.stats.gait != rules.FLY && end.floor == 0 && s.tiles[m.board.tile_index(end.x, end.y)].ground is .Water | .Ford | .Marsh
+                    s.noise(0.0, if wet { "step-water" } else { step_sound(unit) }, x)
+                }
+                .Vanish => {
+                    s.puff(0.0, .Portal, x, y - 0.3, 0.7, 0.5)
+                    s.puff(0.22, .Portal, to_x, to_y - 0.3, 0.7, 0.5)
+                    s.noise(0.0, "blink", x)
+                }
+                .Dig => {
+                    s.puff(0.0, .Dust, x, y, 0.8, 0.7)
+                    s.puff(0.25, .Dust, to_x, to_y, 0.9, 0.8)
+                }
+                .Jump => {
+                    s.puff(pace, .Dust, to_x, to_y, 0.6, 0.5)
+                }
+                .Thrown => s.puff(0.0, .Dust, x, y, 0.6, 0.5)
+            }
+            s.focus = .Some((to_x, to_y))
+            s.busy = s.now + std.f32.min(pace, 0.2)
+        }
+        .Blow { by, wounds, skill, calm, .. } => {
+            s.blow(m, book, by, wounds, skill, calm)
+            if slow { s.busy += HOLD }
+            s.tell_blow(m, book, by, wounds, slow)
+        }
+        .Wreck { by, at, damage, left } => {
+            let unit = book.units[s.actors[by].kind]
+            let (x, y) = home(at)
+            let land = s.swing(m, book, by, [(x, y)], at.steps_to(s.actors[by].at), false)
+            let old = s.tiles[m.board.tile_index(at.x, at.y)]
+            // The blast comes next and does the rest.
+            if old.ground is .Powder {
+                s.busy = s.now + land
+                return
+            }
+            s.at(land, .Ground { x: at.x, y: at.y, tile: left })
+            s.puff(land, debris(old), x, y - 0.2, 0.7, 0.8)
+            s.puff(land, .Dust, x, y, if differs(old, left) { 1.3 } else { 0.7 }, 1.0)
+            s.noise(land, if !differs(old, left) { if unit.stats.attack == rules.SIEGE { "boulder-hit" } else { "blunt-hit" } } else if old.ground is .Building { "tower-collapse" } else if old.ground is .Forest { "tree-falls" } else { "wall-collapse" }, x)
+            s.shake = if differs(old, left) { 0.8 } else { s.shake }
+            s.pops.push(Pop { x, y: y - POP_UP, words: "-$damage", color: 0xffe2a8, born: s.now + land })
+            s.focus = .Some((x, y))
+            s.busy = s.now + land + 0.3
+        }
+        .Cast { squad, skill, at, left } => s.cast(m, book, squad, skill, at, left)
+        .Heal { squad, amount, cause } => {
+            s.at(0.0, .Mend { squad, amount, cause })
+            s.puff(0.0, .Light, s.actors[squad].x, s.actors[squad].y, 0.7, 0.8)
+            s.noise(0.0, "heal", s.actors[squad].x)
+            s.busy = s.now + 0.15
+        }
+        .Burn(at) => {
+            let (x, y) = home(at)
+            s.puff(0.0, .Fire, x, y, 1.0, 1.3)
+            s.puff(0.4, .Smoke, x, y - 0.3, 0.9, 1.4)
+            s.at(0.6, .Ground { x: at.x, y: at.y, tile: rules.Tile { ground: match s.tiles[m.board.tile_index(at.x, at.y)].ground { .Forest => .Stumps, .Crops => .Stubble, _ => .Plain }, house: m.board.tile(at.x, at.y).house } })
+            s.noise(0.0, if s.tiles[m.board.tile_index(at.x, at.y)].ground is .Crops { "crops-burn" } else { "tree-burns" }, x)
+            s.busy = s.now + 0.15
+        }
+        .Blast { at } => {
+            let (x, y) = home(at)
+            s.puff(0.0, .Light, x, y - 0.2, 1.9, 0.3)
+            s.puff(0.0, .Ring, x, y, 1.7, 0.35)
+            for (dx, dy) in [(0.0f32, 0.0f32), (0.6, 0.3), (-0.6, 0.2), (0.1, -0.6)] {
+                s.puff(0.05, .Fire, x + dx, y + dy, 1.2, 0.9)
+                s.puff(0.5, .Smoke, x + dx, y + dy - 0.4, 1.3, 1.9)
+            }
+            s.puff(0.0, .Sparks, x, y - 0.2, 1.6, 0.8)
+            s.puff(0.0, .Rubble, x, y - 0.2, 1.1, 0.9)
+            for j in at.y - 1..at.y + 2 {
+                for i in at.x - 1..at.x + 2 {
+                    if !m.board.has(i, j) { continue }
+                    let whole = m.board.whole(i, j)
+                    let old = s.tiles[m.board.tile_index(i, j)]
+                    // What burns, and the next barrels, have their own turn.
+                    if (i, j) != (at.x, at.y) && (old.hp == 0 || old.ground is .Powder) { continue }
+                    for v in whole.y..whole.y + whole.h {
+                        for u in whole.x..whole.x + whole.w { s.at(0.08, .Ground { x: u, y: v, tile: m.board.tile(u, v) }) }
+                    }
+                }
+            }
+            s.noise(0.0, "powder-explodes", x)
+            s.shake = 1.0
+            s.focus = .Some((x, y))
+            s.busy = s.now + 0.25
+        }
+        .Crumble { at, left } => {
+            let (x, y) = home(at)
+            let big = s.tiles[m.board.tile_index(at.x, at.y)].ground is .Building | .Wall
+            s.at(0.12, .Ground { x: at.x, y: at.y, tile: left })
+            let whole = m.board.whole(at.x, at.y)
+            let bits = debris(s.tiles[m.board.tile_index(at.x, at.y)])
+            for v in whole.y..whole.y + whole.h {
+                for u in whole.x..whole.x + whole.w {
+                    s.wreck(0.1, bits, u, v)
+                }
+            }
+            s.noise(0.05, if big { "tower-collapse" } else { "wall-collapse" }, x)
+            s.shake = std.f32.max(s.shake, if big { 0.7 } else { 0.3 })
+            s.focus = .Some((x, y))
+            s.busy = s.now + 0.12
+        }
+        .Change { what } => {
+            let e = m.board.happenings[what].clone()
+            let wet = e.tile.ground is .Water | .Ford | .Marsh
+            s.say(e.text.clone())
+            for y in e.y..e.y + e.h {
+                for x in e.x..e.x + e.w {
+                    let late = chance((y * 64 + x).to_u32()) * 0.7
+                    s.at(late + 0.1, .Ground { x, y, tile: m.board.tile(x, y) })
+                    s.puff(late, if wet { .Splash } else { .Dust }, x.to_f32() + 0.5, y.to_f32() + 0.5, 1.0, 1.0)
+                }
+            }
+            let x = e.x.to_f32() + e.w.to_f32() / 2.0
+            s.noise(0.0, if wet { "flood" } else { "tower-collapse" }, x)
+            s.shake = 0.8
+            s.focus = .Some((x, e.y.to_f32() + e.h.to_f32() / 2.0))
+            s.busy = s.now + 1.1
+        }
+        .Oath { player, at } => s.keep(m, player, at)
+        .Rise { squad } => s.rise(m, squad)
+        .Hark { at, round } => s.hark(m, team, at, round)
+        .Horde { wave, side } => s.horde(m, wave, side)
+        .Brim { line, yours } => {
+            s.say(line.clone())
+            s.noise(0.0, "bowl-full", m.board.w.to_f32() / 2.0)
+            if yours { s.brimmed = true }
+        }
+        .Say { line } => s.say(line.clone())
+    }
+}
+
+/// Lets a squad strike at some places, with arrows or whatever it shoots. Returns when it lands.
+fn Stage.swing(mut s: Stage, m: rules.Match, book: rules.Book, by: u64, marks: Vec<(f32, f32)>, far: i32, storm: bool) -> f32 {
+    let a = s.actors[by].clone()
+    let unit = book.units[a.kind]
+    let (tx, ty) = marks[0]
+    s.look_at(by, tx)
+    s.actors[by].doing = STRIKE
+    s.actors[by].since = s.now
+    // A long pike reaches two tiles, but nothing flies.
+    let shoots = unit.stats.far > 1 && unit.stats.attack != SPEAR
+    s.actors[by].toward = if shoots { (0.0, 0.0) } else { ((tx - a.x) * 0.45, (ty - a.y) * 0.45) }
+    let land = SWING_TIME * SWING_LAND
+    if !shoots { return land + RAGGED * 0.4 }
+    let missile = missile_of(unit)
+    let away = far.to_f32()
+    let (time, arc): (f32, f32) = match missile {
+        .Boulder | .Ball | .Skull | .Egg | .Pod | .Water | .Ice => (0.35 + 0.06 * away, 0.5 + 0.28 * away)
+        .Glob if unit.stats.attack == rules.SIEGE => (0.35 + 0.06 * away, 0.5 + 0.28 * away)
+        .Orb | .Flame | .Leaf | .Glob => (0.14 + 0.05 * away, 0.1)
+        .Bullet => (0.04 + 0.02 * away, 0.0)
+        .Ray | .Lightning => (0.32, 0.0)
+        .Wave => (0.2 + 0.06 * away, 0.0)
+        _ => (0.12 + 0.045 * away, 0.08 + 0.13 * away)
+    }
+    s.noise(land, shot_sound(unit), a.x)
+    let rounds = if storm { 3u32 } else { 1 }
+    for f in a.fighters {
+        for r in 0..rounds {
+            let k = f.seed * 8 + r
+            let mark = marks[(chance(k + 3) * marks.len().to_f32() * 0.999).to_u64()]
+            let shot = Shot {
+                missile
+                x: a.x + f.x, y: a.y + f.y - 0.62 * PEOPLE
+                to_x: mark.0 + (chance(k) - 0.5) * 0.7, to_y: mark.1 + (chance(k + 1) - 0.6) * 0.45
+                arc, born: 0.0, time, hue: magic_hue(unit)
+            }
+            s.at(land + f.late * RAGGED + r.to_f32() * 0.07, .Loose(shot))
+        }
+    }
+    // Light is there at once.
+    land + if missile is .Ray | .Lightning { 0.05 } else { time } + RAGGED * 0.5
+}
+
+fn Stage.blow(mut s: Stage, m: rules.Match, book: rules.Book, by: u64, wounds: Vec<Wound>, skill: u64, calm: bool) {
+    for w in wounds {
+        let .Some(at) = w.gone else { continue }
+        let (x, y) = home(at)
+        s.actors[w.squad].at = at
+        s.actors[w.squad].x = x
+        s.actors[w.squad].y = y
+    }
+    let first = s.actors[wounds[0].squad].clone()
+    let unit = book.units[s.actors[by].kind]
+    let marks = [(s.actors[w.squad].x, s.actors[w.squad].y) for w in wounds]
+    let land: f32 = 0.06
+    if calm {
+        if s.fallen(m, by) {
+            s.puff(0.0, .Fire, s.actors[by].x, s.actors[by].y, 1.3, 0.7)
+            s.noise(0.0, "boulder-hit", s.actors[by].x)
+            s.shake = 0.6
+        }
+    } else {
+        land = s.swing(m, book, by, if skill == rules.VOLLEY { marks } else { [marks[0]] }, first.at.steps_to(s.actors[by].at), skill == rules.VOLLEY)
+        s.noise(land, hit_sound(unit, m.stats[first.kind].armour), first.x)
+        s.roar(unit, by)
+        let missile = missile_of(unit)
+        if unit.stats.far > 1 {
+            let burst: Option<Cloud> = match missile { .Water => .Some(.Splash), .Ice => .Some(.Shards), .Pod => .Some(.Spores), .Glob => .Some(.Slime), .Skull => .Some(.Bones), _ => .None }
+            if burst is .Some(cloud) { s.puff(land, cloud, first.x, first.y - 0.2, 1.0, 0.8) }
+        }
+        if unit.stats.attack == rules.SIEGE {
+            if !(missile is .Water | .Wave) { s.puff(land, .Dust, first.x, first.y, 1.0, 0.8) }
+            s.shake = 0.35
+        }
+        if unit.stats.attack == MAGIC && missile != .Glob { s.puff(land, if unit.faction is "undead" | "vampires" { .Curse } else { .Light }, first.x, first.y, 0.6, 0.4) }
+        if unit.stats.has(rules.BURN) { s.puff(land, .Fire, first.x, first.y, 0.7, 0.7) }
+        if unit.stats.has(rules.SPLASH) { s.puff(land, .Ring, first.x, first.y, 1.5, 0.4) }
+        if skill == rules.DEADEYE { s.puff(land, .Sparks, first.x, first.y - 0.4, 0.9, 0.5) }
+        s.actors[by].held = s.now + SWING_TIME + RAGGED
+    }
+    let deadly = false
+    for i in 0..wounds.len() {
+        let w = wounds[i]
+        deadly = deadly || w.deadly
+        s.at(land + i.to_f32() * 0.05, .Hurt { wound: w, by, calm })
+        if !calm { s.look_at(w.squad, s.actors[by].x) }
+    }
+    s.focus = .Some((first.x, first.y))
+    s.busy = s.now + land + if deadly { 0.4 } else if calm { 0.2 } else { 0.3 }
+}
+
+/// What comes out of a dragon's mouth, by what its blows do: in words, as it flies, where it lands, and how it sounds.
+fn breath_of(u: rules.Stats) -> (str, Missile, Cloud, str) {
+    if u.has(rules.BURN) { ("fire", .Flame, .Fire, "breath-fire") } else if u.has(rules.CHILL) { ("frost", .Ice, .Shards, "breath-frost") } else if u.has(rules.PIERCE) { ("sunlight", .Ray, .Sparks, "breath-light") } else if u.has(rules.DREAD) { ("the cold of the grave", .Orb, .Curse, "breath-grave") } else { ("water", .Water, .Splash, "breath-water") }
+}
+
+/// Where a dragon's mouth is while it breathes, in front of its feet and above them: as the breath leaves it, and a
+/// moment later, when the neck is `stretched`. In tiles of its sheet, which the board draws at `PEOPLE` of their size.
+/// Measured from its frames 3 and 4.
+fn mouth_of(id: str, stretched: bool) -> (f32, f32) {
+    match id {
+        "chained-dragon" => if stretched { (1.65, -0.04) } else { (1.57, 0.36) }
+        // A beam stands while the head comes down, so the first one starts halfway.
+        "sun-serpent" => if stretched { (1.68, 0.92) } else { (1.60, 1.19) }
+        "frost-dragon" => if stretched { (1.65, 0.14) } else { (1.58, 0.58) }
+        "bone-dragon" => if stretched { (1.80, 0.22) } else { (1.76, 0.68) }
+        "sea-drake" => if stretched { (1.49, 0.30) } else { (1.30, 0.82) }
+        _ => (1.2, 0.9)
+    }
+}
+
+/// The board as the player sees it now, with what is about to change. In `m` whatever a breath burns is gone already.
+fn Stage.ground(s: Stage, m: rules.Match) -> rules.Board {
+    let b = rules.Board { tiles: s.tiles.clone(), ..m.board.clone() }
+    for t in s.todo { if t.deed is .Ground { x, y, tile } { b.tiles[b.tile_index(x, y)] = tile } }
+    b
+}
+
+/// What a skill looks like before its results arrive.
+fn Stage.cast(mut s: Stage, m: rules.Match, book: rules.Book, i: u64, skill: u64, at: rules.Spot, left: rules.Tile) {
+    let a = s.actors[i].clone()
+    let (x, y) = home(at)
+    let reach = rules.SKILLS[skill].range.to_f32()
+    let noise = ""
+    let wait: f32 = 0.35
+    s.focus = .Some((x, y))
+    match skill {
+        rules.RALLY => {
+            s.puff(0.0, .Ring, a.x, a.y, reach + 0.7, 0.8)
+            s.touch_all(m, i, true, reach, .Light)
+            noise = "rally-horn"
+        }
+        rules.WARCRY => {
+            s.puff(0.0, .Ring, a.x, a.y, reach + 0.7, 0.6)
+            s.touch_all(m, i, false, reach, .Curse)
+            s.shake = 0.4
+            noise = match book.units[a.kind].id { "banshees" => "wail", "mountain-king" => "war-cry@70", _ => "war-cry" }
+        }
+        rules.SNARE => {
+            // Every people has its own way to hold somebody.
+            match book.units[a.kind].faction {
+                "hive" => {
+                    s.puff(0.0, .Web, x, y, 1.0, 1.5)
+                    noise = "web"
+                }
+                "water-elves" => {
+                    s.puff(0.0, .Net, x, y, 1.0, 1.5)
+                    noise = "web"
+                }
+                "tidefolk" => {
+                    s.puff(0.0, .Splash, x, y, 1.0, 0.8)
+                    s.puff(0.0, .Arms, x, y, 1.0, 1.4)
+                    noise = "roots"
+                }
+                "ryole-beasts" => {
+                    s.puff(0.0, .Rubble, x, y, 1.1, 1.0)
+                    s.puff(0.0, .Dust, x, y, 1.1, 1.2)
+                    noise = "wall-collapse"
+                }
+                _ => {
+                    s.puff(0.0, .Roots, x, y, 1.0, 1.4)
+                    noise = "roots"
+                }
+            }
+        }
+        rules.FIRESTORM => {
+            for side in [(0.0f32, 0.0f32), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] { s.puff(0.3 + chance((side.0 * 3.0 + side.1 + 9.0).to_u32()) * 0.2, .Fire, x + side.0, y + side.1, 1.0, 1.1) }
+            s.at(0.0, .Loose(Shot { missile: .Flame, x: a.x, y: a.y - 0.8, to_x: x, to_y: y, arc: 1.4, born: 0.0, time: 0.35 }))
+            s.noise(0.3, "fire", x)
+            noise = "magic-bolt"
+        }
+        rules.BREATH => {
+            let (_, missile, cloud, sound) = breath_of(book.units[a.kind].stats)
+            s.look_at(i, x)
+            s.actors[i].doing = BREATHE
+            s.actors[i].since = s.now
+            let out = BREATH_TIME * BREATH_LAND
+            let foot = if a.fighters.is_empty() { 0.0 } else { a.fighters[0].y }
+            for t in s.ground(m).breath_tiles(a.at, at) {
+                let (tx, ty) = home(t)
+                let far = 0.06 * a.at.steps_to(t).to_f32()
+                // It pours for a while. The second burst flies while the neck comes down.
+                for n in 0..3i32 {
+                    let (front, up) = mouth_of(book.units[a.kind].id, n > 0)
+                    s.at(out + 0.13 * n.to_f32(), .Loose(Shot { missile, x: a.x + front * PEOPLE * s.actors[i].face, y: a.y + foot - up * PEOPLE, to_x: tx, to_y: ty, arc: 0.0, born: 0.0, time: 0.12 + far, hue: magic_hue(book.units[a.kind]) }))
+                }
+                s.puff(out + 0.12 + far, cloud, tx, ty, 1.0, 0.9)
+            }
+            // It draws in air first, so the stream is heard when the cone is drawn.
+            s.noise(0.0, sound, x)
+            s.shake = 0.3
+            wait = out + 0.35
+        }
+        rules.SURGE | rules.BARRIER => {
+            s.puff(0.0, if skill == rules.SURGE { .Light } else { .Dome }, x, y - 0.3, 0.8, 0.9)
+            noise = if skill == rules.SURGE { "heal" } else { "ward-up" }
+        }
+        rules.SMOKE => {
+            for side in [(0.0f32, 0.0f32), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0)] { s.puff(0.0, .Smoke, a.x + side.0, a.y + side.1, 1.0, 1.6) }
+            noise = "smoke"
+        }
+        rules.TUNNEL => noise = "tunnel"
+        rules.LEAP => noise = "leap"
+        rules.SHOVE => {
+            s.look_at(i, x)
+            s.actors[i].doing = STRIKE
+            s.actors[i].since = s.now
+            s.actors[i].toward = ((x - a.x) * 0.4, (y - a.y) * 0.4)
+            s.puff(0.25, .Dust, x, y, 0.7, 0.5)
+            noise = "blunt-hit"
+        }
+        rules.FORTIFY => {
+            s.puff(0.0, .Dust, x, y, 1.0, 0.8)
+            s.at(0.3, .Ground { x: at.x, y: at.y, tile: left })
+            noise = "build-up"
+        }
+        rules.VOLLEY | rules.DEADEYE | rules.FLURRY => {
+            s.puff(0.0, .Ring, a.x, a.y, 0.8, 0.4)
+            wait = 0.2
+        }
+        rules.GATE => {
+            s.puff(0.0, .Portal, a.x, a.y - 0.3, 0.9, 0.7)
+            noise = "blink"
+        }
+        rules.RAISE => {
+            s.puff(0.0, .Curse, a.x, a.y, 0.9, 1.0)
+            noise = "raise"
+        }
+        rules.WIND => {
+            s.puff(0.0, .Sparks, x, y - 0.3, 0.9, 0.9)
+            s.puff(0.0, .Ring, x, y, 0.8, 0.5)
+            noise = "wind-up"
+        }
+        rules.BLOOM => {
+            for side in [(0.0f32, 0.0f32), (1.0, 0.0), (-1.0, 0.0), (0.0, 1.0), (0.0, -1.0), (1.4, 1.0), (-1.4, 1.0), (1.4, -1.0), (-1.4, -1.0)] { s.puff(chance((side.0 * 3.0 + side.1 * 7.0 + 12.0).to_u32()) * 0.3, .Spores, x + side.0, y + side.1, 1.0, 1.4) }
+            noise = "bloom"
+        }
+        rules.HEX => {
+            s.puff(0.0, .Curse, x, y, 0.9, 1.1)
+            noise = "hex"
+        }
+        _ => {}
+    }
+    if !noise.is_empty() { s.noise(0.0, noise, a.x) }
+    s.actors[i].held = s.now + 0.6
+    s.busy = s.now + wait
+}
+
+/// A small cloud over every squad a cry reaches: friends, or enemies.
+fn Stage.touch_all(mut s: Stage, m: rules.Match, i: u64, friends: bool, reach: f32, cloud: Cloud) {
+    let team = m.players[s.actors[i].owner].team
+    for j in 0..s.actors.len() {
+        let b = s.actors[j].clone()
+        if b.hp <= 0 || !b.seen || (m.players[b.owner].team == team) != friends { continue }
+        if b.at.steps_to(s.actors[i].at).to_f32() <= reach { s.puff(0.15, cloud, b.x, b.y - 0.2, 0.7, 0.8) }
+    }
+}
+
+test "after every move the stage shows what the match says, played or skipped" {
+    provide { std.sys.Host } {
+        let units = rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?
+        let matchups = rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)?
+        let book = rules.Book { units, matchups }
+        // Everyone fights, so every trait and skill gets its show.
+        for (name, seed) in [("border-fort", 1u64), ("twin-towers", 2u64), ("crossroads", 3u64)] {
+            let board = rules.parse_board(name, std.sys.Fs.read_text("data/maps/$name.txt")?)?
+            let half = book.units.len() / 2
+            let armies: Vec<Vec<u64>> = [[u for u in 0..half], [u for u in half..book.units.len()]]
+            let m = rules.Match.new(board, book, rules.Setup { armies, teams: [0, 1], seed })
+            let bots = [rules.Bot.new(m, seed + p, .Normal) for p in 0..2u64]
+            let s = Stage.new(m, ["You", "They"])
+            let moves: i32 = 0
+            while !m.over && moves < 400 {
+                moves += 1
+                let p = m.turn
+                bots[p].play(mut m)?
+                let _ = s.absorb(mut m, book, 0, [])
+                if moves % 5 == 0 { s.skip(m, book, 0) }
+                let began = s.now
+                loop {
+                    s.play(m, book, 0, 0.05)
+                    if s.still() { break }
+                    // Nobody should wait this long for one squad, with everything it sets off. This long (8.9 s) only because half
+                    // of all units stand on each side of a 500-point map; no real match has that many.
+                    assert s.now - began < 10.0
+                }
+                for i in 0..m.squads.len() {
+                    let q = m.squads[i]
+                    if q.hp <= 0 {
+                        assert s.actors[i].fighters.is_empty() || !s.actors[i].seen
+                    } else if m.sees(0, i) {
+                        assert s.actors[i].hp == q.hp && s.actors[i].at == q.at
+                        assert s.actors[i].fighters.len().to_i32() == living(q.hp, m.stats[q.kind])
+                    }
+                }
+                assert s.tiles == m.board.tiles
+            }
+            assert moves > 30
+        }
+    }
+}
+
+test "a blow of others on the player's squads is marked, held and told with both names, and one's own is not" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        // The third lesson: the player's archers, and goblin bows five tiles away.
+        for theirs in [true, false] {
+            let m = lesson_match(book, 2)?
+            let s = Stage.new(m, ["You", "Ben"])
+            m.squads[0].at = rules.Spot { x: 3, y: 6 }
+            m.set_at(rules.Spot { x: 1, y: 6 }, -1)
+            m.set_at(m.squads[0].at, 0)
+            for p in 0..2u64 { m.relook(p) }
+            if theirs { m.end_turn() }
+            m.events.clear()
+            let (by, on) = if theirs { (1u64, 0u64) } else { (0u64, 1u64) }
+            m.act(by, m.squads[by].at, .Some(.Squad(on)))?
+            assert s.absorb(mut m, book, 0, [])
+            s.play(m, book, 0, 0.01)
+            assert s.scene == (if theirs { [on] } else { Vec<u64>.new() }) && s.acting == .Some(by) && s.mover == .Some(by)
+            // The marks come first, and the blow is told when it falls.
+            assert s.tells.is_empty() && s.shots.is_empty()
+            let time: f32 = 0.0
+            while !s.still() { s.play(m, book, 0, 0.05); time += 0.05 }
+            assert !theirs || time > LEAD + HOLD
+            if theirs { assert s.tells.len() == 1 && s.tells[0].line == "Goblin bows hit your Archers" && s.tells[0].owner == .Some(1) && !s.tells[0].gone } else { assert s.tells.is_empty() }
+            // The marks go with the next deed. Shown again, every blow is told.
+            s.slowly = .Always
+            s.tell_blow(m, book, 1, [Wound { squad: 0, damage: 9, soaked: 0, deadly: true, gone: .None }], true)
+            assert s.tells[s.tells.len() - 1].line == "Goblin bows destroyed your Archers"
+            s.tell_blow(m, book, 0, [Wound { squad: 1, damage: 9, soaked: 0, deadly: false, gone: .None }], true)
+            assert s.tells[s.tells.len() - 1].line == "Your Archers hit Ben's Goblin bows"
+            // Whoever struck unseen gets no name.
+            s.tell_blow(m, book, 0, [Wound { squad: 0, damage: 9, soaked: 0, deadly: false, gone: .None }], true)
+            assert s.tells[s.tells.len() - 1].line == "Someone unseen hit your Archers" && s.tells[s.tells.len() - 1].owner is .None
+        }
+    }
+}
+
+test "a walk nobody reported is drawn around the wall of a house, not through it" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("x", "name: X\npoints: 100\nmode: rout\nstart: 0 0 1 1 0 0\nstart: 5 0 1 1 5 0\nmap:\n......\n..22..\n..22..\n......")?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0], [0]], teams: [0, 1], seed: 1 })
+        let foot = [k for k in 0..book.units.len() if book.units[k].stats.gait != rules.FLY && !book.units[k].stats.passes() && !book.units[k].stats.has(rules.TRAMPLE)][0]
+        for to in [rules.Spot { x: 2, y: 1 }, rules.Spot { x: 3, y: 2 }, rules.Spot { x: 4, y: 1 }] {
+            let at = rules.Spot { x: 1, y: 1 }
+            for next in route(m, book.units[foot].stats, at, to) {
+                assert board.next_to(at, next)
+                at = next
+            }
+            assert at == to
+        }
+    }
+}
+
+test "a guest's stage shows squads that came with the first view" {
+    provide { std.sys.Host } {
+        let units = rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?
+        let matchups = rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)?
+        let book = rules.Book { units, matchups }
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0, 1], [2, 3]], teams: [0, 1], seed: 1 })
+        let g = rules.Match.new(board, book, rules.Setup { armies: [[], []], teams: [0, 1], seed: 0 })
+        let s = Stage.new(g, ["They", "You"])
+        g.show(m.view_for(1, board))?
+        let _ = s.absorb(mut g, book, 1, [])
+        s.play(g, book, 1, 0.05)
+        assert g.squads.len() == 4
+        for i in 0..4u64 { if g.squads[i].owner == 1 { assert s.actors[i].seen && s.actors[i].hp == g.squads[i].hp } }
+        // After ten hours, small steps still add up.
+        s.now = 36000.0
+        for _ in 0..1000 { s.play(g, book, 1, 0.001) }
+        assert (s.now - 36001.0).abs() < 0.01
+    }
+}
+
+test "a breath is drawn over the ground as it was before it burnt" {
+    provide { std.sys.Host } {
+        let units = rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?
+        let book = rules.Book { units, matchups: rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
+        let board = rules.parse_board("border-fort", std.sys.Fs.read_text("data/maps/border-fort.txt")?)?
+        for y in 0..5i32 { for x in 0..5i32 { board.tiles[board.tile_index(x, y)] = rules.Tile { ground: .Plain } } }
+        let wood = board.tile_index(1, 2)
+        board.tiles[wood] = rules.Tile { ground: .Forest }
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[], []], teams: [0, 1], seed: 0 })
+        let s = Stage.new(m, ["You", "They"])
+        let (from, way) = (rules.Spot { x: 0, y: 2 }, rules.Spot { x: 1, y: 2 })
+        m.board.tiles[wood] = rules.Tile { ground: .Stumps }
+        let behind = rules.Spot { x: 3, y: 2 }
+        assert !s.ground(m).breath_tiles(from, way).contains(behind) && m.board.breath_tiles(from, way).contains(behind)
+        // Unless something else burns it just now.
+        s.at(0.6, .Ground { x: 1, y: 2, tile: m.board.tiles[wood] })
+        assert s.ground(m).breath_tiles(from, way).contains(behind)
+    }
+}
+
+test "the mark of a fight goes when its ground becomes water, and one heard on water stays" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { armies: [[0], [0]], teams: [0, 1], seed: 4 })
+        let s = Stage.new(m, ["Ada", "Ben"])
+        let (flooded, ships) = (rules.Spot { x: 2, y: 3 }, rules.Spot { x: 4, y: 3 })
+        let water = rules.Tile { ground: .Water }
+        s.tiles[board.tile_index(4, 3)] = water
+        s.hark(m, 0, flooded, 1)
+        s.hark(m, 0, ships, 1)
+        for x in [2i32, 4] { s.perform(m, book, .Ground { x, y: 3, tile: water }) }
+        assert [d.at for d in s.din] == [ships]
+        // A fight on what is water by now is heard like any other.
+        s.hark(m, 0, flooded, 1)
+        assert s.din.len() == 2
+    }
+}
+
+test "a breath far out in the dark is neither seen nor heard" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let kind = book.units.find_index({ u => u.id == "chained-dragon" }) ?? 0
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        for team in 0..2u64 {
+            let m = rules.Match.new(board, book, rules.Setup { armies: [[kind], [0]], teams: [0, 1], seed: 4 })
+            while m.turn != 0 { m.follow(.EndTurn)? }
+            m.events.clear()
+            let s = Stage.new(m, ["Ada", "Ben"])
+            let from = m.squads[0].at
+            assert !m.sees(1, 0)
+            let ways = [w for w in [rules.Spot { x: from.x + 1, y: from.y, floor: 0 }, rules.Spot { x: from.x, y: from.y + 1, floor: 0 }, rules.Spot { x: from.x, y: from.y - 1, floor: 0 }] if m.can_use(0, from, w, m.known_to(0))]
+            m.follow(.Act { squad: 0, to: from, target: .Some(.Skill(ways[0])), way: 0 })?
+            assert s.absorb(mut m, book, team, []) == (team == 0)
+            assert s.queue.is_empty() == (team == 1)
+            s.skip(m, book, team)
+            assert s.noises.is_empty() == (team == 1)
+        }
+    }
+}

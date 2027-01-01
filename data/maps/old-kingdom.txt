@@ -1,0 +1,58 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .41 .45 .59 sun .46 .33 .20 long 1.05 clouds .20 haze .95 .55 .35 thick .02 lamps 1 shrine 1.6 water .15 glitter .5
+name: Old Kingdom
+points: 1500
+mode: shrines
+mode: base
+mode: rout
+land: humans 0 0 9 11
+land: wood-elves 9 0 8 11
+land: orcs 17 0 8 11
+land: dwarves 25 0 8 11
+land: mountain-elves 0 11 9 11
+land: water-elves 9 11 8 11
+land: gnawers 17 11 8 11
+land: hive 25 11 8 11
+land: ryole 0 22 9 11
+land: ryole-beasts 9 22 8 11
+land: saurians 17 22 8 11
+land: tidefolk 25 22 8 11
+start: 0 0 8 8 2 2
+start: 25 0 8 8 30 2
+start: 25 25 8 8 30 30
+start: 0 26 7 7 2 30
+story: The capital of the pact. Each faction had a street and a vote. When the shrines began to fail they locked the gates to talk it over, and they were still talking when the smoke came over the wall.
+map:
+........f..11p..=.w.f...cf.......
+.........f.11...=11f22211........
+..==....11....11=11.22211.....=..
+...==...11.TTT11=...222......==..
+....==.....TTT11=..pw..h....==...
+.....==.h..TTT..=..........==....
+......==.h..222.=.........==.....
+11.....==...222.=.111w...==......
+11c.....=S..222w=p111.====.h.11.f
+....h...=========.w...==S.h..11f.
+.222....==###.##=###r##=.......11
+.222...w..r.....=.....#=...TTT.11
+f222w..11.#31122=22113#=222TTT.11
+.f..p..11.#.1122=2211..=222TTT..p
+11.....11w#22..w=...22#=222.111..
+11w.....p.#22...=.w.22#=w...111..
+================S================
+..111...w=#22.w.=...22#.p.....w11
+..111.222=#22...=w..22#w11.....11
+p..TTT222=..1122=2211.#.11..p..f.
+11.TTT222=#31122=22113#.11..w222f
+11.TTT...=#.....=.....r..w...222.
+11.......=##r###=##.###==....222.
+.f11..h.S==...w.=========...h....
+f.11.h.====.111p=w222..S=.....c11
+......==...w111.=.222...==.....11
+.....==.........=.222..h.==......
+....==..........=..TTT..h.==.....
+...==....h..wp..=11TTT.....==....
+..==......222...=11TTT.11...==...
+..=.....11222.11=11.11.11....==..
+........11222f11=...11.f.........
+.......fc...f.w.=..p....f........

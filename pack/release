@@ -1,0 +1,340 @@
+#!/bin/bash
+# Makes the files of a release on Linux: pack/release VERSION [linux] [windows] [mac] [server]
+#   pack/release 0.1.0             all of it: the game and the server program, for three systems
+#   pack/release 0.1.0 linux       only one
+#   pack/release 0.1.0 upload      makes the small updates and sends the game to REPO, as a draft unless DRAFT=false
+#   pack/release 0.1.0 patches     only makes the small updates from the versions before
+#   pack/release 0.1.0 upload-server   adds the server program to that release
+# The Mac's program can't be built here. GitHub does that in CODE, for the commit that is checked out, and only once for each.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+export PATH="$HOME/.blood/bin:$PATH"
+version=${1:?which version?}; shift
+[[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "a version looks like 0.1.0"; exit 1; }
+[ $# -gt 0 ] || set -- linux windows mac server
+# Where the code is, and its workflow that builds the Mac's programs.
+CODE=${CODE:-DotJberg/OathBlood}
+# Where the games out there look for updates, for ever: 0.2.0 to 0.3.0 accept no other address.
+RELEASES=DotJberg/blood-game-releases
+REPO=${REPO:-$RELEASES}
+here=$PWD
+tools=$HOME/.cache/blood-game/packages
+work=$tools/$version
+# Others work on this computer too: one thread for each picture.
+export OMP_NUM_THREADS=1
+export SYSROOT=$tools/sysroot BLOOD_JOBS=${BLOOD_JOBS:-4}
+mkdir -p "$work"
+# The game is called OathBlood. Its files, `Blood.exe`, `Blood.app` and `MacOS/Blood` keep the old name: installed games
+# update themselves by these, and the website links to them.
+game=(Blood.AppImage Blood-Setup.exe Blood.dmg)
+server=(Blood-Server-Linux Blood-Server-Windows.exe Blood-Server-Mac.zip LICENSES.txt SERVER.md)
+
+# The game's data without what only this repository needs.
+data() {
+  rsync -a --delete --exclude '*.md' --exclude LICENSES.txt data/ "$work/data/"
+  licenses > "$work/data/LICENSES.txt"
+  # `sort` waits for the whole list. Else `find` also meets the files that are being made, and they are packed twice.
+  # The interface and the effects have fine lines and soft light and don't grow with the game. Masks must stay exact.
+  find "$work/data/art/units" -name '*.png' ! -name '*.mask.png' -print0 | sort -z | nice -n 15 xargs -0 -P 4 -n 8 pack/tighten
+  mkdir -p "$tools/pairs"
+  find "$work/data/art" -path '*/interface' -prune -o -path '*/recruit' -prune -o -name '*.png' ! -name '*.mask.png' ! -name effects.png -print0 | sort -z | nice -n 15 xargs -0 -P 4 -n 8 pack/shrink "$tools/pairs"
+  # The recruiting pictures are packed already, by art/recruit_pack.py at its own setting: they go in as they are.
+  diff -r data/art/recruit "$work/data/art/recruit" > /dev/null || { echo "the recruiting pictures were changed on the way"; exit 1; }
+  diff <(cd data; find . -type f ! -name '*.md' ! -path './art/recruit/*' | sort) <(cd "$work/data"; find . -type f -size +0 ! -path './art/recruit/*' ! -name LICENSES.txt ! -name '*.tight.txt' | sed -E 's/\.(jpg|alpha\.png)$/.png/; s/\.tight\././' | sort -u) || { echo "the packed data isn't complete"; exit 1; }
+  # Without its list the game can't cut a tight sheet.
+  find "$work/data/art/units" -name '*.tight.jpg' -o -name '*.tight.png' | while read -r f; do [ -s "${f%.*}.txt" ] || { echo "$f has no list"; exit 1; }; done || exit 1
+  echo "pictures: $(du -cb $(find data/art -name '*.png') | tail -1 | cut -f1) bytes, packed as $(du -cb $(find "$work/data/art" -type f) | tail -1 | cut -f1)"
+  ! grep -rliE "$USER|\.ts\.net|/home/" "$work/data" || { echo "that is private"; exit 1; }
+}
+
+# The words that others' work in the packages asks for.
+licenses() {
+  local blood glfw=raylib/native/external/glfw/LICENSE.md
+  blood=$HOME/.blood/toolchains/v$(grep -oE '[0-9]+\.[0-9]+\.[0-9]+' workspace.blood)
+  part() { printf '\n\n==== %s ====\n\n' "$1"; cat; }
+  echo "OathBlood, the game, contains work by others. These are its licences."
+  part "The Blood language and its libraries" < "$blood/LICENSE"
+  part "Third parties in the Blood language" < "$blood/THIRD-PARTY-NOTICES.md"
+  part "Unicode data in the Blood language" < "$blood/UNICODE-LICENSE.txt"
+  part "raylib" < raylib/LICENSE
+  part "GLFW, in raylib" < "$glfw"
+  part "miniaudio, in raylib" < <(tail -n 45 raylib/native/external/miniaudio.h)
+  part "The stb libraries by Sean Barrett, in raylib" < <(tail -n 42 raylib/native/external/stb_truetype.h)
+  part "sinfl and sdefl by Micha Mettke, in raylib" < <(sed -n '71,109p' raylib/native/external/sinfl.h)
+  part "qoi, in raylib" < <(sed -n '1,10p' raylib/native/external/qoi.h)
+  part "glad and the headers of OpenGL, in raylib" < <(sed -n '2042,2063p' raylib/native/external/glad.h)
+  part "dirent by Kevlin Henney, in raylib for Windows" < <(sed -n '1,21p' raylib/native/external/dirent.h)
+  part "The font IBM Plex Sans" < data/font/OFL.txt
+  part "The runtime of MinGW-w64, in the Windows version" < /usr/share/doc/mingw-w64-common/copyright
+  part "The runtime of AppImage, in the Linux version" < pack/appimage-licenses.txt
+}
+
+icon() { python3 -c 'import sys; from PIL import Image; Image.open("data/art/interface/icon.png").resize((int(sys.argv[2]),) * 2, Image.LANCZOS).save(sys.argv[1])' "$1" "$2"; }
+
+# Nothing private may be in a file for strangers.
+clean() {
+  local found
+  found=$(strings -a "$1"; strings -a -el "$1")
+  # The Mac's program is built by GitHub, whose own folder may be named.
+  found=$(grep -v "/Users/runner/" <<< "$found" | grep -iE "/home/|/Users/|$USER|\.ts\.net" || true)
+  [ -z "$found" ] || { echo "$1 has something private in it:"; head -5 <<< "$found"; exit 1; }
+}
+
+# Blood keeps what the compiler made, whatever our own `clang` did with it, so the packages have their own store.
+# Systems before 2023 can't read RELR, a shorter way to write down addresses.
+# A program: compile game.main -o FILE
+compile() { BLOOD_CACHE_DIR="$tools/store" BLOOD_PKG_CACHE="${BLOOD_PKG_CACHE:-$HOME/.cache/blood/v1/pkgs}" BLOOD_WIN_DIRECT_LLD=0 BLOOD_NO_RELR=1 BLOOD_CPU=x86-64-v2 BLOOD_CC="$PWD/pack/cc/clang" nice -n 15 blood build "$@"; }
+
+# The libraries of Ubuntu 22.04, so that the game also starts on systems from 2022.
+sysroot() {
+  [ ! -d "$SYSROOT" ] || return 0
+  local new=$SYSROOT.new
+  rm -rf "$new"; mkdir -p "$new"
+  podman run --rm -v "$new:/out" docker.io/library/ubuntu:22.04 sh -ec '
+    apt-get update -qq
+    apt-get install -y -qq --no-install-recommends libc6-dev libgcc-11-dev libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev >/dev/null 2>&1
+    tar -C / -cf - usr/include usr/lib/x86_64-linux-gnu usr/lib/gcc usr/lib64 lib lib64 | tar -C /out -xf -
+    ln -sf ../lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 /out/usr/lib64/ld-linux-x86-64.so.2
+    chmod -R a+rwX /out'
+  mv "$new" "$SYSROOT"
+}
+
+# The start of an AppImage, with a change: without FUSE it unpacks the game and starts it, instead of giving up.
+runtime() {
+  [ ! -f "$tools/runtime" ] || return 0
+  rm -rf "$tools/runtime-source"
+  git clone -q https://github.com/AppImage/type2-runtime "$tools/runtime-source"
+  (
+    cd "$tools/runtime-source"
+    git checkout -q fedfad51acc2860b2916a1eef32ba4a500ff31ef
+    git apply "$here/pack/appimage-runtime.patch"
+    podman build -q --device /dev/fuse -t blood-runtime -f scripts/docker/Dockerfile . > /dev/null
+    nice -n 15 podman run --rm --cpus 4 -v "$PWD:/work" -w /work blood-runtime bash scripts/build-runtime.sh > /dev/null 2>&1
+  )
+  mv "$tools/runtime-source/out/runtime-x86_64" "$tools/runtime"
+  rm -rf "$tools/runtime-source"
+  podman image rm -f blood-runtime docker.io/library/alpine:3.21 > /dev/null
+}
+
+old_enough() {
+  local newest
+  newest=$(objdump -T "$1" | grep -oE 'GLIBC_[A-Z0-9_.]+' | sort -Vu | tail -1)
+  [ "$(printf '%s\nGLIBC_2.35\n' "$newest" | sort -V | tail -1)" = GLIBC_2.35 ] || { echo "$1 needs $newest"; exit 1; }
+}
+linux() {
+  sysroot
+  runtime
+  local app=$work/linux
+  rm -rf "$app"; mkdir -p "$app"
+  compile game.main -o "$app/blood-game"
+  strip "$app/blood-game"
+  clean "$app/blood-game"
+  old_enough "$app/blood-game"
+  ln -s blood-game "$app/AppRun"
+  cp -rl "$work/data" "$app/data"
+  # Without a screen it finds its data, says what is wrong and stops.
+  (cd /; env -u DISPLAY -u WAYLAND_DISPLAY BLOOD_GAME_SAVE="$work/no.save" BLOOD_GAME_STDERR=1 "$app/blood-game" 2>&1 || true) | grep -q "Is the screen on?" || { echo "the game doesn't start"; exit 1; }
+  rm -f "$work"/no.save*  # the game leaves a lock beside the save it was told to use
+  icon "$app/blood-game.png" 256; ln -s blood-game.png "$app/.DirIcon"
+  printf '[Desktop Entry]\nType=Application\nName=OathBlood\nExec=blood-game\nIcon=blood-game\nCategories=Game;StrategyGame;\nX-AppImage-Version=%s\n' "$version" > "$app/blood-game.desktop"
+  nice -n 15 mksquashfs "$app" "$work/squash" -root-owned -noappend -comp zstd -processors 4 -quiet -no-progress
+  cat "$tools/runtime" "$work/squash" > "$work/Blood.AppImage"
+  rm "$work/squash"; chmod +x "$work/Blood.AppImage"
+}
+
+windows() {
+  local app=$work/windows
+  rm -rf "$app"; mkdir -p "$app"
+  compile game.main --target windows-x64 -o "$app/Blood.exe"
+  x86_64-w64-mingw32-strip "$app/Blood.exe"
+  clean "$app/Blood.exe"
+  cp -rl "$work/data" "$app/data"
+  # The seal on slate, for the last page.
+  python3 - "$work/setup.bmp" <<'END'
+import sys
+from PIL import Image
+at = "data/art/interface/"
+page = Image.open(at + "slate.png").convert("RGB").resize((314, 314)).crop((75, 0, 239, 314))
+seal = Image.open(at + "seals.png").crop((1024, 512, 1280, 768)).resize((140, 140), Image.LANCZOS)
+page.paste(seal, (12, 87), seal)
+page.save(sys.argv[1])
+END
+  nice -n 15 makensis -V2 -DVERSION="$version" -DAPP="$app" -DOUT="$work/Blood-Setup.exe" -DICON="$PWD/game/blood.ico" -DPICTURE="$work/setup.bmp" pack/setup.nsi
+}
+
+# Fetches the Mac's program for this commit. Another commit's would not fit the others' games.
+mac_program() {
+  local commit run=
+  commit=$(git rev-parse HEAD)
+  [ "$(cat "$work/mac-commit" 2>/dev/null)" != "$commit" ] || return 0
+  find_run() { gh run list --repo "$CODE" --workflow package.yml --commit "$commit" --json databaseId,conclusion --jq "[.[] | select($1)][0].databaseId // empty"; }
+  run=$(find_run '.conclusion == "success" or .conclusion == ""')
+  if [ -z "$run" ]; then
+    echo "GitHub compiles the Mac's program now."
+    gh workflow run package.yml --repo "$CODE" --ref "$(git branch --show-current)"
+    for _ in $(seq 20); do sleep 3; run=$(find_run true); [ -z "$run" ] || break; done
+    [ -n "$run" ] || { echo "no run for $commit: is it pushed to $CODE?"; exit 1; }
+  fi
+  gh run watch "$run" --repo "$CODE" --exit-status --interval 10 > /dev/null
+  rm -rf "$work/fetched"
+  gh run download "$run" --repo "$CODE" --name blood-game-mac --dir "$work/fetched"
+  mv "$work/fetched/blood-game" "$work/blood-game-mac"
+  mv "$work/fetched/blood-server" "$work/blood-server-mac"
+  rmdir "$work/fetched"
+  echo "$commit" > "$work/mac-commit"
+}
+
+mac() {
+  mac_program
+  local app=$work/mac/Blood.app/Contents
+  rm -rf "$work/mac"; mkdir -p "$app/MacOS" "$app/Resources"
+  cp "$work/blood-game-mac" "$app/MacOS/Blood"
+  chmod +x "$app/MacOS/Blood"
+  clean "$app/MacOS/Blood"
+  cp -r "$work/data" "$app/Resources/data"
+  icon "$app/Resources/Blood.icns" 1024
+  cat > "$app/Info.plist" <<END
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>io.github.dotjberg.blood-game</string>
+  <key>CFBundleName</key><string>OathBlood</string>
+  <key>CFBundleDisplayName</key><string>Blood</string>
+  <key>LSHasLocalizedDisplayName</key><true/>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>Blood</string>
+  <key>CFBundleIconFile</key><string>Blood</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$version</string>
+  <key>LSMinimumSystemVersion</key><string>15.0</string>
+  <key>LSApplicationCategoryType</key><string>public.app-category.strategy-games</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
+END
+  # The Finder shows this name for an app whose file is called as CFBundleDisplayName says.
+  mkdir "$app/Resources/en.lproj"
+  printf '"%s" = "OathBlood";\n' CFBundleDisplayName CFBundleName > "$app/Resources/en.lproj/InfoPlist.strings"
+  # Without a signature over the whole app macOS calls it damaged and offers no way to open it. This one names nobody.
+  "$tools/dl/sign/rcodesign" sign "$work/mac/Blood.app" > /dev/null
+  ln -s /Applications "$work/mac/Applications"
+  xorriso -as mkisofs -quiet -hfsplus -V OathBlood -o "$work/Blood.dmg" "$work/mac"
+  image
+}
+
+# xorriso marks every file and miscounts the free space. A Mac may refuse either in a file from the internet.
+image() {
+  pack/clean-dmg "$work/Blood.dmg"
+  local from many
+  read -r from many < <(pack/clean-dmg --where "$work/Blood.dmg")
+  dd if="$work/Blood.dmg" of="$work/volume" bs=512 skip="$from" count="$many" status=none
+  # One fault may hide the next.
+  for _ in 1 2 3; do fsck.hfsplus -f -y "$work/volume" > /dev/null || true; done
+  fsck.hfsplus -f -n "$work/volume" > /dev/null || { echo "the volume of Blood.dmg is damaged"; exit 1; }
+  dd if="$work/volume" of="$work/Blood.dmg" bs=512 seek="$from" conv=notrunc status=none
+  rm "$work/volume"
+}
+
+# The program that passes messages between friends' games. It is one file and has no data.
+server() {
+  local linux=$work/Blood-Server-Linux windows=$work/Blood-Server-Windows.exe mac=$work/server/Blood-Server-Mac
+  sysroot
+  compile relay.main -o "$linux"
+  strip "$linux"
+  clean "$linux"
+  old_enough "$linux"
+  "$linux" --help 2>&1 | grep -q "The server of the game OathBlood" || { echo "the server doesn't start"; exit 1; }
+  SUBSYSTEM=console compile relay.main --target windows-x64 -o "$windows"
+  x86_64-w64-mingw32-strip "$windows"
+  clean "$windows"
+  mac_program
+  mkdir -p "$work/server"
+  cp "$work/blood-server-mac" "$mac"
+  chmod +x "$mac"
+  clean "$mac"
+  "$tools/dl/sign/rcodesign" sign "$mac" > /dev/null
+  # A browser's download can't be started. What the Mac unpacks from a zip can.
+  python3 -c 'import sys, zipfile; zipfile.ZipFile(sys.argv[2], "w", zipfile.ZIP_DEFLATED).write(sys.argv[1], "Blood-Server-Mac")' "$mac" "$mac.zip"
+  mv "$mac.zip" "$work/"
+  # The licences lie beside programs that carry none.
+  licenses > "$work/LICENSES.txt"
+  cp SERVER.md "$work/"
+}
+# The files of this version that are there, with their folder.
+there() { for f in "$@"; do [ ! -f "$work/$f" ] || echo "$work/$f"; done; }
+# What the games out there look for (game/update.blood): the version, then for each system its file, SHA-256 and bytes.
+update_list() {
+  local system file from list
+  # By itself, so that a failure stops the release.
+  list=$(before)
+  echo "version $version"
+  line() { echo "$1 https://github.com/$RELEASES/releases/download/v$version/$2 $(sha256sum "$work/$2" | cut -d' ' -f1) $(stat -c %s "$work/$2")"; }
+  for system in linux:Blood.AppImage windows:Blood-Setup.exe mac:Blood.dmg; do
+    file=${system#*:}
+    [ ! -f "$work/$file" ] || line "${system%:*}" "$file"
+    for from in $list; do
+      file=Blood-$from-${system%:*}.patch
+      [ ! -f "$work/$file" ] || line "${system%:*}-from $from" "$file"
+    done
+  done
+}
+# The three versions before this one that can take a small update. 0.2.1 and older can't.
+before() {
+  gh release list --repo "$RELEASES" --exclude-drafts --limit 100 --json tagName --jq '.[].tagName' | sed -n 's/^v//p' |
+    while read -r v; do [ "$(printf '%s\n' 0.2.1 "$v" "$version" | sort -uV | sed -n 2p)" != "$v" ] || [ "$v" = "$version" ] || echo "$v"; done | sort -V | tail -n 3
+}
+# Small updates from those versions, made out of the packages that the players have.
+patches() {
+  local from system file old list
+  rm -f "$work"/Blood-*.patch
+  list=$(before)
+  for from in $list; do
+    old=$work/from-$from
+    mkdir -p "$old"
+    gh release download "v$from" --repo "$RELEASES" --clobber --dir "$old" --pattern update.txt
+    for system in linux:Blood.AppImage windows:Blood-Setup.exe mac:Blood.dmg; do
+      file=${system#*:}
+      # A system may be missing in either version.
+      [ -f "$work/$file" ] && grep -q "^${system%:*} " "$old/update.txt" || continue
+      gh release download "v$from" --repo "$RELEASES" --clobber --dir "$old" --pattern "$file"
+      echo "$(sed -n "s/^${system%:*} [^ ]* \([^ ]*\) .*/\1/p" "$old/update.txt")  $old/$file" | sha256sum -c --quiet
+      nice -n 15 pack/patch "${system%:*}" "$old/$file" "$work/$file" "$work/Blood-$from-${system%:*}.patch"
+      rm "$old/$file"
+    done
+    rm -r "$old"
+  done
+}
+upload() {
+  local notes=docs/releases/$version.md
+  [ -s "$notes" ] || { echo "write $notes first: what is new, for players"; exit 1; }
+  patches
+  local there; mapfile -t there < <(there "${game[@]}")
+  there+=($(find "$work" -maxdepth 1 -name 'Blood-*.patch'))
+  update_list > "$work/update.txt"; there+=("$work/update.txt")
+  gh release create "v$version" --repo "$REPO" --draft="${DRAFT:-true}" --title "OathBlood $version" --notes-file "$notes" "${there[@]}"
+}
+# Adds the server to the release that `upload` made.
+upload-server() {
+  local there; mapfile -t there < <(there "${server[@]}")
+  [ ${#there[@]} = ${#server[@]} ] || { echo "not all of ${server[*]} are there"; exit 1; }
+  gh release upload "v$version" --repo "$REPO" "${there[@]}"
+}
+
+# In braces, so that bash has read it all before it begins, and a change of this file can't disturb a run.
+{
+  grep -q "version: \"$version\"" game/package.blood || { echo "game/package.blood has another version"; exit 1; }
+  grep -q "VERSION: str = \"$version\"" game/update.blood || { echo "game/update.blood has another version"; exit 1; }
+  [ -z "$(git status --porcelain)" ] || { echo "commit your changes first"; exit 1; }
+  # The server has no data, and the pictures take minutes.
+  if [[ " $* " =~ \ (linux|windows|mac)\  ]]; then data; fi
+  for step in "$@"; do
+    case "$step" in linux | windows | mac | server | image | runtime | patches | upload | upload-server) "$step" ;; *) echo "there is no $step"; exit 1 ;; esac
+  done
+  cd "$work"
+  # What the files were made from. The next run makes it again.
+  rm -rf data linux windows mac server icon.png no.save
+  for f in "${game[@]}" "${server[@]}"; do [ ! -f "$f" ] || sha256sum "$f"; done
+  exit
+}

@@ -1,0 +1,42 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .40 .46 .58 sun .60 .42 .19 long .95 clouds .15 haze .95 .60 .36 thick .03 lamps 1 water .2 glitter .55
+name: Four Rivers
+points: 750 1000
+mode: shrines
+mode: rout
+land: water-elves
+start: 0 0 7 7 2 2
+start: 22 0 7 7 26 2
+start: 22 22 7 7 26 26
+start: 0 22 7 7 2 26
+story: The water elves turned one river into four, so that every town at the pact table went home with a mill. It took thirty years and nobody thanked them until the first dry summer.
+map:
+.....f.....f.~~~w....TTf.....
+......f222..w~~~.22p.TT......
+..==...222p..~~~.22.......=..
+...==========BBB===========..
+...=....w.....~~.........=...
+f..=.hhh..f...~~TTT..hhh.=..f
+TT.=.hgggg.f..-.TTT.gggh.=.f.
+TT.=.hgggg.S..-.TTT.gggh.=222
+...=..ggggooo~~~....ggg.w=222
+.p.=......ooo~~~..c.ggg..=222
+.22=.TTT.c....~~w..oo..f.=p..
+.22=.TTT...-11--.-.ooSf..=..f
+w..=.TTT..w.11..111oo....=.w.
+~~~B~~..~~~-11.w111~~....B~~~
+~~~B~~--~~~-..S..-~~~--~~B~~~
+~~~B....~~111w.11-~~~..~~B~~~
+.w.=....oo111..11.w..TTT.=..w
+f..=..fSoo.-.--11-...TTT.=22.
+..p=.f..oo..w~~....c.TTT.=22.
+222=..ggg.c..~~~ooo......=.p.
+222=w.ggg....~~~ooogggg..=...
+222=.hggg.TTT.-..S.ggggh.=.TT
+.f.=.hggg.TTT.-..f.ggggh.=.TT
+f..=.hhh..TTT~~...f..hhh.=..f
+...=.........~~.....w....=...
+..===========BBB==========...
+..=.......22.~~~..p222...==..
+......TT.p22.~~~w..222f......
+.....fTT....w~~~.f.....f.....

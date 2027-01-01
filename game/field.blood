@@ -1,0 +1,1664 @@
+namespace game
+
+// The board on the screen: ground, marks, squads, missiles and clouds, in points.
+
+/// Where the board is on the screen.
+@derive(Copy)
+struct Camera {
+    /// The corner of the board, and the size of a tile.
+    x: f32
+    y: f32
+    tile: f32
+    /// The part of the window the board has.
+    w: f32
+    h: f32
+}
+
+fn Camera.at(c: Camera, x: f32, y: f32) -> raylib.Vector2 { point(c.x + x * c.tile, c.y + y * c.tile) }
+
+/// A piece of the board in tiles, on whole points.
+fn Camera.box(c: Camera, x: f32, y: f32, w: f32, h: f32) -> raylib.Rectangle {
+    let left = std.f32.floor(c.x + x * c.tile)
+    let top = std.f32.floor(c.y + y * c.tile)
+    rect(left, top, std.f32.floor(c.x + (x + w) * c.tile) - left, std.f32.floor(c.y + (y + h) * c.tile) - top)
+}
+
+fn Camera.spot(c: Camera, s: rules.Spot) -> raylib.Rectangle { c.box(s.x.to_f32(), s.y.to_f32(), 1.0, 1.0) }
+
+fn holds(r: raylib.Rectangle, x: f32, y: f32) -> bool { x >= r.x && y >= r.y && x < r.x + r.width && y < r.y + r.height }
+
+fn paint(r: raylib.Rectangle, color: raylib.Color) needs { raylib.RL } { raylib.RL.DrawRectangleRec(r, color) }
+
+/// A frame just inside a rectangle.
+fn frame(r: raylib.Rectangle, thick: f32, color: raylib.Color) needs { raylib.RL } { raylib.RL.DrawRectangleLinesEx(r, std.f32.max(thick, 1.0), color) }
+
+/// A colour made lighter or darker: 1 leaves it as it is.
+fn shade(hex: u32, by: f32) -> u32 {
+    let c = rgb(hex)
+    scaled(c.r, by) << 16 | scaled(c.g, by) << 8 | scaled(c.b, by)
+}
+
+fn scaled(v: u8, by: f32) -> u32 { std.f32.clamp(v.to_f32() * by, 0.0, 255.0).to_u32() }
+
+fn ground_colour(g: rules.Ground) -> u32 {
+    match g {
+        .Plain | .LowWall | .Shrine | .Building | .Wall | .Rocks | .Crates | .Powder | .Trench => 0x5f7842
+        .Hedge => 0x3f5a30
+        .Crops => 0x9a8a45
+        .Stubble => 0x6e6a40
+        .Forest => 0x4a6438
+        .Stumps => 0x5c5638
+        .Marsh => 0x46583f
+        .Road => 0x9c8559
+        .Hill => 0x7d7448
+        .Water | .Bridge => 0x28507a
+        .Ford => 0x5688a0
+        .Rubble => 0x6f6a58
+    }
+}
+
+fn Battle.draw_tile(b: Battle, art: Art, c: Camera, x: i32, y: i32, land: u64, g: rules.Ground) needs { raylib.RL } {
+    let r = c.box(x.to_f32(), y.to_f32(), 1.0, 1.0)
+    let picture: Option<raylib.Texture> = if art.ground(art.ground_of(land, g)) is .Some(p) { .Some(p) } else { art.ground(0) }
+    if picture is .Some(p) {
+        let side = p.width.to_f32() / 4.0
+        raylib.RL.DrawTexturePro(p, rect(((x % 4 + 4) % 4).to_f32() * side, ((y % 4 + 4) % 4).to_f32() * side, side, side), r, point(0.0, 0.0), 0.0, rgb(0xffffff))
+    } else {
+        paint(r, rgb(shade(ground_colour(g), 0.95 + 0.1 * chance((y * 97 + x).abs().to_u32()))))
+    }
+}
+
+/// The land goes on past the edge of the map, in the dark, where no squad can go.
+fn Battle.draw_beyond(b: Battle, art: Art, c: Camera) needs { raylib.RL } {
+    let board = b.m.board
+    let (w, h) = (board.w.to_f32() * c.tile, board.h.to_f32() * c.tile)
+    if c.x <= 0.0 && c.y <= 0.0 && c.x + w >= c.w && c.y + h >= c.h { return }
+    for y in std.f32.floor(-c.y / c.tile).to_i32()..std.f32.ceil((c.h - c.y) / c.tile).to_i32() + 1 {
+        for x in std.f32.floor(-c.x / c.tile).to_i32()..std.f32.ceil((c.w - c.x) / c.tile).to_i32() + 1 {
+            if board.has(x, y) { continue }
+            let (nx, ny) = (std.num.clamp(x, 0, board.w - 1), std.num.clamp(y, 0, board.h - 1))
+            b.draw_tile(art, c, x, y, board.land_at(nx, ny), b.stage.tiles[board.tile_index(nx, ny)].ground)
+        }
+    }
+    // Dark at once, so nobody takes it for the map, and darker with every step away from it.
+    let bottom = c.h + 2.0 * c.tile
+    for n in 0..19i32 {
+        let dark = tint(0x0b0d16, if n == 0 { 135 } else { 13 })
+        let out = n.to_f32() * c.tile * 0.25
+        let (left, top) = (std.f32.max(c.x - out, 0.0), std.f32.max(c.y - out, 0.0))
+        let (right, low) = (std.f32.min(c.x + w + out, c.w), std.f32.min(c.y + h + out, bottom))
+        paint(rect(0.0, 0.0, c.w, top), dark)
+        paint(rect(0.0, low, c.w, bottom - low), dark)
+        paint(rect(0.0, top, left, low - top), dark)
+        paint(rect(right, top, c.w - right, low - top), dark)
+    }
+}
+
+/// Where the battlefield ends: a pale line on a dark one, just outside, so it takes nothing from a tile. It is drawn over
+/// the light and the fog, and looks the same by day and by night.
+fn Battle.draw_edge(b: Battle, c: Camera) needs { raylib.RL } {
+    let all = c.box(0.0, 0.0, b.m.board.w.to_f32(), b.m.board.h.to_f32())
+    let line = std.f32.max(c.tile / 26.0, 2.0)
+    for (out, thick, ink) in [(3.0f32 * line, 3.0f32 * line, tint(0x0b0806, 215)), (2.0 * line, line, tint(0xd9ccb0, 235))] {
+        raylib.RL.DrawRectangleLinesEx(rect(all.x - out, all.y - out, all.width + 2.0 * out, all.height + 2.0 * out), thick, ink)
+    }
+}
+
+/// The tiles in view: the first, and the one after the last.
+fn Battle.in_view(b: Battle, c: Camera) -> ((i32, i32), (i32, i32)) {
+    let board = b.m.board
+    ((std.num.max((-c.x / c.tile).to_i32() - 1, 0), std.num.max((-c.y / c.tile).to_i32() - 1, 0)), (std.num.min(((c.w - c.x) / c.tile).to_i32() + 1, board.w), std.num.min(((c.h - c.y) / c.tile).to_i32() + 2, board.h)))
+}
+
+/// The land and the ground a tile shows. A road beside a shrine leads up to it, which is for the eye only.
+fn Battle.lies(b: Battle, x: i32, y: i32) -> (u64, rules.Ground) {
+    let board = b.m.board
+    let g = b.stage.tiles[board.tile_index(x, y)].ground
+    if g is .Shrine {
+        for n in 0..4u64 {
+            let (u, v) = (x + AROUND[n * 2].0, y + AROUND[n * 2].1)
+            if board.has(u, v) && b.stage.tiles[board.tile_index(u, v)].ground is .Road { return (board.land_at(u, v), .Road) }
+        }
+    }
+    (board.land_at(x, y), g)
+}
+
+/// The land without what stands on it.
+fn Battle.draw_land(b: Battle, art: Art, c: Camera) needs { raylib.RL } {
+    let (from, to) = b.in_view(c)
+    b.draw_beyond(art, c)
+    for y in from.1..to.1 {
+        for x in from.0..to.0 {
+            let (land, ground) = b.lies(x, y)
+            b.draw_tile(art, c, x, y, land, ground)
+        }
+    }
+    if art.wanted.is_empty() && !art.grounds.is_empty() { art.draw_edges(c, from, to) }
+}
+
+/// Dots on the screen for each point: 2 on most Macs.
+fn density() -> f32 needs { raylib.RL } { raylib.RL.GetRenderWidth().to_f32() / std.f32.max(raylib.RL.GetScreenWidth().to_f32(), 1.0) }
+
+/// Draws the land once and keeps the picture until the view or the land changes. On the largest maps its ragged
+/// edges took longer than all the rest. While the view moves there is nothing to keep.
+fn Battle.keep_land(b: Battle, mut art: Art, c: Camera) needs { raylib.RL } {
+    let k = density()
+    let land: u64 = 0
+    for t in b.stage.tiles { land = (land * 31 + ground_index(t.ground)) % 1_000_000_007 }
+    let shape = "${b.number} $land ${art.sea}"
+    if shape != art.edges_of {
+        art.edges_of = shape
+        art.edges = b.edges(art)
+    }
+    let now = "${b.number} $land ${art.grounds_came} ${c.x} ${c.y} ${c.tile} ${c.w} ${c.h} $k"
+    if now != art.land_of {
+        art.land_of = now
+        art.land_drawn = false
+        return
+    }
+    if art.land_drawn { return }
+    let (w, h) = (std.f32.ceil(c.w * k).to_i32(), std.f32.ceil(c.h * k).to_i32())
+    if art.land is .Some(p) && (p.texture.width != w || p.texture.height != h) {
+        raylib.RL.UnloadRenderTexture(p)
+        art.land = .None
+    }
+    let p = art.land ?? raylib.RL.LoadRenderTexture(w, h)
+    art.land = .Some(p)
+    raylib.RL.BeginTextureMode(p)
+    b.draw_land(art, Camera { x: c.x * k, y: c.y * k, tile: c.tile * k, w: c.w * k, h: c.h * k })
+    raylib.RL.EndTextureMode()
+    art.land_drawn = true
+}
+
+fn Battle.draw_ground(b: Battle, art: Art, c: Camera) needs { raylib.RL } {
+    let board = b.m.board
+    art.light.begin(true)
+    defer art.light.end()
+    if art.land is .Some(p) && art.land_drawn {
+        let (w, h) = (p.texture.width.to_f32(), p.texture.height.to_f32())
+        // As it is, because its soft edges left the picture itself see-through.
+        raylib.RL.rlDrawRenderBatchActive()
+        raylib.RL.rlDisableColorBlend()
+        raylib.RL.DrawTexturePro(p.texture, rect(0.0, 0.0, w, -h), rect(0.0, 0.0, w / density(), h / density()), point(0.0, 0.0), 0.0, rgb(0xffffff))
+        raylib.RL.rlDrawRenderBatchActive()
+        raylib.RL.rlEnableColorBlend()
+    } else {
+        b.draw_land(art, c)
+    }
+    for k in b.stage.cracks { b.draw_cracks(c, k) }
+    if art.effects is .Some(sheet) {
+        for (x, y, r) in b.stage.scars { shape(sheet, if r < 1.0 { 6 } else if (x + y).to_i32() % 2 == 0 { 4 } else { 5 }, c.at(x, y), r * c.tile, r * 0.86 * c.tile, tint(0xffffff, 200)) }
+        for p in 0..b.m.players.len() {
+            let base = b.m.board.starts[b.m.players[p].start].base
+            shape(sheet, 6, c.at(base.x.to_f32() + 0.5, base.y.to_f32() + 0.62), 0.95 * c.tile, 0.72 * c.tile, rgb(0xffffff))
+        }
+        // The sun stands in the upper left, and a house throws its shadow over the ground beside it.
+        for p in art.parts {
+            if art.light.on { break }
+            let tall: f32 = if p.what < L_OPEN { (p.what + 1).to_f32() } else if p.what == L_RUIN { 0.4 } else { continue }
+            // It is as wide as the house is, which may be a slim tower, and grows narrower towards the roof.
+            let (left, right) = if art.design(p, p.what) is .Some(l) && art.looks[l].right > art.looks[l].left { (art.looks[l].left, art.looks[l].right) } else { (-0.5 * p.w.to_f32(), 0.5 * p.w.to_f32()) }
+            let (mid, top, low) = (p.x.to_f32() + p.w.to_f32() / 2.0, p.y.to_f32() + 0.12, (p.y + p.h).to_f32() + 0.02)
+            slanted(sheet, 7, [c.at(mid + left, top), c.at(mid + left, low), c.at(mid + right + 0.3 * tall, low + 0.1 * tall), c.at(mid + right + 0.3 * tall, top + 0.22 * tall)], tint(0x000000, 105))
+        }
+    }
+    let ((x0, y0), (x1, y1)) = b.in_view(c)
+    for p in art.parts { if art.design(p, p.what) is .None { b.draw_part(c, p) } }
+    for y in y0..y1 {
+        for x in x0..x1 {
+            if art.part(board.tile_index(x, y)) is .Some(_) { continue }
+            // Real ground has its own grass and its own ripples.
+            if b.stage.tiles[board.tile_index(x, y)].ground is .Plain | .Water | .Ford | .Marsh && !art.grounds.is_empty() { continue }
+            if b.picture(art, x, y) is .None { b.draw_feature(c, b.stage.tiles[board.tile_index(x, y)], x.to_f32(), y.to_f32(), (y * 97 + x).to_u32()) }
+        }
+    }
+}
+
+/// The earth split open by the giants' oath: jagged lines from the middle outwards, which stay.
+fn Battle.draw_cracks(b: Battle, c: Camera, k: (f32, f32, f32, f32)) needs { raylib.RL } {
+    let (x, y, far, born) = k
+    let grown = std.f32.clamp((b.stage.now - born) * 3.0, 0.0, 1.0)
+    if grown <= 0.0 { return }
+    let seed = (y * 97.0 + x).to_i32().to_u32() * 64
+    for n in 0..9u32 {
+        let way = (n.to_f32() + 0.7 * chance(seed + n)) * std.f32.TAU / 9.0
+        let long = far * (0.55 + 0.5 * chance(seed + n + 20)) * grown
+        let (u, v) = (x, y)
+        for i in 0..7u32 {
+            let turn = way + 1.5 * (chance(seed + n * 7 + i + 100) - 0.5)
+            let (to_u, to_v) = (u + std.f32.cos(turn) * long / 7.0, v + std.f32.sin(turn) * long / 7.0)
+            let thick = 0.12 * (1.0 - i.to_f32() / 7.5) * c.tile
+            // Water closes again, and floors have their own ruin.
+            let open = b.m.board.has(u.to_i32(), v.to_i32()) && !(b.stage.tiles[b.m.board.tile_index(u.to_i32(), v.to_i32())].ground is .Water | .Ford | .Bridge | .Building)
+            if open {
+                raylib.RL.DrawLineEx(point(c.at(u, v).x, c.at(u, v).y + 0.4 * thick), point(c.at(to_u, to_v).x, c.at(to_u, to_v).y + 0.4 * thick), thick, tint(0xe0c79a, 60))
+                raylib.RL.DrawLineEx(c.at(u, v), c.at(to_u, to_v), thick, tint(0x140d07, 190))
+            }
+            u = to_u
+            v = to_v
+        }
+    }
+}
+
+/// Whether the player knows of spores on a tile, once what brought them has been shown.
+fn Battle.beds(b: Battle, x: i32, y: i32) -> bool {
+    let t = b.m.board.tile_index(x, y)
+    b.stage.tiles[t].spores && b.m.knows_spores(b.team(), t)
+}
+
+/// Every base with its player and which of `SIDES` it has. Against waves friends share one, which is the shrine.
+fn Battle.bases(b: Battle) -> Vec<(rules.Spot, u64, u64)> {
+    [(b.m.board.starts[b.m.players[p].start].base, p, b.side(p)) for p in 0..b.m.players.len() if !(b.m.goal is .Waves) || p == b.me]
+}
+
+/// Whether the picture of what stands there is drawn the other way round.
+fn turns_round(g: rules.Ground, tile: u64) -> bool { g is .Forest | .Rocks | .Crates | .Hill | .Rubble | .Stumps | .Plain && chance(tile.to_u32() * 3 + 1) < 0.5 }
+
+/// Which of `KINDS` stands on a tile.
+fn Battle.thing(b: Battle, x: i32, y: i32) -> Option<u64> {
+    let t = b.stage.tiles[b.m.board.tile_index(x, y)]
+    for (base, p, side) in b.bases() {
+        if base.x == x && base.y == y && !(b.m.goal is .Waves) && (b.m.players[p].playing || b.m.goal is .Base | .Siege) { return .Some(if b.m.goal is .Siege && base == b.m.keep() { KEEP } else { BASE } + side) }
+    }
+    .Some(match t.ground {
+        .Forest => FOREST
+        .Rocks => ROCKS
+        .Crops => CROPS
+        .Crates => CRATES
+        .Powder => POWDER
+        .Trench => TRENCH
+        .Hill => HILL
+        .Rubble => RUBBLE
+        .Stumps => STUMPS
+        .Stubble => STUBBLE
+        .Wall => WALL + b.joins(x, y, { g => g is .Wall | .Building })
+        .LowWall => LOW_WALL + b.joins(x, y, { g => g is .LowWall | .Wall | .Building })
+        .Hedge => HEDGE + b.joins(x, y, { g => g is .Hedge })
+        .Bridge => {
+            // No rail bars a second lane, or a road that comes in from the side.
+            let open = b.joins(x, y, { g => g is .Bridge | .Road | .Plain | .Shrine })
+            BRIDGE + if b.runs_down(x, y) { 5 + open / 8 * 8 + open / 2 % 2 * 2 } else { 10 + open % 2 + open / 4 % 2 * 4 }
+        }
+        .Shrine => {
+            let held: Option<u64> = .None
+            for i in 0..b.m.shrines.len() {
+                let s = b.m.shrines[i].at
+                if s.x == x && s.y == y && b.stage.shrines[i] is .Some(team) && !b.m.horde(b.first_of(team)) { held = .Some(HELD_SHRINE + b.side(b.first_of(team))) }
+            }
+            held ?? OPEN_SHRINE
+        }
+        // Here and there something small lies in the grass.
+        .Plain => if chance((y * 131 + x * 7).to_u32()) < 0.16 && b.stage.scars.find_index({ s => s.0.to_i32() == x && s.1.to_i32() == y }) is .None { DETAIL } else { return .None }
+        .Road | .Water | .Ford | .Marsh | .Building => return .None
+    })
+}
+
+/// The sides of a tile with a neighbour it joins: 1 up, 2 right, 4 down, 8 left.
+fn Battle.joins(b: Battle, x: i32, y: i32, f: rules.Ground -> bool) -> u64 {
+    let sides: u64 = 0
+    let bit: u64 = 1
+    for n in 0..4u64 {
+        let (dx, dy) = AROUND[n * 2]
+        if b.m.board.has(x + dx, y + dy) && f(b.stage.tiles[b.m.board.tile_index(x + dx, y + dy)].ground) { sides += bit }
+        bit *= 2
+    }
+    sides
+}
+
+/// The picture of what stands on a tile, as a position in `art.looks`.
+fn Battle.picture(b: Battle, art: Art, x: i32, y: i32) -> Option<u64> {
+    let kind = b.thing(x, y)?
+    art.stand(if kind is CROPS { art.crop_land(b.m.board, x, y) } else { b.m.board.land_at(x, y) }, kind, if kind is CROPS { art.field(b.m.board.tile_index(x, y)) } else { (y * 97 + x).to_u32() })
+}
+
+/// Whether a bridge leads up and down the screen, going by the banks it joins.
+fn Battle.runs_down(b: Battle, x: i32, y: i32) -> bool {
+    let wet: i32 = 0
+    for n in 0..4u64 {
+        let (dx, dy) = AROUND[n * 2]
+        if !b.m.board.has(x + dx, y + dy) { continue }
+        let g = b.stage.tiles[b.m.board.tile_index(x + dx, y + dy)].ground
+        if g is .Water | .Ford | .Marsh { wet += if dx == 0 { -1 } else { 1 } }
+    }
+    wet > 0
+}
+
+const QUADS: i32 = 7
+const TRIANGLES: i32 = 4
+/// How far a higher ground reaches over a lower one, as a part of the way from one tile's middle to the next.
+const CREEP: f32 = 0.1
+
+/// One ground on a tile where several meet: how solid it is at 9 by 9 points, and its shadow. Without points it is the
+/// lowest, which fills the tile.
+struct Edge { ground: u64, x: i32, y: i32, covers: Vec<f32> = [], shadows: Vec<f32> = [] }
+
+/// Lets grass creep over the edges of roads and water, and so on, so that the tiles don't meet in straight lines.
+///
+/// Every ground has so much of each point as the tiles around the point have of it, and is there where that is about
+/// a half. Two tiles that meet ask the same about the points between them, so no edge can break off at a tile's side.
+/// They are worked out once for the whole map, see `Battle.keep_land`, or moving the view would cost three times as much.
+fn Battle.edges(b: Battle, art: Art) -> Vec<Edge> {
+    let board = b.m.board
+    // One more tile all around: past the edge of the map its last tiles go on.
+    let wide = board.w + 2
+    let grounds: Vec<u64> = []
+    let there: Vec<u64> = []
+    for y in -1..board.h + 1 {
+        for x in -1..wide - 1 {
+            let (land, ground) = b.lies(std.num.clamp(x, 0, board.w - 1), std.num.clamp(y, 0, board.h - 1))
+            let g = art.ground_of(land, ground)
+            grounds.push(g)
+            if !there.contains(g) { there.push(g) }
+        }
+    }
+    there.sort_by_key { g => layer(g) }
+    // Where something else lies beside it, with the nine grounds there and the lowest of them.
+    let mixed: Vec<(i32, i32, Vec<u64>, u64)> = []
+    for y in 0..board.h {
+        for x in 0..board.w {
+            let at = (y + 1) * wide + x + 1
+            let nine = [grounds[(at + (n / 3 - 1) * wide + n % 3 - 1).to_u64()] for n in 0..9i32]
+            if nine.all({ g => g == nine[4] }) { continue }
+            let low = nine[4]
+            for g in nine { if layer(g) < layer(low) { low = g } }
+            mixed.push((x, y, nine, low))
+        }
+    }
+    let out: Vec<Edge> = []
+    for g in there {
+        for (x, y, nine, low) in mixed {
+            if !nine.contains(g) { continue }
+            if g == low {
+                if nine[4] != g { out.push(Edge { ground: g, x, y }) }
+                continue
+            }
+            let points = [solid_at(g, nine, (x, y), (n % 9, n / 9)) for n in 0..81i32]
+            out.push(Edge { ground: g, x, y, covers: [q.0 for q in points], shadows: [q.1 for q in points] })
+        }
+    }
+    out
+}
+
+/// Draws those in view.
+fn Art.draw_edges(art: Art, c: Camera, from: (i32, i32), to: (i32, i32)) needs { raylib.RL } {
+    // Small tiles don't show the finer points.
+    let step: u64 = if c.tile < 44.0 { 2 } else { 1 }
+    let cuts = 8 / step
+    let size = 1.0 / cuts.to_f32()
+    let last: Option<u64> = .None
+    for e in art.edges {
+        if e.x < from.0 || e.x >= to.0 || e.y < from.1 || e.y >= to.1 { continue }
+        let .Some(picture) = art.ground(e.ground) else { continue }
+        if last != .Some(e.ground) {
+            if last is .Some(_) { raylib.RL.rlEnd() }
+            raylib.RL.rlSetTexture(picture.id)
+            raylib.RL.rlBegin(QUADS)
+            last = .Some(e.ground)
+        }
+        if e.covers.is_empty() {
+            c.piece(e.x, e.y, (0.0, 0.0), 1.0, rgb(0xffffff), [1.0, 1.0, 1.0, 1.0])
+            continue
+        }
+        // A shadow first, then the ground itself.
+        for dark in [true, false] {
+            for j in 0..cuts {
+                for i in 0..cuts {
+                    let n = (j * 9 + i) * step
+                    let (down, right) = (9 * step, step)
+                    if dark && e.covers[n] >= 1.0 && e.covers[n + down] >= 1.0 && e.covers[n + down + right] >= 1.0 && e.covers[n + right] >= 1.0 { continue }
+                    let clear: [f32; 4] = if dark { [e.shadows[n], e.shadows[n + down], e.shadows[n + down + right], e.shadows[n + right]] } else { [e.covers[n], e.covers[n + down], e.covers[n + down + right], e.covers[n + right]] }
+                    if clear[0] <= 0.0 && clear[1] <= 0.0 && clear[2] <= 0.0 && clear[3] <= 0.0 { continue }
+                    c.piece(e.x, e.y, (i.to_f32() * size, j.to_f32() * size), size, if dark { tint(0x000000, 80) } else { rgb(0xffffff) }, clear)
+                }
+            }
+        }
+    }
+    if last is .Some(_) { raylib.RL.rlEnd() }
+    raylib.RL.rlSetTexture(0)
+}
+
+/// How solid ground `g` is at a point of tile `at`, and its shadow: `part` counts eighths of the tile, and `nine` are
+/// the grounds of the tile and those around it, row by row.
+fn solid_at(g: u64, nine: Vec<u64>, at: (i32, i32), part: (i32, i32)) -> (f32, f32) {
+    let (u, v) = (part.0.to_f32() / 8.0, part.1.to_f32() / 8.0)
+    // The four tiles whose middles lie around the point, and how much each of them counts.
+    let (left, top) = (if u < 0.5 { 0u64 } else { 1 }, if v < 0.5 { 0u64 } else { 1 })
+    let (k, l) = (eased(if u < 0.5 { u + 0.5 } else { u - 0.5 }), eased(if v < 0.5 { v + 0.5 } else { v - 0.5 }))
+    let (own, high, wet, road): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    for (n, much) in [(top * 3 + left, (1.0 - k) * (1.0 - l)), (top * 3 + left + 1, k * (1.0 - l)), (top * 3 + left + 3, (1.0 - k) * l), (top * 3 + left + 4, k * l)] {
+        let q = nine[n]
+        if q == g { own += much }
+        if layer(q) >= layer(g) { high += much } else if q % GROUNDS.len() == 1 { road += much }
+        if is_wet(q) { wet += much }
+    }
+    if own <= 0.0 { return (0.0, 0.0) }
+    let (x, y) = (at.0 * 8 + part.0, at.1 * 8 + part.1)
+    let rough = chance((y * 1543 + x + 977).to_u32()) - 0.5
+    let more = CREEP + 0.26 * rough
+    if !is_wet(g) && wet > 0.0 {
+        // A shore wanders, in and out from one corner of the tiles to the next.
+        let wander = mix(mix(shore(at.0, at.1), shore(at.0 + 1, at.1), u), mix(shore(at.0, at.1 + 1), shore(at.0 + 1, at.1 + 1), u), v)
+        more = mix(more, std.f32.min(wander + 0.3 * rough, 0.36), std.f32.min(3.0 * wet, 1.0))
+    }
+    let past = high - 0.5 + more
+    let solid = std.f32.clamp(past / 0.17 + 0.5, 0.0, 1.0)
+    // A road goes on through another land: one slowly becomes the other.
+    if g % GROUNDS.len() == 1 { solid = mix(solid, high, std.f32.min(3.0 * road, 1.0)) }
+    // Where a higher ground takes over, this one ends under it.
+    let under = std.f32.min(4.0 * own, 1.0)
+    (solid * under, if road > 0.0 && g % GROUNDS.len() == 1 { 0.0 } else { std.f32.clamp((past + 0.1) / 0.3 + 0.5, 0.0, 1.0) * under })
+}
+
+/// From 0 to 1, slowly at both ends. It makes the corners of the grounds round.
+fn eased(k: f32) -> f32 { k * k * (3.0 - 2.0 * k) }
+
+/// How far the land reaches over the water at a corner of the tiles, or the water over the land. Every other one goes
+/// further in, or the side of a pond could come out straight.
+fn shore(x: i32, y: i32) -> f32 { -0.2 + 0.3 * chance((y * 131 + x + 5077).to_u32()) + if (x + y) % 2 == 0 { 0.28 } else { 0.0 } }
+
+/// Whether a ground is water, marsh or a ford.
+fn is_wet(ground: u64) -> bool { ground % GROUNDS.len() is 2 | 3 | 5 }
+
+/// The tiles around one, clockwise from the one above it.
+const AROUND: [(i32, i32); 8] = [(0, -1), (1, -1), (1, 0), (1, 1), (0, 1), (-1, 1), (-1, 0), (-1, -1)]
+
+/// A square piece of ground over tile `x`, `y`, and how solid it is at its corners: top left, and on down and around.
+fn Camera.piece(c: Camera, x: i32, y: i32, at: (f32, f32), size: f32, color: raylib.Color, clear: [f32; 4]) needs { raylib.RL } {
+    let r = c.box(x.to_f32(), y.to_f32(), 1.0, 1.0)
+    let n: u64 = 0
+    for (u, v) in [(at.0, at.1), (at.0, at.1 + size), (at.0 + size, at.1 + size), (at.0 + size, at.1)] {
+        raylib.RL.rlColor4ub(color.r, color.g, color.b, (color.a.to_f32() * clear[n]).to_u8())
+        raylib.RL.rlTexCoord2f(((x % 4).to_f32() + u) / 4.0, ((y % 4).to_f32() + v) / 4.0)
+        raylib.RL.rlVertex2f(r.x + u * r.width, r.y + v * r.height)
+        n += 1
+    }
+}
+
+/// What stands on a tile, drawn from simple shapes.
+fn Battle.draw_feature(b: Battle, c: Camera, t: rules.Tile, x: f32, y: f32, seed: u32) needs { raylib.RL } {
+    let k = c.tile
+    match t.ground {
+        .Plain => {
+            for i in 0..3u32 {
+                let p = c.at(x + 0.1 + 0.8 * chance(seed * 5 + i), y + 0.15 + 0.75 * chance(seed * 7 + i))
+                raylib.RL.DrawLineEx(p, point(p.x + 0.03 * k, p.y - 0.09 * k), std.f32.max(0.02 * k, 1.0), rgb(0x7a9354))
+            }
+        }
+        .Forest => {
+            for i in 0..4u32 {
+                let px = x + 0.2 + 0.6 * (i % 2).to_f32() + 0.12 * (chance(seed + i * 31) - 0.5)
+                let py = y + 0.32 + 0.45 * (i / 2).to_f32() + 0.1 * (chance(seed + i * 57) - 0.5)
+                let size = 0.24 + 0.07 * chance(seed + i)
+                blob(c.at(px, py + 0.2), size * k, size * 0.4 * k, tint(0x10180c, 90))
+                blob(c.at(px, py), size * k, size * k, rgb(0x263d22))
+                blob(c.at(px - 0.03, py - 0.05), size * 0.8 * k, size * 0.8 * k, rgb(0x34532b))
+                blob(c.at(px - 0.07, py - 0.1), size * 0.42 * k, size * 0.42 * k, rgb(0x486b37))
+            }
+        }
+        .Stumps => {
+            for i in 0..4u32 {
+                let p = c.at(x + 0.2 + 0.6 * chance(seed + i * 31), y + 0.25 + 0.55 * chance(seed + i * 57))
+                blob(p, 0.07 * k, 0.07 * k, rgb(0x2c2620))
+                blob(point(p.x, p.y - 0.03 * k), 0.05 * k, 0.05 * k, rgb(0x6b5a44))
+            }
+        }
+        .Hill => {
+            blob(c.at(x + 0.5, y + 0.58), 0.46 * k, 0.36 * k, rgb(0x625a38))
+            blob(c.at(x + 0.48, y + 0.48), 0.4 * k, 0.29 * k, rgb(0x8f8553))
+            blob(c.at(x + 0.44, y + 0.4), 0.24 * k, 0.15 * k, rgb(0xa59a62))
+        }
+        .Water | .Ford | .Marsh => {
+            for i in 0..2u32 {
+                let drift = std.f32.sin(b.stage.now * 0.8 + chance(seed + i) * 9.0)
+                let p = c.at(x + 0.15 + 0.45 * chance(seed * 3 + i) + 0.05 * drift, y + 0.25 + 0.45 * i.to_f32() + 0.1 * chance(seed + 9))
+                raylib.RL.DrawLineEx(p, point(p.x + 0.26 * k, p.y), std.f32.max(0.025 * k, 1.0), tint(0xd8ecff, if t.ground is .Marsh { 40 } else { 70 }))
+            }
+        }
+        .Bridge => if b.runs_down(x.to_i32(), y.to_i32()) {
+            paint(c.box(x + 0.12, y, 0.76, 1.0), rgb(0x7a5c39))
+            for i in 0..5 { paint(c.box(x + 0.12, y + i.to_f32() * 0.2, 0.76, 0.03), rgb(0x553f27)) }
+            paint(c.box(x + 0.08, y, 0.07, 1.0), rgb(0x93714a))
+            paint(c.box(x + 0.85, y, 0.07, 1.0), rgb(0x93714a))
+        } else {
+            paint(c.box(x, y + 0.12, 1.0, 0.76), rgb(0x7a5c39))
+            for i in 0..5 { paint(c.box(x + i.to_f32() * 0.2, y + 0.12, 0.03, 0.76), rgb(0x553f27)) }
+            paint(c.box(x, y + 0.08, 1.0, 0.07), rgb(0x93714a))
+            paint(c.box(x, y + 0.85, 1.0, 0.07), rgb(0x93714a))
+        }
+        .LowWall => {
+            paint(c.box(x + 0.04, y + 0.68, 0.92, 0.08), tint(0x10180c, 90))
+            paint(c.box(x + 0.04, y + 0.34, 0.92, 0.36), rgb(0x6a6660))
+            paint(c.box(x + 0.04, y + 0.28, 0.92, 0.13), rgb(0x918c83))
+            for i in 0..3 { paint(c.box(x + 0.22 + i.to_f32() * 0.25, y + 0.42, 0.02, 0.26), rgb(0x4d4a46)) }
+        }
+        .Wall => {
+            paint(c.box(x, y - 0.12, 1.0, 1.08), rgb(0x4b4c55))
+            paint(c.box(x, y - 0.12, 1.0, 0.5), rgb(0x7b7d88))
+            for i in 0..4 { paint(c.box(x + i.to_f32() * 0.25 + 0.02, y - 0.2, 0.15, 0.1), rgb(0x8f919c)) }
+            for i in 0..3 { paint(c.box(x, y + 0.5 + i.to_f32() * 0.16, 1.0, 0.02), rgb(0x3b3c44)) }
+        }
+        .Rubble => {
+            for i in 0..7u32 {
+                let p = c.at(x + 0.15 + 0.7 * chance(seed * 5 + i), y + 0.2 + 0.65 * chance(seed * 7 + i))
+                raylib.RL.DrawPoly(p, 5, (0.06 + 0.07 * chance(seed + i)) * k, chance(seed + i * 3) * 90.0, rgb(shade(0x8b867b, 0.7 + 0.4 * chance(seed + i * 11))))
+            }
+        }
+        .Shrine => {
+            let owner: u32 = GOLD
+            for i in 0..b.m.shrines.len() {
+                let s = b.m.shrines[i]
+                if s.at.x == x.to_i32() && s.at.y == y.to_i32() && b.stage.shrines[i] is .Some(team) { owner = b.team_colour(team) }
+            }
+            let middle = c.at(x + 0.5, y + 0.5)
+            blob(middle, 0.47 * k, 0.4 * k, rgb(0x55534e))
+            blob(middle, 0.41 * k, 0.34 * k, rgb(owner))
+            blob(middle, 0.33 * k, 0.27 * k, rgb(0x77746c))
+            let glow = 0.75 + 0.25 * std.f32.sin(b.stage.now * 2.0 + x)
+            raylib.RL.DrawPoly(c.at(x + 0.5, y + 0.44), 4, 0.17 * k, 0.0, glass(owner, glow))
+        }
+        .Road | .Stubble | .Building => {}
+        // shortcut: plain shapes until the landscape artist's pictures are in.
+        .Rocks => for i in 0..3u32 { raylib.RL.DrawPoly(c.at(x + 0.28 + 0.22 * i.to_f32(), y + 0.5 - 0.12 * (i % 2).to_f32()), 6, 0.27 * k, chance(seed + i) * 60.0, rgb(shade(0x8b867b, 0.75 + 0.15 * i.to_f32()))) }
+        .Hedge => paint(c.box(x, y + 0.25, 1.0, 0.45), rgb(0x34502a))
+        .Crops => for i in 0..12u32 { paint(c.box(x + 0.02 + 0.08 * i.to_f32(), y + 0.1 + 0.1 * chance(seed + i), 0.05, 0.8), rgb(shade(0xc2a950, 0.8 + 0.3 * chance(seed + i * 3)))) }
+        .Crates => {
+            paint(c.box(x + 0.12, y + 0.3, 0.4, 0.42), rgb(0x7a5a36))
+            paint(c.box(x + 0.5, y + 0.42, 0.36, 0.34), rgb(0x8f6c42))
+        }
+        .Powder => for (dx, dy) in [(0.32f32, 0.36f32), (0.68, 0.4), (0.5, 0.6)] {
+            paint(c.box(x + dx - 0.13, y + dy - 0.14, 0.26, 0.34), rgb(0x6b3a24))
+            paint(c.box(x + dx - 0.13, y + dy + 0.02, 0.26, 0.04), rgb(0x2b2622))
+            blob(c.at(x + dx, y + dy - 0.14), 0.13 * k, 0.07 * k, rgb(0x8c5636))
+        }
+        .Trench => {
+            paint(c.box(x, y + 0.2, 1.0, 0.6), rgb(0x3a2d20))
+            paint(c.box(x, y + 0.78, 1.0, 0.1), rgb(0x7d6545))
+        }
+    }
+}
+
+/// A team goes by the colour of its first player.
+fn Battle.first_of(b: Battle, team: u64) -> u64 { b.m.players.find_index({ p => p.team == team }) ?? 0 }
+
+fn Battle.team_colour(b: Battle, team: u64) -> u32 { b.hue(b.first_of(team)) }
+
+/// Darkens what the player's team can't see, and marks bases and the start zone.
+fn Battle.draw_fog(b: Battle, art: Art, c: Camera) needs { raylib.RL } {
+    // The light has laid its mist there already.
+    for y in 0..if art.light.on { 0 } else { b.m.board.h } {
+        for x in 0..b.m.board.w {
+            let r = c.box(x.to_f32(), y.to_f32(), 1.0, 1.0)
+            if r.x > c.w || r.y > c.h || r.x + r.width < 0.0 || r.y + r.height < 0.0 { continue }
+            b.draw_dark(c, x, y, 0x0b0d16, 0.5, 0.7, 0.3)
+        }
+    }
+    for (base, p, side) in b.bases() {
+        let foot = c.at(base.x.to_f32() + 0.1, base.y.to_f32() + 0.95)
+        let (mid, line) = (c.at(base.x.to_f32() + 0.5, base.y.to_f32() + 0.62), std.f32.max(c.tile / 20.0, 2.0))
+        raylib.RL.DrawRing(mid, 0.52 * c.tile, 0.52 * c.tile + 1.6 * line, 0.0, 360.0, 48, tint(0x000000, 90))
+        raylib.RL.DrawRing(mid, 0.52 * c.tile, 0.52 * c.tile + line, 0.0, 360.0, 48, rgb(SIDES[side]))
+        if b.falling(b.m.players[p].start) is .Some(_) { raylib.RL.DrawRing(mid, 0.56 * c.tile, 0.56 * c.tile + 1.6 * line, 0.0, 360.0, 48, glass(BAD, b.pulse())) }
+        if b.picture(art, base.x, base.y) is .Some(_) { continue }
+        // A banner in the owner's colour.
+        let top = point(foot.x, foot.y - 1.25 * c.tile)
+        let wave = 0.04 * c.tile * std.f32.sin(b.stage.now * 3.0)
+        raylib.RL.DrawLineEx(foot, top, std.f32.max(0.045 * c.tile, 1.5), rgb(0x3a2c1e))
+        raylib.RL.DrawTriangle(top, point(top.x, top.y + 0.36 * c.tile), point(top.x + 0.5 * c.tile, top.y + 0.18 * c.tile + wave), rgb(SIDES[side]))
+    }
+}
+
+/// Into how many strips a tile is cut each way where something ends in it.
+const STRIPS: u64 = 5
+/// How round its corners are there, in tiles.
+const ROUNDED: f32 = 0.5
+
+/// How far a place in a tile is from the nearest tile that is `out`, of those in `AROUND`. Corners are round.
+fn from_edge(u: f32, v: f32, out: [bool; 8]) -> f32 {
+    let far: f32 = 9.0
+    let across = std.f32.min(if out[6] { u } else { far }, if out[2] { 1.0 - u } else { far })
+    let down = std.f32.min(if out[0] { v } else { far }, if out[4] { 1.0 - v } else { far })
+    let near = if across < ROUNDED && down < ROUNDED { ROUNDED - std.f32.sqrt((ROUNDED - across) * (ROUNDED - across) + (ROUNDED - down) * (ROUNDED - down)) } else { std.f32.min(across, down) }
+    for (n, x, y) in [(1u64, 1.0f32, 0.0f32), (3, 1.0, 1.0), (5, 0.0, 1.0), (7, 0.0, 0.0)] {
+        if out[n] { near = std.f32.min(near, std.f32.sqrt((u - x) * (u - x) + (v - y) * (v - y))) }
+    }
+    std.f32.max(near, 0.0)
+}
+
+/// A chance value for each point of all those strips. Tiles side by side ask for the same points.
+fn wander(x: i32, y: i32, i: u64, j: u64) -> f32 {
+    let n = STRIPS.to_i32()
+    chance(((y * n + j.to_i32()) * 977 + x * n + i.to_i32() + 3001).to_u32())
+}
+
+/// Whether it is the player's own base. Nobody can stand there without its owner knowing, so it never looks unseen.
+fn Battle.at_home(b: Battle, x: i32, y: i32) -> bool {
+    let p = b.m.players[b.me]
+    p.playing && b.m.board.starts[p.start].base == rules.Spot { x, y }
+}
+
+/// How dark a tile is, or with `mist` how much of it lies on the tile.
+fn Battle.unseen(b: Battle, x: i32, y: i32, mist: bool) -> f32 { if mist && b.at_home(x, y) { 0.0 } else { b.fog[b.m.board.tile_index(x, y)] } }
+
+/// Darkens one tile where nobody sees, as far as `most`. The dark ends inside the tiles that have it, over `soft` of a
+/// tile, and its edge wanders by up to `loose`.
+fn Battle.draw_dark(b: Battle, c: Camera, x: i32, y: i32, color: u32, most: f32, soft: f32, loose: f32, mist: bool = false) needs { raylib.RL } {
+    let dark = b.unseen(x, y, mist)
+    if dark <= 0.01 { return }
+    // How dark it is at a border: as dark as the lighter tile next to it.
+    let least = dark
+    let out: [bool; 8] = [false, false, false, false, false, false, false, false]
+    for n in 0..8u64 {
+        let (u, v) = (x + AROUND[n].0, y + AROUND[n].1)
+        if !b.m.board.has(u, v) { continue }
+        let there = b.unseen(u, v, mist)
+        out[n] = there < dark - 0.01
+        least = std.f32.min(least, there)
+    }
+    let r = c.box(x.to_f32(), y.to_f32(), 1.0, 1.0)
+    if least >= dark - 0.01 { return paint(r, glass(color, dark * most)) }
+    let ink = rgb(color)
+    let full = std.f32.floor(most * 255.0)
+    let step = 1.0 / STRIPS.to_f32()
+    let share: Vec<f32> = [{
+        let (i, j) = (k % (STRIPS + 1), k / (STRIPS + 1))
+        let t = std.f32.clamp((from_edge(i.to_f32() * step, j.to_f32() * step, out) - loose * wander(x, y, i, j)) / soft, 0.0, 1.0)
+        mix(least, dark, t * t * (3.0 - 2.0 * t))
+    } for k in 0..(STRIPS + 1) * (STRIPS + 1)]
+    raylib.RL.rlBegin(TRIANGLES)
+    for j in 0..STRIPS {
+        for i in 0..STRIPS {
+            // Cut along the diagonal that points at the corner of the tile, so the dark stays round there.
+            let q = [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)]
+            for k in if (i * 2 < STRIPS) == (j * 2 < STRIPS) { [0u64, 1, 2, 0, 2, 3] } else { [1u64, 2, 3, 1, 3, 0] } {
+                let (u, v) = q[k]
+                raylib.RL.rlColor4ub(ink.r, ink.g, ink.b, (share[v * (STRIPS + 1) + u] * full).to_u8())
+                raylib.RL.rlVertex2f(r.x + u.to_f32() * step * r.width, r.y + v.to_f32() * step * r.height)
+            }
+        }
+    }
+    raylib.RL.rlEnd()
+}
+
+/// Whether something stands on a tile that would hide marks on its ground.
+fn Battle.raised(b: Battle, x: i32, y: i32) -> bool {
+    !(b.m.board.has(x, y) && b.stage.tiles[b.m.board.tile_index(x, y)].ground is .Plain | .Road | .Water | .Bridge | .Ford | .Marsh | .Stubble)
+}
+
+/// An area of the map: a thin colour with a line around it, so that two areas can lie over each other.
+/// `over` draws it on top of what stands on the ground.
+fn Battle.draw_area(b: Battle, c: Camera, over: bool, marks: Vec<bool>, hex: u32, fill: u8, edges: u8 = 215) needs { raylib.RL } {
+    let board = b.m.board
+    let line = std.f32.max(c.tile / 26.0, 2.0)
+    let edge = tint(hex, edges)
+    for t in 0..marks.len() {
+        if !marks[t] { continue }
+        let x = t.to_i32() % board.w
+        let y = t.to_i32() / board.w
+        let r = c.box(x.to_f32(), y.to_f32(), 1.0, 1.0)
+        // The ground below trees and the like, too: it shows between them.
+        if !over { paint(r, tint(hex, fill)) }
+        if b.raised(x, y) != over { continue }
+        if over { paint(r, tint(hex, fill / 2)) }
+        let (left, right, up, down) = (marked(board, marks, x - 1, y), marked(board, marks, x + 1, y), marked(board, marks, x, y - 1), marked(board, marks, x, y + 1))
+        let (far_x, far_y) = (r.x + r.width - line, r.y + r.height - line)
+        if !up { paint(rect(r.x, r.y, r.width, line), edge) }
+        if !down { paint(rect(r.x, far_y, r.width, line), edge) }
+        // The corners belong to the lines above, or they would be painted twice.
+        let top = if up { r.y } else { r.y + line }
+        let tall = (if down { r.y + r.height } else { far_y }) - top
+        if !left { paint(rect(r.x, top, line, tall), edge) }
+        if !right { paint(rect(far_x, top, line, tall), edge) }
+        if up && left && !marked(board, marks, x - 1, y - 1) { paint(rect(r.x, r.y, line, line), edge) }
+        if up && right && !marked(board, marks, x + 1, y - 1) { paint(rect(far_x, r.y, line, line), edge) }
+        if down && left && !marked(board, marks, x - 1, y + 1) { paint(rect(r.x, far_y, line, line), edge) }
+        if down && right && !marked(board, marks, x + 1, y + 1) { paint(rect(far_x, far_y, line, line), edge) }
+    }
+}
+
+fn marked(board: rules.Board, marks: Vec<bool>, x: i32, y: i32) -> bool { board.has(x, y) && marks[board.tile_index(x, y)] }
+
+/// The outline of where an enemy could attack.
+const THREAT: u32 = 0xf0806a
+
+/// Where the picked squad can go and what it can aim at, and what a hovered enemy threatens. Drawn before the squads
+/// for the bare ground, and once more after them, with `over`, for the tiles where something would hide it.
+fn Battle.draw_marks(b: Battle, c: Camera, over: bool) needs { raylib.RL, Lettering } {
+    b.draw_choices(c, over)
+    b.draw_reach(c, over)
+    // Not over a fight that is being shown.
+    if b.alarmed && b.calm() { b.draw_area(c, over, [n > 0 for n in b.danger], THREAT, 34) } else if b.threat_of is .Some(_) && b.calm() { b.draw_area(c, over, b.threat, THREAT, 34) }
+}
+
+/// The player's starting area: a gold line on a dark one goes around it, on the ground, so that it never lies across a
+/// squad. Everything outside is dimmed, with what stands there.
+fn Battle.draw_start(b: Battle, c: Camera, over: bool) needs { raylib.RL } {
+    let board = b.m.board
+    let z = board.starts[b.m.players[b.me].start]
+    let home = c.box(z.x.to_f32(), z.y.to_f32(), z.w.to_f32(), z.h.to_f32())
+    if !over {
+        paint(home, tint(0xffe2a0, 60))
+        let thick = std.f32.max(c.tile / 14.0, 4.0)
+        frame(rect(home.x - 0.6 * thick, home.y - 0.6 * thick, home.width + 1.2 * thick, home.height + 1.2 * thick), 2.2 * thick, tint(0x140d04, 200))
+        return frame(home, thick, rgb(GOLD))
+    }
+    let all = c.box(0.0, 0.0, board.w.to_f32(), board.h.to_f32())
+    let (right, low) = (home.x + home.width, home.y + home.height)
+    for r in [rect(all.x, all.y, all.width, home.y - all.y), rect(all.x, low, all.width, all.y + all.height - low), rect(all.x, home.y, home.x - all.x, home.height), rect(right, home.y, all.x + all.width - right, home.height)] { paint(r, tint(0x05070c, 64)) }
+}
+
+fn Battle.draw_choices(b: Battle, c: Camera, over: bool) needs { raylib.RL, Lettering } {
+    let board = b.m.board
+    let line = std.f32.max(c.tile / 20.0, 2.0)
+    if b.placing { b.draw_start(c, over) }
+    for i in 0..b.m.shrines.len() {
+        let at = b.m.shrines[i].at
+        let held = b.stage.shrines[i]
+        // Behind a house or trees the ring shows where the shrine is, held or not.
+        if if over { !b.buried(at.x, at.y) || b.walled(at.x, at.y) } else { held is .None } { continue }
+        let mid = c.at(at.x.to_f32() + 0.5, at.y.to_f32() + 0.62)
+        let ink = if held is .Some(team) { shade(b.team_colour(team), 1.3) } else { PAPER }
+        raylib.RL.DrawRing(mid, 0.5 * c.tile, 0.5 * c.tile + 1.6 * line, 0.0, 360.0, 48, tint(0x000000, if over { 70 } else { 120 }))
+        raylib.RL.DrawRing(mid, 0.5 * c.tile, 0.5 * c.tile + line, 0.0, 360.0, 48, tint(ink, if over { 150 } else { 255 }))
+    }
+    // Ground that is about to change.
+    if b.event_hover is .Some(i) {
+        let focused = board.happenings[i]
+        let edge = if focused.round == b.m.round + 1 { BAD } else { GOLD }
+        let beat = 0.72 + 0.28 * std.f32.sin(b.stage.now * 5.0)
+        for e in board.happenings {
+            if e.round != focused.round || e.text != focused.text { continue }
+            let area = c.box(e.x.to_f32(), e.y.to_f32(), e.w.to_f32(), e.h.to_f32())
+            paint(area, glass(edge, 0.16 * beat))
+            frame(area, line * 1.5, glass(edge, beat))
+        }
+    }
+    for e in board.happenings {
+        let wait = e.round - b.m.round
+        if over || wait < 1 || wait > 3 { continue }
+        let beat = 0.55 + 0.35 * std.f32.sin(b.stage.now * 3.0)
+        frame(c.box(e.x.to_f32(), e.y.to_f32(), e.w.to_f32(), e.h.to_f32()), line, glass(if wait == 1 { BAD } else { GOLD }, if wait == 1 { beat } else { 0.4 }))
+    }
+    if b.swearing && b.stage.still() { return b.draw_oath(c, over, line) }
+    b.draw_quarry(c, over, line)
+    let .Some(i) = b.picked else { return }
+    if b.placing || !b.calm() { return }
+    // While a skill is aimed only its own reach is there.
+    if b.reach is .Some(r) && !(b.aim is .Skill) {
+        let marks: Vec<bool> = Vec.filled(board.tiles.len(), false)
+        for cell in r.cells {
+            let s = board.spot(cell)
+            if b.shows(s) && b.m.can_stop(i, b.known, s) { marks[board.tile_index(s.x, s.y)] = true }
+        }
+        b.draw_area(c, over, marks, 0x8cc4ff, 62)
+    }
+    let aim = rules.SKILLS[b.skill_of(i)].aim
+    // Every place, or how far it goes to reach one of the squads that are framed below.
+    if b.aim is .Skill { b.draw_area(c, over, b.marked_spots(if aim is .Ground | .Way { b.targets } else { b.in_range }), AIM_HUE, 50) }
+    if b.fills.len() > 1 { b.draw_area(c, over, b.marked_spots(b.fills), if b.skill_of(i) is rules.RALLY | rules.SMOKE { GOOD } else { 0xff7a2a }, 80) }
+    if b.to is .Some(s) && b.shows(s) && b.raised(s.x, s.y) == over { frame(c.spot(s), line, rgb(GOLD)) }
+    if over { b.draw_way(c, line) }
+    if over && b.stopped(b.spot_under(c)) is .Some(p) {
+        // As far as the shot would come, and what stops it.
+        let (from, to) = (c.spot(b.stand(i)), c.spot(p.1))
+        let (a, z) = (point(from.x + from.width / 2.0, from.y + from.height / 2.0), point(to.x + to.width / 2.0, to.y + to.height / 2.0))
+        raylib.RL.DrawLineEx(a, z, line, glass(BAD, 0.8))
+        let k = 0.16 * c.tile
+        for side in [-1.0f32, 1.0] { raylib.RL.DrawLineEx(point(z.x - k, z.y - k * side), point(z.x + k, z.y + k * side), 1.5 * line, rgb(BAD)) }
+    }
+    let beat = 0.7 + 0.3 * std.f32.sin(b.stage.now * 5.0)
+    for s in b.targets {
+        if b.raised(s.x, s.y) != over { continue }
+        // Ground is one area, and only the tile under the mouse has a frame.
+        if b.aim is .Skill && !(aim is .Enemy | .Friend) {
+            if aim is .Ground && b.foreseen is .Some(f) && f.2 == s { frame(c.spot(s), line, rgb(PAPER)) }
+            continue
+        }
+        // A house is aimed at as a whole.
+        let all = if b.aim is .Walls { board.whole(s.x, s.y) } else { rules.House { x: s.x, y: s.y, w: 1, h: 1 } }
+        if b.aim is .Walls && b.under == .Some((s.x, s.y)) && board.tile(s.x, s.y).ground is .Powder { paint(c.box(s.x.to_f32() - 1.0, s.y.to_f32() - 1.0, 3.0, 3.0), tint(0xff7a2a, 70)) }
+        if b.shows(s) { frame(c.box(all.x.to_f32(), all.y.to_f32(), all.w.to_f32(), all.h.to_f32()), line, glass(if b.aim is .Skill { 0xd9b3ff } else { 0xff4b3a }, beat)) }
+    }
+}
+
+/// The enemies some squads could hit after a few steps, thinner than those in range. A line leads to them from a squad that
+/// is only pointed at.
+fn Battle.draw_quarry(b: Battle, c: Camera, over: bool, line: f32) needs { raylib.RL } {
+    for (i, j) in b.quarry {
+        let (from, at) = (b.m.squads[i].at, b.m.squads[j].at)
+        if !b.shows(at) || b.raised(at.x, at.y) != over || b.picked == .Some(i) && b.targets.contains(at) { continue }
+        frame(c.spot(at), 0.6 * line, glass(0xff4b3a, 0.8))
+        if b.hinting || b.picked == .Some(i) || !b.shows(from) { continue }
+        let (a, z) = (c.spot(from), c.spot(at))
+        raylib.RL.DrawLineEx(point(a.x + a.width / 2.0, a.y + a.height / 2.0), point(z.x + z.width / 2.0, z.y + z.height / 2.0), 0.6 * line, glass(0xff4b3a, 0.55))
+    }
+}
+
+/// Where a skill can be aimed.
+const AIM_HUE: u32 = 0xc79bff
+
+fn Battle.marked_spots(b: Battle, spots: Vec<rules.Spot>) -> Vec<bool> {
+    let marks: Vec<bool> = Vec.filled(b.m.board.tiles.len(), false)
+    for s in spots { marks[b.m.board.tile_index(s.x, s.y)] = true }
+    marks
+}
+
+/// Whether what a skill does to a squad is bad for it.
+fn harms(o: rules.Omen) -> bool { o.hurt.1 > 0 || EFFECTS.any({ e => !e.good && o.effects & e.bit != 0 }) }
+
+/// Everyone the aimed skill would touch: orange for an enemy it harms, red with a sign for one of the player's own side,
+/// and green for whom it helps. A line leads to where a squad ends up.
+fn Battle.draw_omens(b: Battle, c: Camera) needs { raylib.RL, Lettering } {
+    let .Some(f) = b.foreseen else { return }
+    if !b.calm() || b.picked != .Some(f.0) { return }
+    let line = std.f32.max(c.tile / 16.0, 2.5)
+    let scale = Lettering.sheet().scale
+    let all = [o for o in b.omens if harms(o) && b.m.team_of(o.squad) == b.team()]
+    for o in b.omens { if !all.contains(o) { all.push(o) } }
+    for o in all {
+        let own = b.m.team_of(o.squad) == b.team()
+        let ink = if !harms(o) { GOOD } else if own { BAD } else { 0xffb04a }
+        let at = if o.rises { o.to ?? f.1 } else if o.squad == f.0 { f.1 } else { b.m.squads[o.squad].at }
+        let r = c.spot(at)
+        frame(r, line, rgb(ink))
+        if o.to is .Some(to) && to != at {
+            let z = c.spot(to)
+            raylib.RL.DrawLineEx(point(r.x + r.width / 2.0, r.y + r.height / 2.0), point(z.x + z.width / 2.0, z.y + z.height / 2.0), line, rgb(ink))
+            frame(z, line, rgb(ink))
+        }
+    }
+    // Every frame lies below every number. What else happens stands in the list beside them.
+    for o in all {
+        let warn = harms(o) && b.m.team_of(o.squad) == b.team()
+        let ink = if !harms(o) { GOOD } else if warn { BAD } else { 0xffb04a }
+        let at = if o.rises { o.to ?? f.1 } else if o.squad == f.0 { f.1 } else { b.m.squads[o.squad].at }
+        let r = c.spot(at)
+        // No wider than its tile, so that it lies on no other: from far away the bars and the list say it alone.
+        let number = if o.hurt.1 > 0 { range_text(o.hurt).replace(" to ", "-") } else if o.healed.1 > 0 { "+${range_text(o.healed).replace(" to ", "-")}" } else { "" }
+        let wide = if number.is_empty() { 0.0f32 } else { span(number, 16) + 8.0 * scale }
+        if wide + (if warn { 20.0 } else { 0.0 }) * scale > r.width { wide = 0.0 }
+        let w = wide + (if warn { 20.0 } else { 0.0 }) * scale
+        if w == 0.0 { continue }
+        // Inside its own frame, clear of the bar of whoever stands above. Two squads on different floors of a house each have a line.
+        let h = 21.0 * scale
+        let tag = rect(r.x + (r.width - w) / 2.0, r.y + line - h * at.floor.to_f32(), w, h)
+        paint(tag, tint(0x120c06, 230))
+        frame(tag, scale, rgb(ink))
+        if warn { snip(icon_from(I_WARN), rect(tag.x + 2.0 * scale, tag.y + 2.0 * scale, 17.0 * scale, 17.0 * scale), rgb(BAD)) }
+        if wide > 0.0 { write(number, tag.x + w - wide + 4.0 * scale, tag.y + 2.0 * scale, 16, rgb(ink)) }
+    }
+}
+
+/// The way of the picked squad, bright once it is chosen. Its signs come later, see `draw_waymarks`.
+fn Battle.draw_way(b: Battle, c: Camera, line: f32) needs { raylib.RL, Lettering } {
+    let way = b.shown_way
+    let n = way.len()
+    if n < 2 { return }
+    let sure = b.drawing || b.to is .Some(_)
+    let ink = if sure { GOLD } else { PAPER }
+    let middle: Vec<raylib.Vector2> = [c.at(s.x.to_f32() + 0.5, s.y.to_f32() + 0.5) for s in way]
+    for (hex, edge) in [(0x120c06u32, 1.5f32 * line), (ink, 0.0)] {
+        let clear = if edge > 0.0 { 0.55f32 } else if sure { 1.0 } else { 0.75 }
+        for k in 1..n {
+            raylib.RL.DrawLineEx(middle[k - 1], middle[k], 1.5 * line + edge, glass(hex, clear))
+            raylib.RL.DrawRing(middle[k], 0.0, 0.085 * c.tile + 0.5 * edge, 0.0, 360.0, 24, glass(hex, clear))
+        }
+    }
+}
+
+/// Corners round the tile of the picked squad. The squads themselves stand on the bare ground.
+fn Battle.draw_corners(b: Battle, c: Camera, a: Actor, hue: u32, strong: bool) needs { raylib.RL } {
+    let p = c.at(a.x, a.y)
+    let half = 0.47 * c.tile * (1.0 + if strong { 0.07 * std.f32.sin(b.age * 9.0) } else { 0.03 * std.f32.sin(b.stage.now * 5.0) })
+    let long = if strong { 0.5 } else { 0.32 } * half
+    let thick = std.f32.max(c.tile / if strong { 12.0 } else { 18.0 }, 2.0)
+    for (color, edge) in [(tint(0x000000, 150), 1.5f32), (rgb(hue), 0.0f32)] {
+        for (sx, sy) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+            let (x, y) = (p.x + sx * half, p.y + sy * half)
+            raylib.RL.DrawLineEx(point(x + sx * (thick / 2.0 + edge), y), point(x - sx * (long + edge), y), thick + 2.0 * edge, color)
+            raylib.RL.DrawLineEx(point(x, y + sy * (thick / 2.0 + edge)), point(x, y - sy * (long + edge)), thick + 2.0 * edge, color)
+        }
+    }
+}
+
+/// The colour of the corners around squad `i`, and whether they are strong, if it has any now.
+fn Battle.corners_of(b: Battle, i: u64) -> Option<(u32, bool)> {
+    let s = b.stage
+    if !b.placing && !s.still() && (b.shows_others() || !b.reel.is_empty() || !s.scene.is_empty()) {
+        // Whoever acts, in the colour of their side, and whom they hit.
+        if s.acting == .Some(i) { return .Some((shade(b.hue(s.actors[i].owner), 1.35), !s.scene.is_empty())) }
+        if s.scene.contains(i) { return .Some((0xfff6e0, true)) }
+    }
+    // A button that speaks of some squads marks those, and no other.
+    if b.hinting { return if b.armed.contains(i) { .Some((BAD, true)) } else { .None } }
+    if b.leaving || b.ending { return if b.is_left(i) { .Some((0xffe9a8, false)) } else { .None } }
+    if b.my_turn() && b.m.chosen == .Some(i) { return .Some((GOLD, b.age - b.urged < DENY_TIME)) }
+    if b.picked == .Some(i) { .Some((0xffe9a8, false)) } else { .None }
+}
+
+/// One thing in the crowd, to be drawn from the back to the front.
+@derive(Copy)
+struct Piece { y: f32, what: u64, i: u64, f: u64 }
+
+const A_FIGHTER: u64 = 0
+const A_BODY: u64 = 1
+const A_TOKEN: u64 = 2
+const A_THING: u64 = 3
+const A_PART: u64 = 4
+const A_SHOT: u64 = 5
+const A_SINKING: u64 = 6
+const A_BED: u64 = 7
+/// The stones where a side of a house is broken open, and the hole in the roof above them.
+const A_SPILL: u64 = 9
+const A_BREACH: u64 = 10
+const A_LEAFY: u64 = 8
+
+fn Battle.draw_squads(b: Battle, book: rules.Book, art: Art, c: Camera) needs { raylib.RL, Lettering } {
+    let s = b.stage
+    let pieces: Vec<Piece> = []
+    let far = b.from_afar(c)
+    for i in 0..s.actors.len() {
+        let a = s.actors[i]
+        if a.clear <= 0.0 || a.fighters.is_empty() || !c.shows(a.x, a.y) || !b.shows(a.at) { continue }
+        if !(b.m.board.tile(a.at.x, a.at.y).ground is .Building) && b.corners_of(i) is .Some(k) { b.draw_corners(c, a, k.0, k.1) }
+        if far || art.look(a.kind, b.side(a.owner), false) is .None {
+            // A banner is a sign: no roof hides it.
+            pieces.push(Piece { y: a.y + 100.0, what: A_TOKEN, i, f: 0 })
+        } else {
+            for f in 0..a.fighters.len() { pieces.push(Piece { y: a.y + a.fighters[f].y, what: A_FIGHTER, i, f }) }
+        }
+    }
+    for i in 0..s.bodies.len() {
+        if !far && s.now >= s.bodies[i].born { pieces.push(Piece { y: s.bodies[i].y - 0.05, what: A_BODY, i, f: 0 }) }
+    }
+    // Who stands behind something tall must still be seen.
+    let hides: Vec<Option<u64>> = Vec.filled(s.tiles.len(), .None)
+    for i in 0..s.actors.len() {
+        let a = s.actors[i]
+        if far || a.clear <= 0.0 || a.fighters.is_empty() || !b.shows(a.at) { continue }
+        if b.under_leaves(art, a) is .Some(y) { pieces.push(Piece { y: y + 0.01 + 0.0001 * a.y, what: A_LEAFY, i, f: 0 }) }
+        let (x, y) = (a.x.to_i32(), a.y.to_i32() + 1)
+        if !b.m.board.has(x, y) { continue }
+        let t = b.m.board.tile_index(x, y)
+        if !(s.tiles[t].ground is .Forest | .Crates | .Powder | .LowWall | .Rubble | .Stumps) { hides[t] = .Some(i) }
+    }
+    for t in 0..s.tiles.len() {
+        let (x, y) = (t.to_i32() % b.m.board.w, t.to_i32() / b.m.board.w)
+        // Squads stand among trees and at a low wall, and in front of the rest.
+        let back = if s.tiles[t].ground is .Forest | .LowWall | .Hedge | .Crates | .Powder { 0.5 } else { 0.0 }
+        if art.part(t) is .None && b.picture(art, x, y) is .Some(l) { pieces.push(Piece { y: y.to_f32() + back, what: A_THING, i: t, f: l }) }
+        // On the ground, and on the floor of a ruin.
+        if b.beds(x, y) && art.stand(0, SPORES, (y * 97 + x).to_u32()) is .Some(l) { pieces.push(Piece { y: y.to_f32() + 0.01, what: A_BED, i: t, f: l }) }
+        // In a trench or among crops the front of it hides their legs.
+        let front: Option<u64> = if s.tiles[t].ground is .Crops { .Some(CROPS_FRONT) } else if s.tiles[t].ground is .Trench { .Some(TRENCH_FRONT) } else { .None }
+        if front is .Some(kind) && art.stand(if kind is CROPS_FRONT { art.crop_land(b.m.board, x, y) } else { b.m.board.land_at(x, y) }, kind, art.field(t)) is .Some(l) { pieces.push(Piece { y: y.to_f32() + 0.98, what: A_THING, i: t, f: l }) }
+        if s.tiles[t].ground is .Trench {
+            let ends = [n for n in 0..2i32 if !b.m.board.has(x + 2 * n - 1, y) || !(s.tiles[b.m.board.tile_index(x + 2 * n - 1, y)].ground is .Trench)]
+            let kind = if ends.len() == 2 { TRENCH_SHORT } else if ends == [0] { TRENCH_LEFT } else { TRENCH_RIGHT }
+            if !ends.is_empty() && art.stand(b.m.board.land_at(x, y), kind, (y * 97 + x).to_u32()) is .Some(l) { pieces.push(Piece { y: y.to_f32() + 0.985, what: A_THING, i: t, f: l }) }
+        }
+    }
+    // Which part, its picture, how solid, and what of it is drawn, as a position in `LARGE`.
+    let big: Vec<(u64, u64, f32, u64)> = []
+    for i in 0..art.parts.len() {
+        let p = art.parts[i]
+        let .Some(whole) = art.design(p, p.what) else { continue }
+        for (what, y, solid) in b.layers(p) {
+            // The inside comes a little later than the house.
+            let l = art.design(p, what) ?? whole
+            pieces.push(Piece { y, what: A_PART, i: big.len(), f: l })
+            big.push((i, l, solid, what))
+        }
+    }
+    for (n, x, y, west) in b.gaps(art) {
+        let p = art.parts[n]
+        let f = if west { 1u64 } else { 0 }
+        // The stones lie over an open floor and reach under a house that is closed.
+        pieces.push(Piece { y: p.y.to_f32() + 0.02, what: A_SPILL, i: b.m.board.tile_index(x, y), f })
+        pieces.push(Piece { y: (p.y + p.h - 1).to_f32() + 0.005, what: A_BREACH, i: b.m.board.tile_index(x, y), f })
+    }
+    for i in 0..art.sinking.len() {
+        let p = art.sinking[i].0
+        pieces.push(Piece { y: (p.y + p.h - 1).to_f32() + 0.01, what: A_SINKING, i, f: 0 })
+    }
+    // What flies behind a house is hidden by it, and what flies over it is not.
+    for i in 0..s.shots.len() {
+        let (x, y) = s.shots[i].ground(s.now)
+        let above = if b.m.board.has(x.to_i32(), y.to_i32()) && art.part(b.m.board.tile_index(x.to_i32(), y.to_i32())) is .Some(p) { (p.y + p.h).to_f32() } else { 0.0 }
+        pieces.push(Piece { y: std.f32.max(y, above), what: A_SHOT, i, f: 0 })
+    }
+    pieces.sort_by_key { p => (p.y * 1000.0).to_i32() }
+    // Squads that really cover the one that is picked or pointed at let it shine through.
+    let veils: Vec<f32> = Vec.filled(s.actors.len(), 1.0)
+    let looked: [Option<u64>; 2] = [b.picked, if b.swearing { .None } else { b.seen_at(b.spot_under(c)) }]
+    for one in looked {
+        let .Some(j) = one else { continue }
+        let q = s.actors[j]
+        for i in 0..s.actors.len() {
+            let ahead = s.actors[i].y - q.y
+            if (s.actors[i].x - q.x).abs() < 1.0 && ahead > 0.05 && ahead < 1.6 && hidden_share(b.outlines(art, c, j), b.outlines(art, c, i)) > 0.15 { veils[i] = VEIL }
+        }
+    }
+    raylib.RL.BeginBlendMode(raylib.BLEND_ALPHA_PREMULTIPLY)
+    art.light.begin(false)
+    for p in pieces {
+        match p.what {
+            A_FIGHTER => b.draw_fighter(art, c, p.i, p.f, veils[p.i])
+            A_BODY => b.draw_body(book, art, c, s.bodies[p.i])
+            A_TOKEN => {
+                // Letters aren't multiplied by their opacity.
+                art.light.end()
+                raylib.RL.EndBlendMode()
+                b.draw_token(book, c, p.i)
+                raylib.RL.BeginBlendMode(raylib.BLEND_ALPHA_PREMULTIPLY)
+                art.light.begin(false)
+            }
+            A_SHOT => if art.effects is .Some(sheet) {
+                art.light.end()
+                raylib.RL.EndBlendMode()
+                s.shots[p.i].draw(sheet, c, s.shots[p.i].share(s.now))
+                raylib.RL.BeginBlendMode(raylib.BLEND_ALPHA_PREMULTIPLY)
+                art.light.begin(false)
+            }
+            A_BED => {
+                let (x, y) = (p.i.to_i32() % b.m.board.w, p.i.to_i32() / b.m.board.w)
+                b.draw_dusky(art.light, art.looks[p.f], c, (x, y, 1, 1), c.at(x.to_f32() + 0.5, y.to_f32() + 0.56), 1.0, 1.0)
+            }
+            A_LEAFY => { for f in 0..s.actors[p.i].fighters.len() { b.draw_fighter(art, c, p.i, f, LEAFY) } }
+            A_SPILL | A_BREACH => b.draw_gap(art, c, p.i, p.f == 1, p.what == A_BREACH)
+            A_SINKING => b.draw_sinking(art, c, art.sinking[p.i].0, art.sinking[p.i].1)
+            A_PART => {
+                let (n, l, solid, what) = big[p.i]
+                let q = art.parts[n]
+                let at = c.at(q.x.to_f32() + q.w.to_f32() / 2.0, (q.y + q.h - 1).to_f32() + 0.56)
+                let dark: f32 = 1.0
+                for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { dark = std.f32.min(dark, b.fog[b.m.board.tile_index(x, y)]) } }
+                // One building is as light as its lightest side, but a field fades like the ground around it.
+                if q.house >= 0 || q.what == L_ROCKS {
+                    art.looks[l].draw(0, at.x, at.y, c.tile / TILE_PIXELS * LANDSCAPE, 1.0, faint(shade(0xffffff, 1.0 - 0.45 * dark), solid), if art.light.on { A_WHOLE_LIT } else { 0.0 })
+                } else { b.draw_dusky(art.light, art.looks[l], c, (q.x, q.y, q.w, q.h), at, 1.0, solid, if art.light.on && (q.what == L_FOREST || q.what == L_HILL) { A_TREE_LIT } else { 0.0 }) }
+                if q.what < L_OPEN && what == q.what { b.draw_panes(art, art.looks[l], q, at, c, solid) }
+                // Without a roof, the rooms nobody looks into stay dark.
+                if q.what < L_OPEN && what >= L_OPEN {
+                    for y in q.y..q.y + q.h { for x in q.x..q.x + q.w { paint(c.box(x.to_f32(), y.to_f32(), 1.0, 1.0), tint(0x000000, (130.0 * solid * (b.fog[b.m.board.tile_index(x, y)] - dark)).to_u8())) } }
+                }
+                if q.what < L_OPEN && what >= L_OPEN {
+                    art.light.end()
+                    raylib.RL.EndBlendMode()
+                    b.draw_plan(c, q, what - L_OPEN, solid)
+                    raylib.RL.BeginBlendMode(raylib.BLEND_ALPHA_PREMULTIPLY)
+                    art.light.begin(false)
+                }
+                // Squads behind it shine through.
+                if what == q.what && what != L_FOREST && solid > 0.6 && !far {
+                    b.shine_through(art, c, b.hidden_by(q))
+                }
+            }
+            _ => {
+                let (x, y) = (p.i.to_i32() % b.m.board.w, p.i.to_i32() / b.m.board.w)
+                let (size, u, v) = art.footing(p.i, x, y)
+                let turns = turns_round(s.tiles[p.i].ground, p.i)
+                if s.tiles[p.i].ground is .Crops && b.draw_field(art, art.looks[p.f], c, x, y) {
+                    if hides[p.i] is .Some(i) { b.shine_through(art, c, [i]) }
+                    continue
+                }
+                b.draw_dusky(art.light, art.looks[p.f], c, (x, y, 1, 1), c.at(u, v), if turns { -1.0 } else { 1.0 }, 1.0, if !art.light.on { 0.0 } else if s.tiles[p.i].ground is .Bridge { A_FLAT_LIT } else if s.tiles[p.i].ground is .Forest | .Hill { A_TREE_LIT } else { 0.0 }, size)
+                if hides[p.i] is .Some(i) { b.shine_through(art, c, [i]) }
+            }
+        }
+    }
+    // Camps and shrines shine through a house in front of them, as squads do. A wall is low enough to be drawn over.
+    let sites: Vec<rules.Spot> = [q.at for q in b.m.shrines]
+    for q in b.m.players { sites.push(b.m.board.starts[q.start].base) }
+    for q in sites {
+        if !b.buried(q.x, q.y) || hides[b.m.board.tile_index(q.x, q.y)] is .Some(_) { continue }
+        let walled = b.walled(q.x, q.y)
+        if b.picture(art, q.x, q.y) is .Some(l) { b.draw_dusky(art.light, art.looks[l], c, (q.x, q.y, 1, 1), c.at(q.x.to_f32() + 0.5, q.y.to_f32() + 0.56), 1.0, if walled { 1.0 } else { GHOST }) }
+        // Whoever stands there stays above it.
+        let guests = [i for i in 0..s.actors.len() if !far && s.actors[i].clear > 0.0 && (s.actors[i].x.to_i32(), s.actors[i].y.to_i32()) == (q.x, q.y) && b.shows(s.actors[i].at)]
+        if walled { for i in guests { for f in 0..s.actors[i].fighters.len() { b.draw_fighter(art, c, i, f, veils[i]) } } } else { b.shine_through(art, c, guests) }
+    }
+    art.light.end()
+    raylib.RL.EndBlendMode()
+    b.draw_halos(art, c)
+    b.draw_rain(art, c)
+    b.draw_marks(c, true)
+    b.draw_lost(c, false)
+    b.draw_din(c, false)
+    b.draw_bars(c)
+    b.draw_cover_ahead(c)
+    b.draw_tabs(c)
+    b.draw_waymarks(c)
+}
+
+/// How dark it is where four tiles meet: as dark as the lightest of them.
+fn Battle.dusk(b: Battle, x: i32, y: i32) -> f32 {
+    let dark: f32 = 1.0
+    for (i, j) in [(x - 1, y - 1), (x, y - 1), (x - 1, y), (x, y)] { if b.m.board.has(i, j) { dark = std.f32.min(dark, b.fog[b.m.board.tile_index(i, j)]) } }
+    dark
+}
+
+/// Draws a picture that covers some tiles, darkened where it reaches into the fog. It is cut along the tiles, and each
+/// corner is as dark as the ground there, so pictures side by side fade into each other.
+fn Battle.draw_dusky(b: Battle, light: Light, l: Look, c: Camera, on: (i32, i32, i32, i32), at: raylib.Vector2, face: f32, solid: f32, mark: f32 = 0.0, size: f32 = 1.0) needs { raylib.RL } {
+    let (x, y, w, h) = on
+    let r = l.place(0, at.x, at.y, size * c.tile / TILE_PIXELS * LANDSCAPE, face)
+    if r.x > c.w || r.y > c.h || r.x + r.width < 0.0 || r.y + r.height < 0.0 { return }
+    let cell = l.cells[0]
+    // Mist is put on by the shader alone.
+    let dim: f32 = if light.on { 0.0 } else { 0.45 }
+    let (tw, th) = (l.texture.width.to_f32(), l.texture.height.to_f32())
+    let across: Vec<f32> = [if i == 0 { r.x } else if i == w { r.x + r.width } else { c.at((x + i).to_f32(), 0.0).x } for i in 0..w + 1]
+    let down: Vec<f32> = [if j == 0 { r.y } else if j == h { r.y + r.height } else { c.at(0.0, (y + j).to_f32()).y } for j in 0..h + 1]
+    raylib.RL.rlSetTexture(l.texture.id)
+    raylib.RL.rlBegin(QUADS)
+    for j in 0..h {
+        for i in 0..w {
+            for (dx, dy) in [(0i32, 0i32), (0, 1), (1, 1), (1, 0)] {
+                let (px, py) = (across[(i + dx).to_u64()], down[(j + dy).to_u64()])
+                let dusk = b.dusk(x + i + dx, y + j + dy)
+                let sun = light.shaded(b.m.board.tile_index(x + i, y + j), (dx + 2 * dy).to_u64())
+                let ink = if mark == A_TREE_LIT { faint((sun * 255.0).to_u32() << 16 | ((1.0 - dusk) * 255.0).to_u32() << 8, solid) } else { faint(shade(0xffffff, mix(sun, 1.0, dusk) * (1.0 - dim * dusk)), solid) }
+                let u = (px - r.x) / r.width
+                raylib.RL.rlColor4ub(ink.r, ink.g, ink.b, ink.a)
+                raylib.RL.rlTexCoord2f(mark + (cell.x.to_f32() + (if face < 0.0 { 1.0 - u } else { u }) * cell.w.to_f32()) / tw, (cell.y.to_f32() + (py - r.y) / r.height * cell.h.to_f32()) / th)
+                raylib.RL.rlVertex2f(px, py)
+            }
+        }
+    }
+    raylib.RL.rlEnd()
+    raylib.RL.rlSetTexture(0)
+}
+
+/// How high crops stand over the upper side of their tile, in tiles.
+const GROWN: f32 = 0.3
+
+/// Draws the crops of a tile at the edge of a field, or their front: they end unevenly and in round corners. False for a
+/// tile with crops all around it, which has no edge.
+fn Battle.draw_field(b: Battle, art: Art, l: Look, c: Camera, x: i32, y: i32) -> bool needs { raylib.RL } {
+    let board = b.m.board
+    let out: [bool; 8] = [false, false, false, false, false, false, false, false]
+    for n in 0..8u64 {
+        let (u, v) = (x + AROUND[n].0, y + AROUND[n].1)
+        out[n] = board.has(u, v) && !(b.stage.tiles[board.tile_index(u, v)].ground is .Crops)
+    }
+    if !out.any({ q => q }) { return false }
+    let r = l.place(0, c.at(x.to_f32() + 0.5, 0.0).x, c.at(0.0, y.to_f32() + 0.56).y, c.tile / TILE_PIXELS * LANDSCAPE, 1.0)
+    if r.x > c.w || r.y > c.h || r.x + r.width < 0.0 || r.y + r.height < 0.0 { return true }
+    let cell = l.cells[0]
+    let (tw, th) = (l.texture.width.to_f32(), l.texture.height.to_f32())
+    let tile = b.m.board.tile_index(x, y)
+    let dim: f32 = if art.light.on { 0.0 } else { 0.45 }
+    let step = 1.0 / STRIPS.to_f32()
+    // The picture reaches a little past its tile, and the outer strips take that along.
+    let inks: Vec<raylib.Color> = []
+    let at: Vec<(f32, f32)> = []
+    for j in 0..STRIPS + 1 { for i in 0..STRIPS + 1 {
+        let px = if i == 0 { r.x } else if i == STRIPS { r.x + r.width } else { std.f32.clamp(c.at(x.to_f32() + i.to_f32() * step, 0.0).x, r.x, r.x + r.width) }
+        let py = r.y + r.height * j.to_f32() * step
+        at.push((px, py))
+        // Which place on the ground the plants there grow from.
+        let (u, v) = (std.f32.clamp((px - c.x) / c.tile - x.to_f32(), 0.0, 1.0), std.f32.clamp(((py - c.y) / c.tile - y.to_f32() + GROWN) / (1.0 + GROWN), 0.0, 1.0))
+        let clear = std.f32.clamp((from_edge(u, v, out) - 0.24 * wander(x, y, i, (v * STRIPS.to_f32() + 0.5).to_u64())) / 0.14, 0.0, 1.0)
+        let dusk = mix(mix(b.dusk(x, y), b.dusk(x + 1, y), u), mix(b.dusk(x, y + 1), b.dusk(x + 1, y + 1), u), v)
+        let sun = mix(mix(art.light.shaded(tile, 0), art.light.shaded(tile, 1), u), mix(art.light.shaded(tile, 2), art.light.shaded(tile, 3), u), v)
+        inks.push(faint(shade(0xffffff, mix(sun, 1.0, dusk) * (1.0 - dim * dusk)), clear))
+    } }
+    raylib.RL.rlSetTexture(l.texture.id)
+    raylib.RL.rlBegin(QUADS)
+    for j in 0..STRIPS { for i in 0..STRIPS {
+        for (dx, dy) in [(0u64, 0u64), (0, 1), (1, 1), (1, 0)] {
+            let n = (j + dy) * (STRIPS + 1) + i + dx
+            let (px, py) = at[n]
+            raylib.RL.rlColor4ub(inks[n].r, inks[n].g, inks[n].b, inks[n].a)
+            raylib.RL.rlTexCoord2f((cell.x.to_f32() + (px - r.x) / r.width * cell.w.to_f32()) / tw, (cell.y.to_f32() + (py - r.y) / r.height * cell.h.to_f32()) / th)
+            raylib.RL.rlVertex2f(px, py)
+        }
+    } }
+    raylib.RL.rlEnd()
+    raylib.RL.rlSetTexture(0)
+    true
+}
+
+fn Camera.shows(c: Camera, x: f32, y: f32) -> bool {
+    let p = c.at(x, y)
+    p.x > -c.tile && p.y > -c.tile && p.x < c.w + c.tile && p.y < c.h + 2.0 * c.tile
+}
+
+/// Which row and column of its sheet a fighter shows now, and how far it stands from its place.
+fn Actor.pose(a: Actor, f: Fighter, now: f32) -> (u64, u64, f32, f32) {
+    let late = if a.fighters.len() == 1 { 0.0 } else { f.late * RAGGED }
+    let age = now - a.since - late
+    let idle = ((now * 6.0 + chance(f.seed) * 6.0).to_u64()) % 6
+    if age < 0.0 || a.doing == REST { return if age < 0.0 && a.doing == WALK { (0, idle, a.behind(age, late).0, a.behind(age, late).1) } else { (0, idle, 0.0, 0.0) } }
+    match a.doing {
+        WALK => {
+            let (x, y) = a.behind(age, late)
+            if a.gait == .Thrown { (3, 1, x, y) } else if age >= a.pace { (0, idle, x, y) } else { (1, ((now * 13.0 + chance(f.seed) * 8.0).to_u64()) % 8, x, y) }
+        }
+        STRIKE => {
+            let t = age / SWING_TIME
+            if t >= 1.0 { return (0, idle, 0.0, 0.0) }
+            let go = std.f32.sin(t * std.f32.PI)
+            (2, (t * 8.0).to_u64(), a.toward.0 * go, a.toward.1 * go)
+        }
+        BREATHE => (BREATH_ROW, std.num.min((age / BREATH_TIME * 8.0).to_u64(), 7), 0.0, 0.0)
+        _ => {
+            let t = age / FLINCH_TIME
+            if t >= 1.0 { (0, idle, 0.0, 0.0) } else { (3, (t * 3.0).to_u64(), -a.face * 0.06 * std.f32.sin(t * std.f32.PI), 0.0) }
+        }
+    }
+}
+
+/// How far a fighter that started late is from the middle of its walking squad.
+fn Actor.behind(a: Actor, age: f32, late: f32) -> (f32, f32) {
+    if late == 0.0 || a.trail.is_empty() || a.gait == .Vanish || a.gait == .Dig { return (0.0, 0.0) }
+    let pace = std.f32.max(a.pace, 0.01)
+    let (x, y) = along(a.trail, age / pace)
+    let (mx, my) = along(a.trail, (age + late) / pace)
+    (x - mx, y - my)
+}
+
+const GHOST: f32 = 0.55
+/// The player's own shine through more, because nobody should have to look for them.
+const OWN_GHOST: f32 = 0.8
+/// How much of a squad shows through the leaves of a wood, in its own colours.
+const LEAFY: f32 = 0.75
+
+/// How far down the last wood is drawn that covers a squad: the one it stands in, or the one before it.
+fn Battle.under_leaves(b: Battle, art: Art, a: Actor) -> Option<f32> {
+    let last: Option<f32> = .None
+    for y in a.y.to_i32()..a.y.to_i32() + 2 {
+        if !b.m.board.has(a.x.to_i32(), y) { continue }
+        let t = b.m.board.tile_index(a.x.to_i32(), y)
+        if !(b.stage.tiles[t].ground is .Forest) || b.stage.tiles[t].house >= 0 { continue }
+        let row = if art.part(t) is .Some(p) { p.y + p.h - 1 } else { y }
+        last = .Some(std.f32.max(last ?? 0.0, row.to_f32() + 0.5))
+    }
+    last
+}
+
+/// Draws squads that something tall hides once more, faint and grey, over it, so that nobody seems to stand on the roof.
+fn Battle.shine_through(b: Battle, art: Art, c: Camera, squads: Vec<u64>) needs { raylib.RL } {
+    for i in squads { for f in 0..b.stage.actors[i].fighters.len() { b.draw_fighter(art, c, i, f, if b.stage.actors[i].owner == b.me { OWN_GHOST } else { GHOST }) } }
+}
+
+/// From far away a banner says more than a crowd of specks.
+fn Battle.from_afar(b: Battle, c: Camera) -> bool needs { Lettering } { c.tile < 44.0 * Lettering.sheet().scale }
+
+/// How a fighter stands now: its look, the cell of it, where, and how much of it can be seen.
+fn Battle.stance(b: Battle, art: Art, c: Camera, i: u64, f: u64) -> Option<(u64, u64, raylib.Vector2, f32)> {
+    let a = b.stage.actors[i]
+    let g = a.fighters[f]
+    let l = art.look(a.kind, b.side(a.owner), g.seed % 2 == 1)?
+    let (row, column, x, y) = a.pose(g, b.stage.now)
+    // Indoors they stand closer, so that nobody stands in a wall.
+    let room: f32 = if b.m.board.tile(a.at.x, a.at.y).ground is .Building { 0.84 } else { 1.0 }
+    let p = c.at(a.x + g.x * room + x, a.y + g.y + y - a.lift)
+    // Those who dug or stepped through the air are gone for a moment.
+    let gone = a.doing == WALK && (a.gait == .Vanish || a.gait == .Dig)
+    let half = (b.stage.now - a.since) / std.f32.max(a.pace, 0.01)
+    let clear = a.clear * if gone { std.f32.clamp((half - 0.5).abs() * 3.0, 0.0, 1.0) } else { 1.0 }
+    let cell = row * 8 + column
+    // A dragon without a picture of its breath strikes instead.
+    if row == BREATH_ROW && (cell >= art.looks[l].cells.len() || art.looks[l].cells[cell].w == 0) { cell -= 24 }
+    .Some((l, cell, p, clear))
+}
+
+/// How solid a squad is that stands in front of the one the player looks at.
+const VEIL: f32 = 0.6
+
+/// Where the pictures of a squad's fighters are on the screen.
+fn Battle.outlines(b: Battle, art: Art, c: Camera, i: u64) -> Vec<raylib.Rectangle> {
+    let out: Vec<raylib.Rectangle> = []
+    for f in 0..b.stage.actors[i].fighters.len() {
+        if b.stance(art, c, i, f) is .Some((l, cell, p, _)) { out.push(art.looks[l].place(cell, p.x, p.y, c.tile / TILE_PIXELS * PEOPLE, b.stage.actors[i].face)) }
+    }
+    out
+}
+
+/// Which part of some boxes lies behind others, from 0 to 1.
+fn hidden_share(behind: Vec<raylib.Rectangle>, front: Vec<raylib.Rectangle>) -> f32 {
+    let (all, hidden): (f32, f32) = (0.0, 0.0)
+    for r in behind {
+        all += r.width * r.height
+        let most: f32 = 0.0
+        for o in front { most = std.f32.max(most, shared(r, o)) }
+        hidden += most
+    }
+    hidden / std.f32.max(all, 1.0)
+}
+
+test "only what really covers a squad counts as in front of it" {
+    let squad: Vec<raylib.Rectangle> = [rect(0.0, 0.0, 10.0, 20.0), rect(20.0, 0.0, 10.0, 20.0)]
+    assert hidden_share(squad, [rect(0.0, 19.0, 40.0, 20.0)]) < 0.1
+    assert hidden_share(squad, [rect(0.0, 10.0, 10.0, 20.0)]) == 0.25
+    assert hidden_share(squad, []) == 0.0 && hidden_share([], squad) == 0.0
+}
+
+fn Battle.draw_fighter(b: Battle, art: Art, c: Camera, i: u64, f: u64, veil: f32) needs { raylib.RL } {
+    let a = b.stage.actors[i]
+    let .Some((l, cell, p, clear)) = b.stance(art, c, i, f) else { return }
+    let struck = a.doing == FLINCH && b.stage.now - a.since < 0.12
+    let hue = if struck { 0xffb0a0u32 } else if veil == GHOST { 0xa8b0c4 } else if veil == OWN_GHOST { 0xdce0ea } else if b.rests(i) { 0x9a9aa8 } else { 0xffffff }
+    art.looks[l].draw(cell, p.x, p.y, c.tile / TILE_PIXELS * PEOPLE, a.face, faint(shade(hue, art.light.sunlit(i)), clear * veil), art.light.fighter())
+}
+
+/// Whether a squad has had its turn in this round.
+fn Battle.rests(b: Battle, i: u64) -> bool {
+    let s = b.m.squads[i]
+    !b.placing && s.done && !b.m.over && b.stage.actors[i].doing == REST
+}
+
+fn Battle.draw_body(b: Battle, book: rules.Book, art: Art, c: Camera, d: Body) needs { raylib.RL } {
+    let age = b.stage.now - d.born
+    let clear = std.f32.min((BODY_TIME - age) / 1.0, 1.0)
+    let p = c.at(d.x, d.y)
+    if art.look(d.kind, b.side(d.owner), d.seed % 2 == 1) is .Some(l) {
+        let column = std.num.min((age / FALL_TIME * 6.0).to_u64(), 5)
+        return art.looks[l].draw(32 + column, p.x, p.y, c.tile / TILE_PIXELS * PEOPLE, d.face, faint(0xffffff, clear), art.light.fighter())
+    }
+    // A unit without a picture leaves a small mark for each who fell.
+    let sink = std.f32.min(age / FALL_TIME, 1.0)
+    raylib.RL.DrawPoly(point(p.x, p.y - 0.3 * c.tile * (1.0 - sink)), 5, 0.09 * c.tile, 20.0 + 160.0 * sink, faint(shade(b.hue(d.owner), 0.7), clear))
+}
+
+fn Battle.draw_token(b: Battle, book: rules.Book, c: Camera, i: u64) needs { raylib.RL, Lettering } {
+    let a = b.stage.actors[i]
+    let one = Fighter { late: 0.0, ..a.fighters[0] }
+    let (_, _, x, y) = a.pose(one, b.stage.now)
+    let hop = if a.doing == WALK && a.gait == .March { 0.06 * std.f32.sin((b.stage.now - a.since) * 22.0).abs() } else { 0.0 }
+    let p = c.at(a.x + x, a.y - 0.06 + y - a.lift - hop)
+    let r = 0.36 * c.tile
+    let hue = if a.doing == FLINCH && b.stage.now - a.since < 0.12 { shade(b.hue(a.owner), 1.6) } else if b.rests(i) { shade(b.hue(a.owner), 0.6) } else { b.hue(a.owner) }
+    emblem(book.units[a.kind], p.x, p.y, r, rgb(hue))
+    // A dot for each fighter still standing.
+    let n = a.fighters.len()
+    if c.tile < 30.0 || n < 2 { return }
+    let step = std.f32.min(0.12, 0.8 / n.to_f32()) * c.tile
+    for f in 0..n { blob(point(p.x + (f.to_f32() - (n - 1).to_f32() / 2.0) * step, p.y + r * 0.78), step * 0.36, step * 0.36, rgb(PAPER)) }
+}
+
+/// Everything in the air: missiles, clouds and numbers.
+fn Battle.draw_air(b: Battle, art: Art, c: Camera) needs { raylib.RL, Lettering } {
+    if art.effects is .Some(sheet) {
+        let lit = false
+        for p in b.stage.puffs {
+            // What glows needs no light.
+            let dull = !(p.cloud is .Fire | .Sparks | .Light | .Curse | .Portal | .Dome | .Ring)
+            if dull != lit { if dull { art.light.begin(false) } else { art.light.end() } }
+            lit = dull
+            p.draw(sheet, c, (b.stage.now - p.born) / p.time)
+        }
+        if lit { art.light.end() }
+    }
+    let height = c.number()
+    // What the others did stays on the player's squads for one go of the player's.
+    for (i, tall, at) in b.wound_places(c) { etched("-${b.wounds[i]}", at.x, at.y, tall, 1.0, 0xff8a70) }
+    for p in b.stage.pops {
+        let age = b.stage.now - p.born
+        if age < 0.0 { continue }
+        let at = b.number_place(c, p.words, height, p.x, p.y + POP_UP, 0.0, POP_UP, b.taken_by_signs(c, p.x, p.y))
+        at.y -= POP_RISE * age * c.tile
+        let clear = std.f32.min((POP_TIME - age) * 2.5, 1.0)
+        for side in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] { label(p.words, at.x + side.0 * 2.0, at.y + side.1 * 2.0, height, glass(INK, clear)) }
+        label(p.words, at.x, at.y, height, glass(p.color, clear))
+        // What it was, small and under the number, so that it stays in its tile.
+        let why = match p.cause { .Thorns => "thorns", .Drain => "drain", .Poison => "poison", .Plain => continue }
+        let small = std.f32.max(0.17 * c.tile, 12.0 * Lettering.sheet().scale)
+        for side in [(-1.0f32, 0.0f32), (1.0, 0.0), (0.0, -1.0), (0.0, 1.0)] { label(why, at.x + side.0 * 1.5, at.y + 0.42 * height + 0.5 * small + side.1 * 1.5, small, glass(INK, clear)) }
+        label(why, at.x, at.y + 0.42 * height + 0.5 * small, small, glass(p.color, clear))
+    }
+}
+
+fn Shot.share(s: Shot, now: f32) -> f32 { std.f32.clamp((now - s.born) / s.time, 0.0, 1.0) }
+
+/// The place on the ground that a missile is above now.
+fn Shot.ground(s: Shot, now: f32) -> (f32, f32) { (mix(s.x, s.to_x, s.share(now)), mix(s.y, s.to_y, s.share(now)) + 0.3) }
+
+/// Where a missile is at share `t` of its flight.
+fn Shot.fly(s: Shot, c: Camera, t: f32) -> raylib.Vector2 { c.at(mix(s.x, s.to_x, t), mix(s.y, s.to_y, t) - s.arc * std.f32.sin(t * std.f32.PI)) }
+
+fn Shot.draw(s: Shot, sheet: raylib.Texture, c: Camera, t: f32) needs { raylib.RL } {
+    let at = s.fly(c, t)
+    let k = c.tile
+    // Its shadow runs along the ground below it.
+    blob(c.at(mix(s.x, s.to_x, t), mix(s.y, s.to_y, t) + 0.3), 0.05 * k, 0.018 * k, tint(0x000000, 50))
+    let before = s.fly(c, t - 0.04)
+    let way = std.f32.atan2(at.y - before.y, at.x - before.x) * 180.0 / std.f32.PI
+    let n = (s.born * 60.0).to_u32()
+    match s.missile {
+        .Arrow => bit(sheet, B_MISSILE, 0, at, std.f32.max(0.19 * k, 9.0), way, rgb(0xffffff))
+        .Bolt => bit(sheet, B_MISSILE, 1, at, std.f32.max(0.21 * k, 9.0), way, rgb(0xffffff))
+        .Axe => bit(sheet, B_MISSILE, 2, at, 0.17 * k, t * 1400.0, rgb(0xffffff))
+        .Dart => bit(sheet, B_MORE, 0, at, std.f32.max(0.13 * k, 7.0), way, rgb(0xffffff))
+        .Javelin => bit(sheet, B_MORE, 1, at, std.f32.max(0.26 * k, 11.0), way, rgb(0xffffff))
+        .Pebble => bit(sheet, B_STONE, 2, at, std.f32.max(0.08 * k, 4.0), t * 700.0, rgb(0xd8d2c4))
+        .Thread => bit(sheet, B_MORE, 4, at, 0.16 * k, t * 500.0, rgb(0xffffff))
+        .Boulder => bit(sheet, B_STONE, 4, at, 0.26 * k, t * 420.0, rgb(0xcabfaa))
+        .Skull => bit(sheet, B_MORE, 2, at, 0.27 * k, t * 300.0, rgb(0xffffff))
+        .Egg => bit(sheet, B_MORE, 3, at, 0.27 * k, t * 420.0, rgb(0xffffff))
+        .Pod => bit(sheet, B_MORE, 3, at, 0.27 * k, t * 420.0, rgb(0xa6b45a))
+        .Ice => bit(sheet, B_ICE, 3, at, 0.26 * k, t * 420.0, rgb(0xc4e8ff))
+        .Glob | .Water => {
+            let (hue, size): (u32, f32) = if s.missile is .Glob { (0xb4d23c, 0.18) } else { (0xc4e2f6, 0.24) }
+            for i in 0..5u32 { bit(sheet, B_DROP, n + i, s.fly(c, std.f32.max(t - 0.05 * i.to_f32(), 0.0)), (size - 0.025 * i.to_f32()) * k, (i * 80).to_f32(), glass(hue, 1.0 - 0.18 * i.to_f32())) }
+        }
+        .Bullet => {
+            let clear = 1.0 - t
+            raylib.RL.DrawLineEx(s.fly(c, std.f32.max(t - 0.35, 0.0)), at, std.f32.max(0.02 * k, 1.5), glass(0xfff0c0, 0.9))
+            bit(sheet, B_SMOKE, n, s.fly(c, 0.06), 0.2 * k, 0.0, glass(0xc8c5bd, 0.8 * clear))
+        }
+        .Ray => {
+            let glows = std.f32.sin(t * std.f32.PI)
+            raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+            for w in [(0.16f32, 0.25f32), (0.07, 0.5), (0.025, 1.0)] { raylib.RL.DrawLineEx(s.fly(c, 0.0), s.fly(c, 1.0), std.f32.max(w.0 * k * glows, 1.0), glass(if w.1 < 1.0 { s.hue } else { 0xffffff }, w.1 * glows)) }
+            for end in [0.0f32, 1.0] { bit(sheet, B_GLOW, n, s.fly(c, end), 0.4 * k * glows, t * 90.0, glass(s.hue, glows)) }
+            raylib.RL.EndBlendMode()
+        }
+        .Lightning => {
+            // It jumps to a new path a few times while it lasts.
+            let (from, to) = (s.fly(c, 0.0), s.fly(c, 1.0))
+            let seed = n * 64 + (t * 5.0).to_u32() * 16
+            raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+            let last = from
+            for i in 1..9u32 {
+                let q = i.to_f32() / 8.0
+                let bend = if i == 8 { 0.0 } else { 0.4 * k }
+                let next = point(mix(from.x, to.x, q) + bend * (chance(seed + i) - 0.5), mix(from.y, to.y, q) + bend * (chance(seed + i + 8) - 0.5))
+                raylib.RL.DrawLineEx(last, next, 0.1 * k, glass(s.hue, 0.3 * (1.0 - t)))
+                raylib.RL.DrawLineEx(last, next, std.f32.max(0.025 * k, 1.5), glass(0xffffff, 1.0 - t * t))
+                last = next
+            }
+            bit(sheet, B_GLOW, n, to, 0.6 * k, 0.0, glass(s.hue, 1.0 - t))
+            raylib.RL.EndBlendMode()
+        }
+        .Wave => {
+            raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+            for i in 0..4u32 {
+                let q = t - 0.12 * i.to_f32()
+                if q <= 0.0 { continue }
+                let r = (0.2 + 0.5 * q) * k
+                shape(sheet, 0, s.fly(c, q), r, r * 0.8, glass(s.hue, (1.0 - 0.18 * i.to_f32()) * (1.0 - 0.3 * q)))
+            }
+            raylib.RL.EndBlendMode()
+        }
+        .Ball => {
+            for i in 1..7u32 { bit(sheet, B_SMOKE, n + i, s.fly(c, std.f32.max(t - 0.035 * i.to_f32(), 0.0)), (0.1 + 0.025 * i.to_f32()) * k, (i * 70).to_f32(), glass(0xb8b6b0, 0.4 - 0.05 * i.to_f32())) }
+            bit(sheet, B_MISSILE, 4, at, 0.12 * k, 0.0, rgb(0xffffff))
+        }
+        .Leaf => {
+            bit(sheet, B_MISSILE, 6, s.fly(c, std.f32.max(t - 0.1, 0.0)), 0.2 * k, t * -900.0, tint(0xffffff, 130))
+            bit(sheet, B_MISSILE, 6, at, 0.26 * k, t * 900.0, rgb(0xffffff))
+        }
+        .Orb | .Flame => {
+            let hue = if s.missile is .Orb { s.hue } else { 0xff8a2cu32 }
+            raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+            for i in 1..6u32 { bit(sheet, B_GLOW, n + i, s.fly(c, std.f32.max(t - 0.04 * i.to_f32(), 0.0)), (0.34 - 0.045 * i.to_f32()) * k, (i * 40).to_f32(), glass(hue, 0.8 - 0.13 * i.to_f32())) }
+            bit(sheet, B_GLOW, n, at, 0.5 * k, t * 300.0, rgb(hue))
+            raylib.RL.EndBlendMode()
+            if s.missile is .Orb { bit(sheet, B_MISSILE, 5, at, 0.27 * k, t * 700.0, rgb(s.hue)) } else { bit(sheet, B_FLAME, n + (t * 12.0).to_u32(), at, 0.24 * k, way + 90.0, rgb(0xffffff)) }
+        }
+    }
+}
+
+fn Puff.draw(p: Puff, sheet: raylib.Texture, c: Camera, t: f32) needs { raylib.RL } {
+    let k = c.tile * p.size
+    let mid = c.at(p.x, p.y)
+    let left = 1.0 - t
+    match p.cloud {
+        .Ring => shape(sheet, 0, mid, k * t * 1.12, k * t * 1.12, glass(0xffe2a0, left))
+        .Dome => {
+            // It springs up a little too large, settles and fades.
+            let r = 0.8 * k * (std.f32.min(t * 6.0, 1.0) + 0.12 * std.f32.sin(std.f32.min(t * 5.0, 1.0) * std.f32.PI))
+            shape(sheet, 1, mid, r, r, glass(0xffffff, 2.5 * left))
+        }
+        .Portal => {
+            let r = k * 0.75 * std.f32.sin(t * std.f32.PI)
+            raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+            bit(sheet, B_GLOW, p.seed, mid, 2.2 * r, 0.0, glass(0x8a5cff, 0.8))
+            raylib.RL.EndBlendMode()
+            shape(sheet, 2, mid, r * 0.8, r * 1.2, rgb(0xffffff))
+        }
+        .Web | .Net => shape(sheet, 3, point(mid.x, mid.y + 0.1 * k), 0.85 * k * std.f32.min(t * 7.0, 1.0), 0.6 * k * std.f32.min(t * 7.0, 1.0), glass(if p.cloud is .Web { 0xffffff } else { 0xc4a36a }, 3.0 * left))
+        .Roots | .Arms => {
+            // Those at the back first, so that the front ones cover them.
+            for i in 0..9u32 {
+                let a = -0.5 * std.f32.PI + (if i % 2 == 0 { 1.0f32 } else { -1.0 }) * (i.to_f32() * 0.38 + 0.2 * chance(p.seed + i))
+                let up = std.f32.clamp(t * 6.0 - 0.8 * chance(p.seed + i + 20), 0.0, 1.0) * std.f32.min(left * 5.0, 1.0)
+                let foot = point(mid.x + 0.52 * k * std.f32.cos(a), mid.y + 0.34 * k * std.f32.sin(a))
+                let r = (if p.cloud is .Arms { 0.36f32 } else { 0.3 }) * k * (0.8 + 0.4 * chance(p.seed + i + 40))
+                let sway = if p.cloud is .Arms { 12.0 * std.f32.sin(t * 14.0 + i.to_f32()) } else { 0.0 }
+                // The tips lean towards the middle.
+                let flip: f32 = if foot.x > mid.x { -1.0 } else { 1.0 }
+                raylib.RL.DrawTexturePro(sheet, rect((if p.cloud is .Arms { 3.0f32 } else { 7.0 }) * BIT, B_MISSILE.to_f32() * BIT, flip * BIT, BIT), rect(foot.x, foot.y, 2.0 * r, 2.0 * r * up), point(r, 2.0 * r * up), sway, rgb(0xffffff))
+            }
+        }
+        _ => p.scatter(sheet, c, t)
+    }
+}
+
+/// The rows of bits in `effects.png`.
+const B_SMOKE: i32 = 0
+const B_FLAME: i32 = 1
+const B_STONE: i32 = 2
+const B_DROP: i32 = 3
+const B_GLOW: i32 = 4
+const B_ICE: i32 = 5
+/// Arrow, bolt, axe, tentacle, ball, orb, leaves and a root.
+const B_MISSILE: i32 = 6
+/// Dart, javelin, skull, egg, a ball of thread, a cog, a bone and a spring.
+const B_MORE: i32 = 11
+const BIT: f32 = 128.0
+
+/// One bit of a cloud, `r` from its middle to the edge of its picture.
+fn bit(sheet: raylib.Texture, row: i32, n: u32, at: raylib.Vector2, r: f32, turn: f32, color: raylib.Color) needs { raylib.RL } {
+    raylib.RL.DrawTexturePro(sheet, rect((n % 8).to_f32() * BIT, row.to_f32() * BIT, BIT, BIT), rect(at.x, at.y, 2.0 * r, 2.0 * r), point(r, r), turn, color)
+}
+
+/// One of the large shapes below the bits: a ring, a ward, a portal, a web, two scorch marks, trodden earth or a soft shadow.
+fn shape(sheet: raylib.Texture, n: i32, at: raylib.Vector2, rx: f32, ry: f32, color: raylib.Color) needs { raylib.RL } {
+    raylib.RL.DrawTexturePro(sheet, rect((n % 4).to_f32() * 2.0 * BIT, (7 + n / 4 * 2).to_f32() * BIT, 2.0 * BIT, 2.0 * BIT), rect(at.x - rx, at.y - ry, 2.0 * rx, 2.0 * ry), point(0.0, 0.0), 0.0, color)
+}
+
+/// The same between four corners: upper left, lower left, lower right, upper right.
+fn slanted(sheet: raylib.Texture, n: i32, at: [raylib.Vector2; 4], color: raylib.Color) needs { raylib.RL } {
+    let (w, h) = (sheet.width.to_f32(), sheet.height.to_f32())
+    let (x, y) = ((n % 4).to_f32() * 2.0 * BIT, (7 + n / 4 * 2).to_f32() * BIT)
+    raylib.RL.rlSetTexture(sheet.id)
+    raylib.RL.rlBegin(QUADS)
+    raylib.RL.rlColor4ub(color.r, color.g, color.b, color.a)
+    for i in 0..4u64 {
+        raylib.RL.rlTexCoord2f((x + if i > 1 { 2.0 * BIT } else { 0.0 }) / w, (y + if i == 1 || i == 2 { 2.0 * BIT } else { 0.0 }) / h)
+        raylib.RL.rlVertex2f(at[i].x, at[i].y)
+    }
+    raylib.RL.rlEnd()
+    raylib.RL.rlSetTexture(0)
+}
+
+/// Clouds made of many small bits that fly, rise or fall.
+fn Puff.scatter(p: Puff, sheet: raylib.Texture, c: Camera, t: f32) needs { raylib.RL } {
+    let k = c.tile * p.size
+    let mid = c.at(p.x, p.y)
+    let left = 1.0 - t
+    // Which bits, how many, how big, how far they spread, how far they rise, and how they are coloured.
+    let look: (i32, u32, f32, f32, f32, (u32, u32)) = match p.cloud {
+        .Dust => (B_SMOKE, 9, 0.36, 0.5, 0.2, (0xd2c3a2, 0xb3a283))
+        .Blood => (B_DROP, 10, 0.12, 0.42, 0.14, (0xb8261c, 0x86170f))
+        .Sparks => (B_GLOW, 16, 0.3, 0.55, 0.2, (0xfff1b8, 0xffa03a))
+        .Fire => (B_FLAME, 13, 0.4, 0.34, 0.62, (0xffffff, 0xffd9b8))
+        .Smoke => (B_SMOKE, 10, 0.52, 0.42, 0.55, (0x9a9ca2, 0x63656c))
+        .Light => (B_GLOW, 16, 0.34, 0.42, 0.7, (0xb8ff9a, 0xfff3b0))
+        .Shards => (B_ICE, 14, 0.17, 0.75, 0.1, (0xd6f1ff, 0x8fd0f6))
+        .Curse => (B_GLOW, 16, 0.42, 0.38, 0.45, (0xb566f0, 0x7a3cc0))
+        .Splash => (B_DROP, 14, 0.15, 0.45, 0.5, (0xe4f3ff, 0x9cc6e4))
+        .Spores => (B_SMOKE, 18, 0.09, 0.6, 0.5, (0xf2e3ff, 0xc99ad8))
+        .Planks => (B_ICE, 11, 0.3, 0.75, 0.6, (0x7d6143, 0x4a3725))
+        .Bones => (B_MORE, 9, 0.2, 0.7, 0.4, (0xffffff, 0xd8ccb0))
+        .Cogs => (B_MORE, 10, 0.17, 0.75, 0.5, (0xffffff, 0xc8b8a0))
+        .Slime => (B_DROP, 11, 0.13, 0.45, 0.2, (0xc2d84a, 0x8aa02c))
+        .Feathers => (B_ICE, 14, 0.2, 1.1, 0.9, (0xffffff, 0xbcd3e6))
+        _ => (B_STONE, 13, 0.17, 0.6, 0.45, (0xa9a296, 0x7d776c))
+    }
+    let (row, n, size, wide, rise, hues) = look
+    // What glows adds its light to what is behind it.
+    let bright = row == B_GLOW
+    if bright || p.cloud is .Fire { raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE) }
+    if p.cloud is .Fire {
+        bit(sheet, B_GLOW, p.seed, mid, 1.9 * k, 0.0, glass(0xff7a22, 0.5 * left))
+        raylib.RL.EndBlendMode()
+    }
+    for i in 0..n {
+        let seed = p.seed * 32 + i
+        let a = chance(seed) * std.f32.TAU
+        let far = (0.35 + 0.65 * chance(seed + 400)) * wide
+        let out = 1.0 - left * left
+        // Heavy bits come down again.
+        let fall = if p.cloud is .Blood | .Slime | .Shards | .Rubble | .Planks | .Bones | .Cogs | .Splash | .Sparks { 4.0 * t * left } else { t }
+        let at = point(mid.x + std.f32.cos(a) * far * out * k, mid.y + std.f32.sin(a) * far * 0.6 * out * k - rise * k * fall * (0.6 + 0.8 * chance(p.seed + i)))
+        // Smoke swells, flames leap up and die down one after the other, the rest shrinks.
+        let grow = match p.cloud { .Dust | .Smoke => 0.55 + 0.85 * t, .Fire => std.f32.sin(std.f32.clamp(t * 1.35 - 0.35 * chance(seed + 90), 0.0, 1.0) * std.f32.PI) * (0.6 + 0.6 * chance(seed + 70)), .Rubble | .Planks | .Bones | .Cogs | .Slime | .Blood => 0.7 + 0.5 * chance(seed + 70), _ => 0.4 + 0.6 * left }
+        let turn = match p.cloud { .Rubble | .Planks | .Bones | .Cogs => a * 57.0 + t * 500.0 * (chance(seed + 50) - 0.5), .Shards => a * 57.3 + 90.0, .Fire => 30.0 * (chance(seed + 50) - 0.5), _ => a * 57.0 + 40.0 * t }
+        let clear = match p.cloud { .Dust => 0.6 * left, .Smoke => 0.75 * left * std.f32.min(4.0 * t, 1.0), .Fire | .Rubble | .Planks | .Bones | .Cogs | .Slime | .Blood | .Shards => std.f32.min(3.0 * left, 1.0), _ => left }
+        if p.cloud is .Planks {
+            // A board, its lit side up.
+            let (half, thick, a) = ((0.09 + 0.12 * chance(seed + 70)) * k, (0.025 + 0.02 * chance(seed + 80)) * k, turn * std.f32.PI / 180.0)
+            let (dx, dy) = (std.f32.cos(a) * half, std.f32.sin(a) * half * 0.75)
+            raylib.RL.DrawLineEx(point(at.x - dx, at.y - dy + thick * 0.5), point(at.x + dx, at.y + dy + thick * 0.5), thick, glass(shade(hues.1, 0.6), clear))
+            raylib.RL.DrawLineEx(point(at.x - dx, at.y - dy), point(at.x + dx, at.y + dy), thick, glass(if i % 2 == 0 { hues.0 } else { hues.1 }, clear))
+            continue
+        }
+        let which = match p.cloud { .Bones => 6u32, .Cogs => 5 + i % 3 / 2 * 2, _ => seed }
+        bit(sheet, row, which, at, std.f32.max(size * k * grow, 1.0), turn, glass(if i % 2 == 0 { hues.0 } else { hues.1 }, clear))
+    }
+    if bright { raylib.RL.EndBlendMode() }
+}
+
+/// `AROUND` with these outside.
+fn outside(all: Vec<u64>) -> [bool; 8] {
+    let out: [bool; 8] = [false, false, false, false, false, false, false, false]
+    for n in all { out[n] = true }
+    out
+}
+
+test "an edge is round at a corner, and the same from both tiles that share it" {
+    assert from_edge(0.5, 0.0, outside([0])) == 0.0 && from_edge(0.5, 0.4, outside([0])) == 0.4 && from_edge(0.5, 0.5, outside([])) > 1.0
+    // The corner itself is outside, and the middle of the tile is as far in as with one side.
+    assert from_edge(0.1, 0.1, outside([0, 6, 7])) == 0.0 && from_edge(0.5, 0.5, outside([0, 6, 7])) == 0.5
+    // This tile has the outside above it, the one to its right only across the corner.
+    assert (from_edge(1.0, 0.3, outside([0])) - from_edge(0.0, 0.3, outside([7]))).abs() < 0.001
+    for j in 0..STRIPS + 1 { assert wander(3, 4, STRIPS, j) == wander(4, 4, 0, j) && wander(3, 4, j, STRIPS) == wander(3, 5, j, 0) }
+}
+
+test "two tiles that meet agree how far each ground reaches, so no edge breaks off between them" {
+    // Plain, road, water and hill, thrown together.
+    let some: [u64; 4] = [0, 1, 2, 4]
+    let grounds = [some[(chance((n + 300).to_u32()) * 3.99).to_u64()] for n in 0..144i32]
+    let nines = [[grounds[((m / 10 + n / 3) * 12 + m % 10 + n % 3).to_u64()] for n in 0..9i32] for m in 0..100i32]
+    for y in 1..9i32 { for x in 1..9i32 { for g in some { for k in 0..9i32 {
+        let at = ((y - 1) * 10 + x - 1).to_u64()
+        let (right, left) = (solid_at(g, nines[at], (x, y), (8, k)), solid_at(g, nines[at + 1], (x + 1, y), (0, k)))
+        let (low, high) = (solid_at(g, nines[at], (x, y), (k, 8)), solid_at(g, nines[at + 10], (x, y + 1), (k, 0)))
+        assert std.f32.abs(right.0 - left.0) < 0.001 && std.f32.abs(right.1 - left.1) < 0.001
+        assert std.f32.abs(low.0 - high.0) < 0.001 && std.f32.abs(low.1 - high.1) < 0.001
+    } } } }
+}

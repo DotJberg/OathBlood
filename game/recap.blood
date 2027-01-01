@@ -1,0 +1,121 @@
+namespace game
+
+// What the player saw happen since their last turn, kept so they can watch it again before their next one.
+
+/// The match after each thing the player saw, with its events. The first is how their own turn left it.
+struct Recap {
+    frames: Vec<rules.Match> = []
+    /// The match as it last stood in the player's own turn.
+    eve: rules.Match
+    /// The others have their turns now, so more is to come.
+    going: bool = false
+}
+
+/// Takes note of the match as it is after an order. `seen` means the player could see something of it.
+fn Recap.note(mut r: Recap, move now: rules.Match, me: u64, placing: bool, seen: bool) {
+    let mine = placing || now.turn == me
+    if !r.going && !(mine && (placing || now.round == r.eve.round)) {
+        r.going = true
+        r.frames = [r.eve.clone()]
+    }
+    if r.going && seen { r.frames.push(now.clone()) }
+    if !mine { return }
+    r.going = false
+    r.eve = now
+    r.eve.events.clear()
+}
+
+fn Battle.can_recall(b: Battle) -> bool { b.my_turn() && b.recap.frames.len() > 1 }
+
+/// Opens the battle in which it is all shown again, as this player saw it. What they had picked stays so.
+fn Battle.recall(mut b: Battle) {
+    let frames = b.recap.frames.clone()
+    let start = frames.remove(0) ?? return
+    let r = Battle.new(start.clone(), b.me, b.names.clone(), mut std.rand.seeded(b.number))
+    r.placing = false
+    r.telling = false
+    r.paid = true
+    r.shroud = 0.0
+    r.roll = b.roll.clone()
+    r.land = b.land.clone()
+    r.fog = b.fog.clone()
+    r.x = b.x
+    r.y = b.y
+    r.zoom = b.zoom
+    r.folded = b.folded
+    r.announced = .Some(start.goes)
+    r.told_round = start.round
+    r.reel = [Reel { orders: [], start, turns: [], whose: [], fogged: true, brief: true, frames }]
+    b.recalled = [move r]
+}
+
+/// One frame of it, until everything was shown or the player has seen enough.
+fn Battle.relive(mut b: Battle, book: rules.Book, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+    let over = key('R')
+    for r in mut b.recalled {
+        over = r.frame(book, mut Line {}, mut kit)? || over
+        for n in move std.mem.take(mut r.stage.noises) { b.stage.noises.push(Noise { name: n.name, x: b.x + (n.x - r.x) * r.zoom / b.zoom }) }
+        if !r.reel[0].frames.is_empty() || !r.stage.still() || r.reel[0].held { r.closed = .None } else if r.closed is .None { r.closed = .Some(r.stage.now) }
+        if r.closed is .Some(t) && r.stage.now - t > TURN_PAUSE { over = true }
+    }
+    if over { b.recalled.clear() }
+}
+
+/// The controls while it is shown, in place of the player's orders.
+fn Battle.recap_buttons(mut b: Battle, x: i32, y: i32) needs { raylib.RL, Lettering } {
+    let w = ORDERS_W
+    text("Speed", x, y + 48, 16, LABEL)
+    b.reel[0].pace = choices(Area { x: x + 56, y: y + 40, w: w - 56, h: 36 }, ["1x", "2x", "5x"], b.reel[0].pace)
+    if button(Area { x, y: y + 92, w, h: 62 }, if b.reel[0].held { "Play" } else { "Pause" }, b.reel[0].held, true) || pressed(raylib.KEY_SPACE) { b.reel[0].held = !b.reel[0].held }
+}
+
+test "the recap holds what the player saw between two of their turns, the same for host and guest" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let army: Vec<u64> = [u for u in 0..book.units.len() if u % 11 == 0]
+        // Whoever goes first and whoever goes last, for whom the round changes at another moment.
+        for me in [0u64, 2] {
+            let m = rules.Match.new(board, book, rules.Setup { armies: [army.clone(), army.clone(), army.clone()], teams: [0, 1, 2], seed: 4 })
+            let g = rules.Match.new(board, book, rules.Setup { armies: [[], [], []], teams: [0, 1, 2], seed: 0 })
+            let bots = [rules.Bot.new(m, 4 + p, .Normal) for p in 0..3u64]
+            let rng = std.rand.seeded(1)
+            let names: Vec<str> = ["Ada", "Ben", "Cid"]
+            let host = Battle.new(m, me, names.clone(), mut rng)
+            let guest = Battle.new(g, me, names.clone(), mut rng)
+            let tales = 0i32
+            for n in 0..800i32 {
+                if host.m.over { break }
+                host.placing = false
+                guest.placing = false
+                let was = (host.m.turn, host.m.round)
+                bots[host.m.turn].play(mut host.m)?
+                guest.m.show(host.m.view_for(me, board))?
+                let _ = host.show(book)
+                let _ = guest.show(book)
+                host.stage.skip(host.m, book, me)
+                guest.stage.skip(guest.m, book, me)
+                assert host.recap.frames.len() == guest.recap.frames.len()
+                if host.m.turn != me || was.0 == me || !host.can_recall() { continue }
+                tales += 1
+                let first = host.recap.frames[0].clone()
+                // It begins with the player's own turn and goes on with those of the others, in order.
+                assert first.turn == me && (first.round == host.m.round || first.round + 1 == host.m.round)
+                host.recall()
+                let steps = 0i32
+                let r = host.recalled.remove(0) ?? return
+                assert !r.my_turn() && r.eyes() == me
+                while !r.reel[0].frames.is_empty() || !r.stage.still() {
+                    r.unwind(book)
+                    r.stage.play(r.m, book, r.eyes(), 0.1)
+                    r.announce()
+                    steps += 1
+                    assert steps < 20_000
+                }
+                // The real match didn't notice.
+                assert host.m.turn == me && host.recap.frames.len() > 1
+            }
+            assert tales > 3
+        }
+    }
+}

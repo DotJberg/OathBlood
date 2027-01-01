@@ -1,0 +1,90 @@
+namespace game
+
+// Friends against waves: the news of each one, across the board and at the edge it comes from.
+
+const WAVE_TIME: f32 = 2.6
+
+fn wave_words(wave: i32, side: Option<u64>) -> str { if side is .Some(s) { "From the ${rules.SIDE_NAMES[s]}" } else { "From all sides" } }
+
+/// The middle of one side of the map.
+fn edge_of(m: rules.Match, side: u64) -> (f32, f32) {
+    let (w, h) = (m.board.w.to_f32(), m.board.h.to_f32())
+    match side { 0 => (w / 2.0, 1.0), 1 => (w - 1.0, h / 2.0), 2 => (w / 2.0, h - 1.0), _ => (1.0, h / 2.0) }
+}
+
+/// Plays the arrival of a wave: its name, its horn, and a look at where it comes from. Nobody waits for it: the banner of
+/// the round comes first, and the name stands at the top while the wave begins to move, see `line_up`.
+fn Stage.horde(mut s: Stage, m: rules.Match, wave: i32, side: Option<u64>) {
+    s.wave = .Some((wave, side, s.now))
+    let at = if side is .Some(e) { edge_of(m, e) } else { home(m.keep()) }
+    s.noise(0.0, "wave-comes", at.0)
+    s.shake = 0.5
+    s.focus = .Some(at)
+}
+
+/// Across the board, how many it is and where from.
+fn Battle.draw_wave(b: Battle, room: Sheet) needs { raylib.RL, Lettering } {
+    let .Some((n, side, born)) = b.stage.wave else { return }
+    let last = n == b.m.board.waves()
+    decree_band(room, b.stage.now - born, WAVE_TIME, wave_words(n, side), if last { "The last wave" } else { "Wave $n of ${b.m.board.waves()}" })
+}
+
+/// Which edges glow, and whether a wave is there or only may come there: nobody knows its side before, except that the
+/// last one takes them all. That one is shown a round ahead, and any other while the mouse is on its sign.
+fn Battle.wave_edges(b: Battle) -> (Vec<u64>, bool) {
+    if !(b.m.goal is .Waves) || b.m.over { return ([], false) }
+    if b.stage.wave is .Some((n, side, _)) && b.m.round == n * rules.WAVE_EVERY { return (if side is .Some(s) { [s] } else { [0, 1, 2, 3] }, true) }
+    let next = b.m.wave() + 1
+    let near = next == b.m.board.waves() && next * rules.WAVE_EVERY - b.m.round == 1
+    (if near || b.wave_hover && next <= b.m.board.waves() { [0, 1, 2, 3] } else { [] }, false)
+}
+
+/// The edges a wave has come from in this round glow, and softly those the next may come from.
+fn Battle.draw_wave_edge(b: Battle, c: Camera) needs { raylib.RL } {
+    let (edges, here) = b.wave_edges()
+    let (w, h) = (b.m.board.w.to_f32(), b.m.board.h.to_f32())
+    let (ink, none) = (glass(BRIGHT_BLOOD, (0.6 + 0.3 * b.pulse()) * if here { 1.0 } else { 0.6 }), glass(BRIGHT_BLOOD, 0.0))
+    for e in edges {
+        let r = match e { 0 => c.box(0.0, 0.0, w, 1.4), 1 => c.box(w - 1.4, 0.0, 1.4, h), 2 => c.box(0.0, h - 1.4, w, 1.4), _ => c.box(0.0, 0.0, 1.4, h) }
+        match e {
+            0 => raylib.RL.DrawRectangleGradientEx(r, ink, none, none, ink)
+            1 => raylib.RL.DrawRectangleGradientEx(r, none, none, ink, ink)
+            2 => raylib.RL.DrawRectangleGradientEx(r, none, ink, ink, none)
+            _ => raylib.RL.DrawRectangleGradientEx(r, ink, ink, none, none)
+        }
+    }
+}
+
+test "every edge glows before the last wave, and before another one only when the player asks" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let board = rules.parse_board("old-well", std.sys.Fs.read_text("data/maps/old-well.txt")?)?
+        let m = rules.Match.new(board, book, rules.Setup { goal: .Waves, armies: [[0], [0], [0, 0]], teams: [rules.DEFENDERS, rules.DEFENDERS, rules.ATTACKERS], seed: 4, waves: [1, 1], people: [0] })
+        let b = Battle.new(m, 0, ["Ada", "Ben", "Horde"], mut std.rand.seeded(1))
+        // An ally is never red, and the horde always is.
+        assert b.side(0) == 0 && b.side(1) == VIOLET && b.side(2) == RED
+        assert b.wave_edges() == (Vec<u64>.new(), false)
+        b.wave_hover = true
+        assert b.wave_edges() == ([0, 1, 2, 3], false)
+        b.wave_hover = false
+        b.m.round = board.waves() * rules.WAVE_EVERY - 1
+        assert b.wave_edges() == ([0, 1, 2, 3], false)
+        b.m.round = rules.WAVE_EVERY
+        b.stage.wave = .Some((1, .Some(2), 0.0))
+        assert b.wave_edges() == ([2], true)
+        // Nobody waits for the name of a wave. It comes after the banner of its round.
+        b.stage.horde(b.m, 1, .Some(2))
+        assert b.stage.ready()
+        b.placing = false
+        b.telling = false
+        // The view is home already.
+        b.returned = .Some(b.m.goes)
+        b.stage.play(b.m, book, 0, 0.01)
+        // Nor does it show for a moment before that.
+        b.line_up()
+        assert !b.banner_up() && b.told_at().1 > b.stage.now
+        b.announce()
+        b.line_up()
+        assert b.banner_up() && b.told_at().1 == b.banner + b.banner_time()
+    }
+}

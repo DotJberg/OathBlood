@@ -1,0 +1,43 @@
+# 4 players. Every corner is a turned copy of the first.
+# mood: sky .34 .445 .67 sun .73 .55 .29 long .95 clouds .08 haze 1.0 .84 .62 thick .02 water .25 foot .85
+name: First Landing
+points: 500
+mode: shrines
+mode: base
+mode: rout
+land: tidefolk
+start: 0 0 5 5 1 1
+start: 16 0 5 5 19 1
+start: 16 16 5 5 19 19
+start: 0 16 5 5 1 19
+story: There were fewer factions once, and then the sea opened. The tidefolk walked up this beach expecting spears. Somebody had brought soup.
+event: 6 - 7 8 1 1 The tide comes in over the beach.
+event: 6 - 12 7 1 1 The tide comes in over the beach.
+event: 6 - 13 12 1 1 The tide comes in over the beach.
+event: 6 - 8 13 1 1 The tide comes in over the beach.
+event: 6 - 8 1 1 2 The tide comes in over the beach.
+event: 6 - 18 8 2 1 The tide comes in over the beach.
+event: 6 - 12 18 1 2 The tide comes in over the beach.
+event: 6 - 1 12 2 1 The tide comes in over the beach.
+map:
+.....ff..~~...f......
+.....f..-~~.coof11...
+...=...c.-~c.oo.11...
+.11==....c-ggoo.w==..
+.11w=g..wS.g..====...
+.f..=gg..=o..f=gg..ff
+fooo===.==o====g....f
+.ooo.f======.=....c..
+.c.g..=.-~~--==.w..-.
+..cgg.==--.-~===Sc-~~
+~~~-.oo=~.S.~=oo.-~~~
+~~-cS===~-.--==.ggc..
+.-..w.==--~~-.=..g.c.
+..c....=.======f.ooo.
+f....g====o==.===ooof
+ff..gg=f..o=..gg=..f.
+...====..g.Sw..g=w11.
+..==w.oogg-c....==11.
+...11.oo.c~-.c...=...
+...11fooc.~~-..f.....
+......f...~~..ff.....

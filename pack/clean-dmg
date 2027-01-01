@@ -1,0 +1,52 @@
+#!/usr/bin/env python3
+"""Clears the Finder's marks from every file and folder of a disk image that xorriso made: pack/clean-dmg FILE
+With --where before FILE it only says where the Mac's volume lies in it.
+
+xorriso gives each file the type "????". macOS shows that as com.apple.FinderInfo, and a signature may not have it.
+Links keep theirs, because it is what makes them links."""
+import collections, struct, sys
+
+def where(f):
+    """The first sector of the Mac's volume, and how many it has."""
+    f.seek(0)
+    head = f.read(512 * 64)
+    return next(struct.unpack(">II", head[n + 8:n + 16]) for n in range(512, len(head), 512) if head[n:n + 2] == b"PM" and head[n + 48:n + 57] == b"Apple_HFS")
+
+def clean(f):
+    at = where(f)[0] * 512
+    f.seek(at + 1024)
+    volume = f.read(512)
+    assert volume[:2] in (b"H+", b"HX"), "no HFS+ volume"
+    block = struct.unpack(">I", volume[40:44])[0]
+    # The catalogue's size, then up to eight pieces of it.
+    size = struct.unpack(">Q", volume[272:280])[0]
+    pieces = [(at + start * block, count * block) for start, count in struct.iter_unpack(">II", volume[288:352]) if count]
+    assert sum(n for _, n in pieces) >= size, "the catalogue is in too many pieces"
+    places = [start + n for start, long in pieces for n in range(0, long, 512)]
+    f.seek(places[0])
+    node_size = struct.unpack(">H", f.read(512)[32:34])[0]
+    assert all(b - a == 512 for a, b in zip(places, places[1:])) or node_size <= block, "a node is in two pieces"
+    seen = collections.Counter()
+    for n in range(0, size, node_size):
+        place = places[n // 512]
+        f.seek(place)
+        node = bytearray(f.read(node_size))
+        if struct.unpack(">b", node[8:9])[0] != -1: continue
+        for r in range(struct.unpack(">H", node[10:12])[0]):
+            record = struct.unpack(">H", node[node_size - 2 * r - 2:node_size - 2 * r])[0]
+            data = record + 2 + struct.unpack(">H", node[record:record + 2])[0]
+            kind = struct.unpack(">h", node[data:data + 2])[0]
+            if kind not in (1, 2): continue
+            mark = bytes(node[data + 48:data + 80])
+            seen[mark[:8]] += 1
+            if mark[:4] != b"slnk": node[data + 48:data + 80] = bytes(32)
+        f.seek(place)
+        f.write(node)
+    return seen
+
+with open(sys.argv[-1], "r+b") as f:
+    if sys.argv[1] == "--where": sys.exit(print(*where(f)))
+    print("marks found:", dict(clean(f)))
+    again = clean(f)
+    assert set(again) <= {bytes(8), b"slnkrhap"}, again
+    print("marks now:", dict(again))

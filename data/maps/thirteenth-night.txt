@@ -1,0 +1,43 @@
+# Friends against waves. Each side of the map is its own kind of ground, so it matters where a wave comes from.
+# mood: sky .37 .43 .64 sun .02 .02 .04 long .3 lamps 1.2 shrine 3.6 glitter 1
+name: The Thirteenth Night
+points: 1000 500 1500
+mode: waves 5
+land: humans
+land: mountain-elves 0 0 25 5
+land: wood-elves 0 5 4 15
+land: orcs 21 5 4 15
+land: water-elves 0 20 25 5
+start: 6 6 5 5 12 12
+start: 14 6 5 5 12 12
+start: 14 14 5 5 12 12
+start: 6 14 5 5 12 12
+story: Tomorrow. Everyone who ever broke the pact is coming to put out the last light. Factions that can't share a table have agreed on one thing: not tonight.
+event: 8 r 8 5 2 1 The wall in the north gives way.
+event: 10 r 15 19 2 1 The wall in the south gives way.
+map:
+^^^^..ff...o=.....c..^^^^
+^^^.o..f....=..oo...TTT^^
+^^..oo......=......wTTT..
+f.....vv....=....vv.TTT..
+ff.......p..=..p.......o.
+f....##.##w.=.w##.##.....
+.h..##......=......##.gg.
+.h..#..22..c=c..33...ggg.
+.h..r..22...=...33..#ggg.
+.....w......=......w....c
+..vv......w.=.w......vv..
+...........#=#........p..
+============S============
+..p........#=#...........
+..vv......w.=.w......vv..
+....w.......=......w.....
+.oo.#..33...=...22..#.mm.
+.ooo...33..c=c..22..r.mmm
+..o.##......=......##..m.
+.....##.##w.=.w##.##.....
+.f.......p..=..p......m..
+.ff...vv....=....vv...~~.
+~~~--~~~~~~~B~~~~~~--~~~~
+f..~~~~.....=......~~~...
+ff..........=.....f....mm

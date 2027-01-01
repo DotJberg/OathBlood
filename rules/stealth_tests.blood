@@ -1,0 +1,213 @@
+namespace rules
+
+// Squads with Stealth: what their attack gives away, what it gains from hiding, and what their own player is told.
+
+/// Archers with Stealth on an open field, and a squad in their range.
+fn sly(picture: str) -> (Match, u64, u64) fails { BadData } {
+    let m = drawn(.Rout, picture)?
+    m.gift(T_BOW, STEALTH)
+    let bow = m.add(T_BOW, 0, 5, 0, 0)
+    let foe = m.add(T_FOOT, 1, 9, 0, 0)
+    (m, bow, foe)
+}
+
+const FIELD: str = "................\n................\n................"
+
+/// The damage of all blows at a squad since the events were last cleared.
+fn Match.taken(m: Match, i: u64) -> i32 {
+    let sum: i32 = 0
+    for e in m.events { if e is .Hit { squad, damage, soaked, .. } && squad == i { sum += damage + soaked } }
+    sum
+}
+
+test "a shot from hiding gives away the place, and whoever leaves it is hidden again" {
+    let (m, bow, foe) = sly(FIELD)?
+    let blank = m.clone()
+    assert m.sees_tile(1, 5, 0) && !m.sees(1, bow)
+    m.act(bow, at(5, 0), .Some(.Squad(foe)))?
+    // While it stays, it is seen there: by the host's rules and in a guest's data.
+    assert m.sees(1, bow) && sent(m, blank, 1, blank.board)?.squads[bow].at == at(5, 0)
+    m.events.clear()
+    m.act(bow, at(3, 0), .None)?
+    let v = m.view_for(1, blank.board)
+    assert !m.sees(1, bow) && v.squads[bow].hp == 0 && v.squads[bow].at == at(0, 0) && v.squads[bow].placed == 0
+    // They learn the place it shot from, and not which way it went.
+    assert m.traces() == [(bow, at(5, 0), 2u32)]
+    for e in v.events { assert e is .Vanished { at: place, .. } && place == at(5, 0) || e is .Moved { from, to, .. } && from == at(5, 0) && to == from }
+    // Its own player sees all of it.
+    assert m.view_for(0, blank.board).squads[bow].at == at(3, 0)
+}
+
+test "a move after the shot can be taken back, and then the place is known again" {
+    let (m, bow, foe) = sly(FIELD)?
+    // A friend has already seen and searched all there is.
+    let _ = m.add(T_FOOT, 0, 3, 1, 0)
+    m.act(bow, at(5, 0), .Some(.Squad(foe)))?
+    m.act(bow, at(4, 0), .None)?
+    assert !m.sees(1, bow) && m.takes_back(0) == .Some(bow)
+    m.follow(.TakeBack)?
+    assert m.squads[bow].at == at(5, 0) && m.sees(1, bow)
+}
+
+test "whoever comes close finds a stealthy squad after its shot as before" {
+    let (m, bow, foe) = sly(FIELD)?
+    m.act(bow, at(5, 0), .Some(.Squad(foe)))?
+    m.act(bow, at(4, 0), .None)?
+    m.end_turn()
+    assert !m.sees(1, bow)
+    m.act(foe, at(6, 0), .None)?
+    assert m.sees(1, bow)
+}
+
+test "whoever stays where it shot from is known there until its next go" {
+    let (m, bow, foe) = sly(FIELD)?
+    m.plays(bow, at(5, 0), .Some(.Squad(foe)))?
+    m.rests(bow)
+    assert m.sees(1, bow) && !m.hidden_at(bow, at(5, 0)) && m.hidden_at(bow, at(4, 0))
+    // Also in the next round, until it goes: the enemy may answer first.
+    m.idle_round()?
+    assert m.sees(1, bow) && !m.hidden_at(bow, at(5, 0))
+    m.rests(bow)
+    assert !m.sees(1, bow) && m.hidden_at(bow, at(5, 0))
+}
+
+test "only squads with Stealth lose their hunters by walking off, and a great hunt follows them too" {
+    let m = drawn(.Rout, "f...............\n................")?
+    let bow = m.add(T_BOW, 0, 5, 0, 0)
+    let foe = m.add(T_FOOT, 1, 9, 0, 0)
+    m.plays(bow, at(5, 0), .Some(.Squad(foe)))?
+    m.jump(bow, at(0, 0))
+    assert !m.would_see(1, m.squads[bow]) && m.sees(1, bow)
+    let (h, own, _) = sly(FIELD)?
+    // The hunt was called in its own go.
+    h.chosen = .Some(own)
+    h.squads[own].hunted = 3
+    h.plays(own, at(3, 0), .None)?
+    assert h.sees(1, own) && !h.hidden_at(own, at(3, 0)) && !h.hidden_at(own, at(2, 0))
+}
+
+test "an attack from hiding hits harder, and only one with Stealth that nobody of theirs sees" {
+    let (m, bow, foe) = sly(FIELD)?
+    let plain = m.damage(bow, at(5, 0), Swing {}, foe)
+    assert plain == 50 && m.damage(bow, at(5, 0), m.swing(bow, at(5, 0), foe), foe) == plain * (100 + STEALTH_BONUS) / 100
+    // One of theirs beside it.
+    let seen = m.clone()
+    let _ = seen.add(T_FOOT, 1, 5, 2, 0)
+    assert seen.sees(1, bow) && seen.swing(bow, at(5, 0), foe).hiding == 0
+    // In a wood without Stealth.
+    let wood = drawn(.Rout, "................\n.....f..........")?
+    let other = wood.add(T_BOW, 0, 5, 1, 0)
+    let prey = wood.add(T_FOOT, 1, 9, 1, 0)
+    assert !wood.sees(1, other) && wood.swing(other, at(5, 1), prey).hiding == 0
+    // From the place it has given away there is no more surprise, from the next tile there is, in one order or in two.
+    m.act(bow, at(5, 0), .Some(.Squad(foe)))?
+    m.wake(bow)
+    assert m.swing(bow, at(5, 0), foe).hiding == 0 && m.swing(bow, at(6, 0), foe).hiding == STEALTH_BONUS
+    m.act(bow, at(6, 0), .None)?
+    assert m.swing(bow, at(6, 0), foe).hiding == STEALTH_BONUS
+}
+
+test "the blow lands inside the forecast of host and guest, which name hiding as the reason, with a skill too" {
+    for skill in [NO_SKILL, DEADEYE, FLURRY, VOLLEY] {
+        let (m, bow, foe) = sly(FIELD)?
+        m.stats[T_BOW].skill = skill
+        // Enough to live through all of it.
+        m.squads[foe].shield = 500
+        let blank = m.clone()
+        for again in [false, true] {
+            let guest = sent(m, blank, 0, blank.board)?
+            let f = guest.forecast(bow, at(5, 0), foe, skill, 0)
+            for g in [m.clone(), guest.clone()] {
+                assert g.forecast(bow, at(5, 0), foe, skill, 0) == f
+                assert g.explain(bow, at(5, 0), foe, skill, 0).any({ r => r.name == "from hiding" && r.percent == STEALTH_BONUS }) != again
+                if skill != NO_SKILL { assert g.foresee_skill(bow, at(5, 0), at(9, 0), 0).any({ o => o.squad == foe && o.hurt == f.hit }) }
+            }
+            m.events.clear()
+            m.act(bow, at(5, 0), .Some(if skill == NO_SKILL { Target.Squad(foe) } else { Target.Skill(at(9, 0)) }))?
+            assert m.taken(foe) >= f.hit.0 && m.taken(foe) <= f.hit.1
+            m.wake(bow)
+            m.squads[bow].wait = 0
+        }
+    }
+}
+
+test "a squad that shoots again from the same tile in its next go is forecast from hiding, as it strikes" {
+    let (m, bow, foe) = sly(FIELD)?
+    m.squads[foe].shield = 500
+    let blank = m.clone()
+    m.plays(bow, at(5, 0), .Some(.Squad(foe)))?
+    m.rests(bow)
+    m.idle_round()?
+    while m.turn != 0 { m.end_turn() }
+    // The enemy still sees it there, until its go.
+    assert m.sees(1, bow)
+    let guest = sent(m, blank, 0, blank.board)?
+    let f = m.forecast(bow, at(5, 0), foe, NO_SKILL, 0)
+    assert f == guest.forecast(bow, at(5, 0), foe, NO_SKILL, 0)
+    assert m.explain(bow, at(5, 0), foe, NO_SKILL, 0).any({ r => r.name == "from hiding" })
+    m.events.clear()
+    m.plays(bow, at(5, 0), .Some(.Squad(foe)))?
+    // Five blows of 10 and a quarter more: without hiding luck could bring 55 at most.
+    assert m.taken(foe) >= 56 && m.taken(foe) >= f.hit.0 && m.taken(foe) <= f.hit.1
+}
+
+test "the player is told that a squad is seen only by what they know themselves, the same for host and guest" {
+    let (m, bow, _) = sly(FIELD)?
+    assert m.hidden_at(bow, at(5, 0)) && m.hidden_at(bow, at(6, 0)) && !m.hidden_at(bow, at(7, 0)) && !m.hidden_at(bow, at(15, 0))
+    // Whether anybody saw the wall it shot at is not for its player to know: the sign is the same.
+    let signs: Vec<bool> = []
+    for watched in [true, false] {
+        let w = drawn(.Rout, "................\n........#.......\n................")?
+        let blank = w.clone()
+        w.gift(T_BOW, STEALTH)
+        w.stats[T_BOW].attack = 0
+        let own = w.add(T_BOW, 0, 5, 1, 0)
+        if watched { let _ = w.add(T_FOOT, 1, 11, 0, 0) }
+        w.act(own, at(5, 1), .Some(.Tile(at(8, 1))))?
+        assert w.sees(1, own) == watched
+        blank.gift(T_BOW, STEALTH)
+        let guest = sent(w, blank, 0, blank.board)?
+        assert guest.squads[own].placed == 1 && guest.squads[own].hunted == 0
+        signs.push(guest.hidden_at(own, at(5, 1)))
+    }
+    assert signs == [false, false]
+}
+
+test "in a whole match of stealthy squads guests get no squad they don't see, and the same sign as the host" {
+    provide { std.sys.Host } {
+        let book = real_book()?
+        let kinds = [u for u in 0..book.units.len() if book.units[u].stats.has(STEALTH)]
+        let board = parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
+        let (left, blows) = (0i32, 0i32)
+        for seed in 0..3u64 {
+            let army = [kinds[(n * 5 + seed) % kinds.len()] for n in 0..7u64]
+            let m = Match.new(board, book, Setup { armies: [army.clone(), army.clone()], teams: [0, 1], seed })
+            let blank = m.clone()
+            let bots = [Bot.new(m, seed + p, .Normal) for p in 0..2u64]
+            for _ in 0..160 {
+                if m.over { break }
+                m.events.clear()
+                bots[m.turn].play(mut m)?
+                for team in 0..2u64 {
+                    let guest = sent(m, blank, team, board)?
+                    for i in 0..m.squads.len() {
+                        if m.squads[i].hp == 0 { continue }
+                        if m.team_of(i) == team { assert guest.hidden_at(i, m.squads[i].at) == m.hidden_at(i, m.squads[i].at) } else { assert (guest.squads[i].hp > 0) == m.sees(team, i) }
+                    }
+                }
+                for e in m.events { if e is .Vanished { .. } { left += 1 } else if e is .Hit { .. } { blows += 1 } }
+            }
+        }
+        assert left > 3 && blows > 20
+    }
+}
+
+test "an ambush from hiding counts once, not for Stealth as well" {
+    let m = drawn(.Base, "..........")?
+    let cat = m.add(T_CAT, 0, 0, 0, 0)
+    let prey = m.add(T_FOOT, 1, 4, 0, 0)
+    let s = m.swing(cat, at(3, 0), prey)
+    assert s.bonus == AMBUSH_BONUS && s.hiding == 0
+    // The card of a hidden squad says the same number.
+    assert m.stats[T_CAT].hiding_bonus() == s.bonus && m.stats[T_FOOT].hiding_bonus() == 0
+}

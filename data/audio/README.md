@@ -1,0 +1,327 @@
+# Music and sounds
+
+Made by `art/music/make.sh` from scores and code; this list too. Nothing here is a recording.
+`-2` and `-3` are variants of the same sound: play one at random. The sounds have one channel, the music two.
+
+## Music
+
+- `music/battle-dark.ogg`: battle, dark and strange, for Ryole, the hive and gnawers; loops. "Things Under Glass"
+- `music/battle-fierce.ogg`: battle, fast and fierce; loops. "Axes Out"
+- `music/battle-grave.ogg`: battle, slow, cold and dignified, for the undead and the vampires; loops. "Waltz in Ash"
+- `music/battle-tense.ogg`: battle, tense and slow; loops. "Fog on the Ford"
+- `music/battle-wild.ogg`: battle, quick, odd and earthy, for giants, sporelings, clockmakers and avians; loops. "Crooked Step"
+- `music/box-opening.ogg`: a reward box opens; plays once. "What Is Inside"
+- `music/collection.ogg`: collection and drafting; loops. "The Quiet Hall"
+- `music/defeat.ogg`: we lose; plays once. "The Oath Broken"
+- `music/last-rounds.ogg`: the last rounds of a battle; loops. "The Last Bell"
+- `music/march-to-the-shrines.ogg`: battle, steady march; loops. "March to the Shrines"
+- `music/title.ogg`: title screen and menus, the main theme; loops. "The Oath"
+- `music/victory.ogg`: we win; plays once. "The Oath Kept"
+
+## Sounds
+
+- `sounds/blade-hit.ogg`: a sword or axe cuts someone without armour
+- `sounds/blade-hit-2.ogg`: a sword or axe cuts someone without armour
+- `sounds/blade-hit-3.ogg`: a sword or axe cuts someone without armour
+- `sounds/blade-on-armour.ogg`: a blade is stopped by plate or mail
+- `sounds/blade-on-armour-2.ogg`: a blade is stopped by plate or mail
+- `sounds/blade-on-armour-3.ogg`: a blade is stopped by plate or mail
+- `sounds/spear-thrust.ogg`: a spear or pike goes in
+- `sounds/spear-thrust-2.ogg`: a spear or pike goes in
+- `sounds/spear-thrust-3.ogg`: a spear or pike goes in
+- `sounds/blunt-hit.ogg`: a mace, hammer, fist or shield lands
+- `sounds/blunt-hit-2.ogg`: a mace, hammer, fist or shield lands
+- `sounds/blunt-hit-3.ogg`: a mace, hammer, fist or shield lands
+- `sounds/claws-and-bite.ogg`: claws rake twice through hide, then jaws close
+- `sounds/claws-and-bite-2.ogg`: claws rake twice through hide, then jaws close
+- `sounds/claws-and-bite-3.ogg`: claws rake twice through hide, then jaws close
+- `sounds/arrow-shot.ogg`: a bow is loosed
+- `sounds/arrow-shot-2.ogg`: a bow is loosed
+- `sounds/arrow-shot-3.ogg`: a bow is loosed
+- `sounds/arrow-hit.ogg`: an arrow or bolt strikes and quivers
+- `sounds/arrow-hit-2.ogg`: an arrow or bolt strikes and quivers
+- `sounds/arrow-hit-3.ogg`: an arrow or bolt strikes and quivers
+- `sounds/crossbow.ogg`: a crossbow is loosed
+- `sounds/crossbow-2.ogg`: a crossbow is loosed
+- `sounds/thrown-axe.ogg`: an axe turns through the air and bites
+- `sounds/thrown-axe-2.ogg`: an axe turns through the air and bites
+- `sounds/catapult-launch.ogg`: a catapult or rock lobber throws
+- `sounds/catapult-launch-2.ogg`: a catapult or rock lobber throws
+- `sounds/boulder-hit.ogg`: a boulder lands: heavy stone on earth
+- `sounds/boulder-hit-2.ogg`: a boulder lands: heavy stone on earth
+- `sounds/boulder-hit-3.ogg`: a boulder lands: heavy stone on earth
+- `sounds/cannon-shot.ogg`: a bombard fires
+- `sounds/cannon-shot-2.ogg`: a bombard fires
+- `sounds/magic-bolt.ogg`: a caster throws a bolt of magic
+- `sounds/magic-bolt-2.ogg`: a caster throws a bolt of magic
+- `sounds/magic-hit.ogg`: a bolt of magic bursts on its target
+- `sounds/magic-hit-2.ogg`: a bolt of magic bursts on its target
+- `sounds/fire.ogg`: a spell or arrow sets something alight
+- `sounds/fire-2.ogg`: a spell or arrow sets something alight
+- `sounds/poison-spit.ogg`: something spits, and it sizzles where it lands
+- `sounds/poison-spit-2.ogg`: something spits, and it sizzles where it lands
+- `sounds/web.ogg`: a net flies out and pulls tight
+- `sounds/web-2.ogg`: a net flies out and pulls tight
+- `sounds/gun-shot.ogg`: an old hand gun fires with black powder: a sharp crack and a puff
+- `sounds/gun-shot-2.ogg`: an old hand gun fires with black powder: a sharp crack and a puff
+- `sounds/sling.ogg`: a sling whirls twice and lets go
+- `sounds/sling-2.ogg`: a sling whirls twice and lets go
+- `sounds/blowpipe.ogg`: a short breath through a reed
+- `sounds/blowpipe-2.ogg`: a short breath through a reed
+- `sounds/water-shot.ogg`: a cannon throws a column of water
+- `sounds/water-hit.ogg`: a column of water bursts on people and stone
+- `sounds/ice-shot.ogg`: a lump of ice leaves a metal cradle with a frosty ring
+- `sounds/ice-hit.ogg`: a lump of ice shatters
+- `sounds/light-ray.ogg`: a beam of gathered light: a glassy chord swells and flashes
+- `sounds/light-ray-2.ogg`: a beam of gathered light: a glassy chord swells and flashes
+- `sounds/bell-toll.ogg`: a cracked church bell tolls once
+- `sounds/organ-blast.ogg`: a church organ strikes one dark chord like a blow
+- `sounds/wail.ogg`: three grey voices wail, far away and cold
+- `sounds/high-note.ogg`: an opera trio holds one note, beautiful and wrong
+- `sounds/egg-bursts.ogg`: a hot egg cracks and hisses
+- `sounds/lightning.ogg`: a storm mage or storm giant lets a lightning bolt go: a dry electric crack and a small roll of thunder
+- `sounds/lightning-2.ogg`: a storm mage or storm giant lets a lightning bolt go: a dry electric crack and a small roll of thunder
+- `sounds/step-boots.ogg`: light foot soldiers walk; repeats, every 1 s
+- `sounds/step-boots-2.ogg`: light foot soldiers walk; repeats, every 1 s
+- `sounds/step-boots-3.ogg`: light foot soldiers walk; repeats, every 1 s
+- `sounds/step-boots-4.ogg`: light foot soldiers walk; repeats, every 1 s
+- `sounds/step-armoured.ogg`: armoured soldiers walk; repeats, every 1.1 s
+- `sounds/step-armoured-2.ogg`: armoured soldiers walk; repeats, every 1.1 s
+- `sounds/step-hooves.ogg`: riders gallop; repeats, every 0.9 s
+- `sounds/step-hooves-2.ogg`: riders gallop; repeats, every 0.9 s
+- `sounds/step-paws.ogg`: beasts and rats run: quick breaths and pads in the grass; repeats, every 0.7 s
+- `sounds/step-paws-2.ogg`: beasts and rats run: quick breaths and pads in the grass; repeats, every 0.7 s
+- `sounds/step-wheels.ogg`: a siege engine rolls; repeats, every 1.6 s
+- `sounds/step-wheels-2.ogg`: a siege engine rolls; repeats, every 1.6 s
+- `sounds/step-wings.ogg`: a flyer beats its wings; repeats, every 1.2 s
+- `sounds/step-wings-2.ogg`: a flyer beats its wings; repeats, every 1.2 s
+- `sounds/step-insects.ogg`: many thin hard legs run over the ground; repeats, every 0.9 s
+- `sounds/step-insects-2.ogg`: many thin hard legs run over the ground; repeats, every 0.9 s
+- `sounds/step-water.ogg`: wading or swimming; repeats, every 1.4 s
+- `sounds/step-water-2.ogg`: wading or swimming; repeats, every 1.4 s
+- `sounds/step-bones.ogg`: dry feet and loose joints of a small troop; repeats, every 1 s
+- `sounds/step-bones-2.ogg`: dry feet and loose joints of a small troop; repeats, every 1 s
+- `sounds/step-giant.ogg`: one very heavy foot on earth, felt more than heard; repeats, every 1.3 s
+- `sounds/step-giant-2.ogg`: one very heavy foot on earth, felt more than heard; repeats, every 1.3 s
+- `sounds/step-clockwork.ogg`: tin soldiers march: tick, tock, and a foot on each; repeats, every 1 s
+- `sounds/step-clockwork-2.ogg`: tin soldiers march: tick, tock, and a foot on each; repeats, every 1 s
+- `sounds/step-soft.ogg`: soft feet sink into wet moss and pull free; repeats, every 0.8 s
+- `sounds/step-soft-2.ogg`: soft feet sink into wet moss and pull free; repeats, every 0.8 s
+- `sounds/step-claws.ogg`: quick bird feet scratch over the ground; repeats, every 0.8 s
+- `sounds/step-claws-2.ogg`: quick bird feet scratch over the ground; repeats, every 0.8 s
+- `sounds/hurt-human.ogg`: a human or Ryole is hurt
+- `sounds/hurt-human-2.ogg`: a human or Ryole is hurt
+- `sounds/hurt-human-3.ogg`: a human or Ryole is hurt
+- `sounds/fall-human.ogg`: a human or Ryole falls
+- `sounds/fall-human-2.ogg`: a human or Ryole falls
+- `sounds/fall-human-3.ogg`: a human or Ryole falls
+- `sounds/hurt-orc.ogg`: an orc is hurt
+- `sounds/hurt-orc-2.ogg`: an orc is hurt
+- `sounds/hurt-orc-3.ogg`: an orc is hurt
+- `sounds/fall-orc.ogg`: an orc falls
+- `sounds/fall-orc-2.ogg`: an orc falls
+- `sounds/fall-orc-3.ogg`: an orc falls
+- `sounds/hurt-dwarf.ogg`: a dwarf is hurt
+- `sounds/hurt-dwarf-2.ogg`: a dwarf is hurt
+- `sounds/hurt-dwarf-3.ogg`: a dwarf is hurt
+- `sounds/fall-dwarf.ogg`: a dwarf falls
+- `sounds/fall-dwarf-2.ogg`: a dwarf falls
+- `sounds/fall-dwarf-3.ogg`: a dwarf falls
+- `sounds/hurt-elf.ogg`: an elf or one of the water people is hurt
+- `sounds/hurt-elf-2.ogg`: an elf or one of the water people is hurt
+- `sounds/hurt-elf-3.ogg`: an elf or one of the water people is hurt
+- `sounds/fall-elf.ogg`: an elf or one of the water people falls
+- `sounds/fall-elf-2.ogg`: an elf or one of the water people falls
+- `sounds/fall-elf-3.ogg`: an elf or one of the water people falls
+- `sounds/hurt-beast.ogg`: a wolf, cat, bear or stag folk is hurt: a snarl that breaks
+- `sounds/hurt-beast-2.ogg`: a wolf, cat, bear or stag folk is hurt: a snarl that breaks
+- `sounds/hurt-beast-3.ogg`: a wolf, cat, bear or stag folk is hurt: a snarl that breaks
+- `sounds/fall-beast.ogg`: a wolf, cat, bear or stag folk falls: a last snarl, a breath, a body
+- `sounds/fall-beast-2.ogg`: a wolf, cat, bear or stag folk falls: a last snarl, a breath, a body
+- `sounds/hurt-rat.ogg`: a rat is hurt: a hoarse, spitting snarl
+- `sounds/hurt-rat-2.ogg`: a rat is hurt: a hoarse, spitting snarl
+- `sounds/hurt-rat-3.ogg`: a rat is hurt: a hoarse, spitting snarl
+- `sounds/fall-rat.ogg`: a rat falls: squeaks that come slower and lower, then a small body
+- `sounds/fall-rat-2.ogg`: a rat falls: squeaks that come slower and lower, then a small body
+- `sounds/hurt-lizard.ogg`: a lizard is hurt: its breath bursts out in a rattling hiss
+- `sounds/hurt-lizard-2.ogg`: a lizard is hurt: its breath bursts out in a rattling hiss
+- `sounds/hurt-lizard-3.ogg`: a lizard is hurt: its breath bursts out in a rattling hiss
+- `sounds/fall-lizard.ogg`: a lizard falls: a long rattling breath, the body, a heavy tail
+- `sounds/fall-lizard-2.ogg`: a lizard falls: a long rattling breath, the body, a heavy tail
+- `sounds/hurt-insect.ogg`: an insect is hurt: its shell cracks and it rasps
+- `sounds/hurt-insect-2.ogg`: an insect is hurt: its shell cracks and it rasps
+- `sounds/hurt-insect-3.ogg`: an insect is hurt: its shell cracks and it rasps
+- `sounds/fall-insect.ogg`: an insect falls: its shell breaks, the rasping runs down, the legs still tick
+- `sounds/fall-insect-2.ogg`: an insect falls: its shell breaks, the rasping runs down, the legs still tick
+- `sounds/hurt-monster.ogg`: a troll or other large monster is hurt
+- `sounds/hurt-monster-2.ogg`: a troll or other large monster is hurt
+- `sounds/fall-monster.ogg`: a troll or other large monster falls
+- `sounds/fall-monster-2.ogg`: a troll or other large monster falls
+- `sounds/hurt-undead.ogg`: an undead fighter is hurt: dry bones knock and rasp
+- `sounds/hurt-undead-2.ogg`: an undead fighter is hurt: dry bones knock and rasp
+- `sounds/hurt-undead-3.ogg`: an undead fighter is hurt: dry bones knock and rasp
+- `sounds/fall-undead.ogg`: a skeleton comes apart and settles in a heap
+- `sounds/fall-undead-2.ogg`: a skeleton comes apart and settles in a heap
+- `sounds/hurt-vampire.ogg`: a vampire is hurt: a snarling hiss through teeth
+- `sounds/hurt-vampire-2.ogg`: a vampire is hurt: a snarling hiss through teeth
+- `sounds/hurt-vampire-3.ogg`: a vampire is hurt: a snarling hiss through teeth
+- `sounds/fall-vampire.ogg`: a vampire falls: a snarl, then only ash
+- `sounds/fall-vampire-2.ogg`: a vampire falls: a snarl, then only ash
+- `sounds/hurt-giant.ogg`: a giant is hurt: a very deep, slow grunt from a huge chest
+- `sounds/hurt-giant-2.ogg`: a giant is hurt: a very deep, slow grunt from a huge chest
+- `sounds/hurt-giant-3.ogg`: a giant is hurt: a very deep, slow grunt from a huge chest
+- `sounds/fall-giant.ogg`: a giant falls: a long groan, then the ground shakes
+- `sounds/fall-giant-2.ogg`: a giant falls: a long groan, then the ground shakes
+- `sounds/hurt-mushroom.ogg`: a mushroom fighter is hurt: a soft, damp puff with a small surprised voice
+- `sounds/hurt-mushroom-2.ogg`: a mushroom fighter is hurt: a soft, damp puff with a small surprised voice
+- `sounds/hurt-mushroom-3.ogg`: a mushroom fighter is hurt: a soft, damp puff with a small surprised voice
+- `sounds/fall-mushroom.ogg`: a mushroom fighter falls: something spongy sinks down and lets out a cloud
+- `sounds/fall-mushroom-2.ogg`: a mushroom fighter falls: something spongy sinks down and lets out a cloud
+- `sounds/hurt-clockwork.ogg`: a clockwork soldier is hurt: tin rings, a spring twangs, a cog skips
+- `sounds/hurt-clockwork-2.ogg`: a clockwork soldier is hurt: tin rings, a spring twangs, a cog skips
+- `sounds/hurt-clockwork-3.ogg`: a clockwork soldier is hurt: tin rings, a spring twangs, a cog skips
+- `sounds/fall-clockwork.ogg`: a clockwork soldier falls: the mainspring runs out and small parts scatter
+- `sounds/fall-clockwork-2.ogg`: a clockwork soldier falls: the mainspring runs out and small parts scatter
+- `sounds/hurt-bird.ogg`: a bird fighter is hurt: two hoarse croaks with a wing beat
+- `sounds/hurt-bird-2.ogg`: a bird fighter is hurt: two hoarse croaks with a wing beat
+- `sounds/hurt-bird-3.ogg`: a bird fighter is hurt: two hoarse croaks with a wing beat
+- `sounds/fall-bird.ogg`: a bird fighter falls: a croak, a few wild beats, a light body
+- `sounds/fall-bird-2.ogg`: a bird fighter falls: a croak, a few wild beats, a light body
+- `sounds/hurt-tidefolk.ogg`: a tidefolk fighter is hurt: a hoarse cry, water thrown up
+- `sounds/hurt-tidefolk-2.ogg`: a tidefolk fighter is hurt: a hoarse cry, water thrown up
+- `sounds/hurt-tidefolk-3.ogg`: a tidefolk fighter is hurt: a hoarse cry, water thrown up
+- `sounds/fall-tidefolk.ogg`: a tidefolk fighter falls into shallow water
+- `sounds/fall-tidefolk-2.ogg`: a tidefolk fighter falls into shallow water
+- `sounds/engine-breaks.ogg`: a siege engine falls apart
+- `sounds/engine-breaks-2.ogg`: a siege engine falls apart
+- `sounds/heal.ogg`: wounds close
+- `sounds/ward-up.ogg`: a shield of magic closes round a squad
+- `sounds/ward-breaks.ogg`: a shield of magic shatters
+- `sounds/shell-cracks.ogg`: a shell, stone skin or heavy armour splits
+- `sounds/shell-cracks-2.ogg`: a shell, stone skin or heavy armour splits
+- `sounds/blink.ogg`: a rider steps through the air and appears elsewhere
+- `sounds/roots.ogg`: roots burst from the ground and hold
+- `sounds/war-cry.ogg`: a whole squad roars; no words
+- `sounds/war-cry-2.ogg`: a whole squad roars; no words
+- `sounds/rally-horn.ogg`: a captain calls friends together
+- `sounds/smoke.ogg`: a smoke pot bursts and hides a squad
+- `sounds/tunnel.ogg`: digging a tunnel
+- `sounds/leap.ogg`: a jump over something, and the landing
+- `sounds/flood.ogg`: rain falls and water rises over the field
+- `sounds/raise.ogg`: a gravekeeper raises a fallen squad: earth breaks, bones click into place
+- `sounds/wind-up.ogg`: a keeper winds up a machine: a key turns, the ratchet clicks, the spring tightens
+- `sounds/bloom.ogg`: spores burst over the ground: a soft wet puff and a hiss that settles
+- `sounds/wall-collapse.ogg`: a wall comes down
+- `sounds/tower-collapse.ogg`: a tower comes down
+- `sounds/tree-falls.ogg`: a tree is cut down
+- `sounds/tree-burns.ogg`: trees or a building burn
+- `sounds/powder-explodes.ogg`: powder barrels explode
+- `sounds/powder-explodes-2.ogg`: powder barrels explode
+- `sounds/crops-burn.ogg`: a field of dry wheat catches fire
+- `sounds/crops-burn-2.ogg`: a field of dry wheat catches fire
+- `sounds/shrine-ours.ogg`: we take a shrine
+- `sounds/shrine-theirs.ogg`: the enemy takes a shrine
+- `sounds/base-attacked.ogg`: our base is under attack: an alarm bell
+- `sounds/ui-hover.ogg`: the pointer passes over something; very quiet
+- `sounds/ui-click.ogg`: a button is pressed
+- `sounds/ui-error.ogg`: that is not allowed: a muted horn says no, twice, the second time lower
+- `sounds/select-squad.ogg`: one of our squads is chosen
+- `sounds/select-squad-2.ogg`: one of our squads is chosen
+- `sounds/order-given.ogg`: a squad has its order: a short tap on a field drum
+- `sounds/order-given-2.ogg`: a squad has its order: a short tap on a field drum
+- `sounds/turn-ours.ogg`: our turn begins
+- `sounds/turn-theirs.ogg`: the other side's turn begins
+- `sounds/timer-low.ogg`: a second of the last ten goes by; shorter than one, or the next would be left out
+- `sounds/coins.ogg`: coins are paid
+- `sounds/coins-2.ogg`: coins are paid
+- `sounds/box-rare.ogg`: a box opens on a rare card
+- `sounds/card-flip.ogg`: a card turns over
+- `sounds/card-flip-2.ogg`: a card turns over
+- `sounds/card-flip-3.ogg`: a card turns over
+- `sounds/oath-humans.ogg`: The Last Muster: a war horn, drums, and tired soldiers who stand up again in armour
+- `sounds/oath-orcs.ogg`: The Red Hour: many deep voices roar together, axes beat on shields
+- `sounds/oath-dwarves.ogg`: The Mountain Stands: three great slabs land one on the other, the last under a low horn
+- `sounds/oath-wood-elves.ogg`: The Old Wood Wakes: roots creak and tear up, trunks shoot up, leaves rush
+- `sounds/oath-water-elves.ogg`: The River Breaks Loose: a dam gives way, water rushes in
+- `sounds/oath-mountain-elves.ogg`: The White Wind: an icy storm howls over the place
+- `sounds/oath-ryole.ogg`: Starfall: a high whistle from the sky, then light bursts with a glassy ring
+- `sounds/oath-ryole-beasts.ogg`: The Great Hunt: a wolf's howl, answered by others, then running paws
+- `sounds/oath-tidefolk.ogg`: The Sea Remembers: a deep conch, and a slow heavy wave runs up a beach
+- `sounds/oath-gnawers.ogg`: A Thousand Tunnels: scratching and digging under the ground that comes nearer, then earth breaks open
+- `sounds/oath-saurians.ogg`: The Old Blood: a slow heartbeat, a deep hiss, a drum of skin
+- `sounds/oath-hive.ogg`: The Hatching: wet shells crack open, wings and legs begin to buzz
+- `sounds/oath-undead.ogg`: Nobody Dies Twice: a cracked bell tolls under the earth, bones rattle and lock together
+- `sounds/oath-vampires.ogg`: The Red Tithe: a long breath drawn in, a heartbeat that quickens, many small wings
+- `sounds/oath-giants.ogg`: When Mountains Walk: three huge slow steps, the ground shakes, walls crack and fall
+- `sounds/oath-sporelings.ogg`: The Great Ring: a deep soft hum, wet earth moves, many caps burst open with muffled pops
+- `sounds/oath-clockmakers.ogg`: Every Spring at Once: a great key turns, ratchets run faster and faster, a clock strikes
+- `sounds/oath-avians.ogg`: All the Wings at Once: one cry of an eagle, then a storm of beating wings goes over
+- `sounds/bowl-full.ogg`: a drop falls into a stone bowl that is full, a dark bell answers
+- `sounds/wave-comes.ogg`: far horns and drums: a new wave of enemies is on its way
+- `sounds/mark.ogg`: a friend points at a place on the map
+- `sounds/fight-far.ogg`: a fight out of sight that a squad with keen ears hears, every -7 s
+- `sounds/fight-far-2.ogg`: a fight out of sight that a squad with keen ears hears, every -7 s
+- `sounds/fight-far-3.ogg`: a fight out of sight that a squad with keen ears hears, every -7 s
+- `sounds/roar-dragon.ogg`: when a dragon is picked or strikes: a rumble from the chest that opens into a hoarse, wide roar with an echo of the land
+- `sounds/roar-dragon-2.ogg`: when a dragon is picked or strikes: a rumble from the chest that opens into a hoarse, wide roar with an echo of the land
+- `sounds/hurt-dragon.ogg`: a dragon is hurt: a short, angry grunt with a hiss of breath
+- `sounds/hurt-dragon-2.ogg`: a dragon is hurt: a short, angry grunt with a hiss of breath
+- `sounds/fall-dragon.ogg`: a dragon falls: a long failing breath, then a huge body strikes the ground and the dust settles
+- `sounds/fall-dragon-2.ogg`: a dragon falls: a long failing breath, then a huge body strikes the ground and the dust settles
+- `sounds/breath-fire.ogg`: a dragon breathes fire: air drawn in, then a roaring stream of fire that tears off
+- `sounds/breath-frost.ogg`: a dragon breathes frost: air drawn in, a howling, crystalline storm, and ice that crackles on the ground
+- `sounds/breath-light.ogg`: a dragon breathes light: a chord that swells, a beam that burns, a glow that fades
+- `sounds/breath-grave.ogg`: a dragon breathes grave-wind: air drawn in, then a cold howl out of a deep vault
+- `sounds/breath-water.ogg`: a dragon breathes water: a gulp, then a mighty stream like a breaking wave
+- `sounds/wings-great.ogg`: one slow beat of leather wings as wide as a house, the air is pushed down
+- `sounds/wings-great-2.ogg`: one slow beat of leather wings as wide as a house, the air is pushed down
+- `sounds/wings-bone.ogg`: one slow beat of huge wings of rattling bones and torn skin
+- `sounds/step-dragon.ogg`: one very heavy clawed foot on earth, with a chain that drags a little in the second
+- `sounds/step-dragon-2.ogg`: one very heavy clawed foot on earth, with a chain that drags a little in the second
+- `sounds/chains.ogg`: massive iron chain links as thick as an arm pulled tight
+- `sounds/hurt-dinosaur.ogg`: a great reptile is hurt: a deep, throaty bark
+- `sounds/hurt-dinosaur-2.ogg`: a great reptile is hurt: a deep, throaty bark
+- `sounds/hurt-dinosaur-3.ogg`: a great reptile is hurt: a deep, throaty bark
+- `sounds/fall-dinosaur.ogg`: a great reptile falls: a groan and a heavy fall
+- `sounds/fall-dinosaur-2.ogg`: a great reptile falls: a groan and a heavy fall
+- `sounds/roar-dinosaur.ogg`: the great tyrant lizard: lower and rougher than a dragon, nearly a rumble one feels
+- `sounds/door-opens.ogg`: the tavern's door: the latch lifts, the hinges creak, it knocks against the wall
+- `sounds/recruit-common.ogg`: a common unit is greeted: mugs knock on the table, two notes of a lute
+- `sounds/recruit-uncommon.ogg`: an uncommon unit is greeted: mugs, and a lute runs up to a chord
+- `sounds/recruit-rare.ogg`: a rare unit is greeted: the room falls quiet for a horn call
+- `sounds/recruit-omen.ogg`: before a rare or legendary unit shows: three drum beats and a rising breath, while the door is still shut
+- `sounds/recruit-legendary.ogg`: a legendary unit is greeted as its card lands: a great blow, deep horns, drums that press on, then all horns and voices at once
+- `sounds/tavern-room.ogg`: the tavern at night: low talk, a fire, a mug set down; repeats, every 6 s
+- `sounds/yard-night.ogg`: the yard behind the tavern at night: wind, crickets, the sign swings; repeats, every 6 s
+- `sounds/great-hit.ogg`: a giant, a tree or a ram strikes: a blow as heavy as a horse
+- `sounds/great-hit-2.ogg`: a giant, a tree or a ram strikes: a blow as heavy as a horse
+- `sounds/great-hit-3.ogg`: a giant, a tree or a ram strikes: a blow as heavy as a horse
+- `sounds/bullet-hit.ogg`: a lead ball strikes
+- `sounds/bullet-hit-2.ogg`: a lead ball strikes
+- `sounds/engine-hit.ogg`: a siege engine is struck: beams split, iron rattles
+- `sounds/engine-hit-2.ogg`: a siege engine is struck: beams split, iron rattles
+- `sounds/squad-lost.ogg`: the last of a squad falls: two drum beats under two falling notes of a low horn
+- `sounds/squad-lost-2.ogg`: the last of a squad falls: two drum beats under two falling notes of a low horn
+- `sounds/step-iron.ogg`: something of iron as big as a house walks; repeats, every 1.3 s
+- `sounds/step-iron-2.ogg`: something of iron as big as a house walks; repeats, every 1.3 s
+- `sounds/step-buzz.ogg`: a swarm on thin wings hangs in the air; repeats, every 1 s
+- `sounds/step-buzz-2.ogg`: a swarm on thin wings hangs in the air; repeats, every 1 s
+- `sounds/step-hover.ogg`: something without weight drifts past: a breath of wind with a faint glint; repeats, every 1.4 s
+- `sounds/step-hover-2.ogg`: something without weight drifts past: a breath of wind with a faint glint; repeats, every 1.4 s
+- `sounds/hurt-stone.ogg`: someone of living stone is struck: rock chips and a grinding groan
+- `sounds/hurt-stone-2.ogg`: someone of living stone is struck: rock chips and a grinding groan
+- `sounds/fall-stone.ogg`: someone of living stone breaks apart
+- `sounds/fall-stone-2.ogg`: someone of living stone breaks apart
+- `sounds/hurt-wood.ogg`: a walking tree is struck: the trunk splits, leaves shake
+- `sounds/hurt-wood-2.ogg`: a walking tree is struck: the trunk splits, leaves shake
+- `sounds/hurt-horse.ogg`: a horse is hurt: it snorts and stamps
+- `sounds/hurt-horse-2.ogg`: a horse is hurt: it snorts and stamps
+- `sounds/fall-horse.ogg`: a horse and its rider go down
+- `sounds/fall-horse-2.ogg`: a horse and its rider go down
+- `sounds/hurt-spirit.ogg`: a ghost is hurt: a cold breath torn in two
+- `sounds/hurt-spirit-2.ogg`: a ghost is hurt: a cold breath torn in two
+- `sounds/fall-spirit.ogg`: a ghost goes out: a long sigh that thins to nothing
+- `sounds/fall-spirit-2.ogg`: a ghost goes out: a long sigh that thins to nothing
+- `sounds/build-up.ogg`: a low wall goes up: a hammer on stakes, stones set down
+- `sounds/hex.ogg`: a curse settles on someone: a dark breath drawn backwards, then a low knock
+- `sounds/skull-howl.ogg`: a wooden throwing arm, then a skull howls through the air like wind in a bottle

@@ -1,0 +1,147 @@
+namespace game
+
+// The small battle behind the title: two computer players on one of the maps, with whichever units have pictures.
+
+const SHOWN: u64 = 7
+/// How many different units a side has. Each is two sheets on the graphics card.
+const KINDS_SHOWN: u64 = 3
+
+/// Lines up two sides around the middle of the map, a few steps apart.
+fn stage_fight(book: rules.Book, board: rules.Board, kinds: Vec<u64>, mut rng: std.rand.Rng) -> rules.Match {
+    let few = [kinds[rng.below(kinds.len())] for _ in 0..2 * KINDS_SHOWN]
+    let armies: Vec<Vec<u64>> = [[few[side * KINDS_SHOWN + n % KINDS_SHOWN] for n in 0..SHOWN] for side in 0..2u64]
+    let m = rules.Match.new(board, book, rules.Setup { goal: .Rout, armies, teams: [0, 1], seed: rng.next() })
+    let (cx, cy) = (board.w / 2, board.h / 2)
+    let tiles = [board.spot(t * rules.FLOORS.to_u64()) for t in 0..board.tiles.len()]
+    // The nearest to the middle of the front first.
+    tiles.sort_by_key { s => ((s.x - cx).abs() - 3).abs() * 3 + (s.y - cy).abs() * 2 }
+    for i in 0..m.squads.len() {
+        let side = m.squads[i].owner
+        let u = m.stats[m.squads[i].kind]
+        let at = tiles.find_index({ s => (if side == 0 { cx - s.x } else { s.x - cx }) >= 2 && board.tile(s.x, s.y).ground is .Plain | .Road | .Forest && m.stands(u, s) && m.squad_at(s) is .None })
+        let .Some(n) = at else { continue }
+        m.set_at(m.squads[i].at, -1)
+        m.squads[i].at = tiles[n]
+        m.set_at(tiles[n], i.to_i32())
+    }
+    for t in 0..2u64 { m.relook(t) }
+    m
+}
+
+/// Plays and draws the battle over the whole window. Its middle is a little right of the window's, beside the menu.
+fn App.battle_behind(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs } {
+    let dt = std.f32.min(raylib.RL.GetFrameTime(), 0.05)
+    if a.show.is_empty() {
+        // The last battle's pictures go. Nothing of them is drawn in this frame yet.
+        kit.art.clear()
+        let kinds = [i for i in 0..a.book.units.len() if kit.art.units.contains("${a.book.units[i].id}.png")]
+        if kinds.is_empty() { kinds = [0] }
+        let fields = [i for i in 0..a.boards.len() if a.boards[i].starts.len() == 2]
+        if fields.is_empty() { return wall() }
+        let m = stage_fight(a.book, a.boards[fields[a.rng.below(fields.len())]], kinds, mut a.rng)
+        let b = Battle.new(move m, 0, ["", ""], mut a.rng)
+        b.fog = Vec.filled(b.fog.len(), 0.0)
+        b.placing = false
+        b.unplayed = true
+        b.stage.slowly = .Never
+        a.show.push(move b)
+        a.risen = a.now
+    }
+    let ended = false
+    let (now, risen) = (a.now, a.risen)
+    for b in mut a.show { ended = b.unwatched(a.book, mut kit, dt, now, risen) }
+    embers(now)
+    if ended { a.show.clear() }
+}
+
+/// One frame of a battle nobody plays. True when it is over.
+fn Battle.unwatched(mut b: Battle, book: rules.Book, mut kit: Kit, dt: f32, now: f32, risen: f32) -> bool needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs } {
+    let ended = false
+    b.think(book, mut Line {})
+    b.stage.play(b.m, book, 0, dt * 0.8)
+    b.stage.noises.clear()
+    b.stage.log.clear()
+    b.stage.tells.clear()
+    b.stage.lost.clear()
+    b.stage.din.clear()
+    let (sw, sh) = (raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+    let tile = std.f32.max(sh / 7.5, sw / (b.m.board.w.to_f32() - 0.5))
+    // Nobody comes closer here, and it lies in the dusk, so half the size is enough unless the screen is very fine.
+    let half = tile * raylib.RL.GetRenderWidth().to_f32() / sw * PEOPLE / TILE_PIXELS < 0.7
+    b.gather_art(book, mut kit.art, half, half, false)
+    // The camera drifts after the thick of it.
+    let (x, y, n) = (0.0f32, 0.0f32, 0.0f32)
+    for i in 0..b.m.squads.len() {
+        if b.m.squads[i].hp > 0 {
+            x += b.m.squads[i].at.x.to_f32() + 0.5
+            y += b.m.squads[i].at.y.to_f32() + 0.5
+            n += 1.0
+        }
+    }
+    if n > 0.0 {
+        let pull = if now == risen { 1.0 } else { dt * 0.35 }
+        b.x = mix(b.x, x / n, pull)
+        b.y = mix(b.y, y / n, pull)
+    }
+    let (bw, bh) = (b.m.board.w.to_f32(), b.m.board.h.to_f32())
+    let (px, py) = (sw * 0.62, sh * 0.52)
+    let mx = std.f32.clamp(b.x + 0.35 * std.f32.sin(now * 0.11), px / tile, std.f32.max(bw - (sw - px) / tile, px / tile))
+    let my = std.f32.clamp(b.y + 0.25 * std.f32.sin(now * 0.17), py / tile + 0.3, std.f32.max(bh - (sh - py) / tile, py / tile + 0.3))
+    let c = Camera { x: px - mx * tile, y: py - my * tile, tile, w: sw, h: sh }
+    b.look_inside(c, dt)
+    b.slide_bars(.None, dt)
+    b.draw(book, kit.art, c)
+    ended = ended || b.done() && b.stage.now - b.banner > 4.0
+    if !b.done() { b.banner = b.stage.now }
+    // Dusk over all of it, and darker at the edges, so the menu stands out.
+    let whole = rect(0.0, 0.0, sw, sh)
+    raylib.RL.DrawRectangleRec(whole, tint(0x1a0d06, 70))
+    let band = (sh * 0.34).to_i32()
+    raylib.RL.DrawRectangleGradientV(0, 0, sw.to_i32(), band, tint(0x0c0705, 170), tint(0x0c0705, 0))
+    raylib.RL.DrawRectangleGradientV(0, sh.to_i32() - band, sw.to_i32(), band, tint(0x0c0705, 0), tint(0x0c0705, 225))
+    // It stays dark until its pictures are there.
+    if kit.art.came >= kit.art.sent || b.stage.now > 8.0 { b.shroud -= dt * 0.7 }
+    raylib.RL.DrawRectangleRec(whole, glass(0x0c0705, b.shroud))
+    ended
+}
+
+/// Sparks that rise and go out.
+fn embers(now: f32) needs { raylib.RL } {
+    let (w, h) = (raylib.RL.GetScreenWidth().to_f32(), raylib.RL.GetScreenHeight().to_f32())
+    raylib.RL.BeginBlendMode(raylib.BLEND_ADDITIVE)
+    for n in 0..46u32 {
+        let life = now * (0.05 + 0.06 * chance(n * 7 + 1)) + chance(n * 7 + 2)
+        let t = life - std.f32.floor(life)
+        let x = w * chance(n * 7 + 3) + std.f32.sin(t * 9.0 + n.to_f32()) * h * 0.03
+        let r = h * (0.0012 + 0.0018 * chance(n * 7 + 4))
+        let glow = std.f32.min(t * 8.0, 1.0) * (1.0 - t)
+        blob(point(x, h * (1.05 - 1.1 * t)), r * 3.0, r * 3.0, glass(0xff6a1a, glow * 0.16))
+        blob(point(x, h * (1.05 - 1.1 * t)), r, r, glass(0xffc070, glow * 0.9))
+    }
+    raylib.RL.EndBlendMode()
+}
+
+test "the battle behind the title starts with everyone in reach of each other" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let rng = std.rand.seeded(3)
+        let seen: u64 = 0
+        for f in std.sys.Fs.list("data/maps")? {
+            let board = rules.parse_board(f.name, std.sys.Fs.read_text("data/maps/${f.name}")?)?
+            if board.starts.len() != 2 { continue }
+            seen += 1
+            let m = stage_fight(book, board, [0, book.find("raiders") ?? 0, book.find("wolfkin") ?? 0], mut rng)
+            for i in 0..m.squads.len() {
+                assert m.squad_at(m.squads[i].at) == .Some(i)
+                assert (m.squads[i].at.x - board.w / 2).abs() < 8
+            }
+            // And it can be played.
+            let bots = [rules.Bot.new(m, 1, .Normal), rules.Bot.new(m, 2, .Normal)]
+            for _ in 0..60 {
+                let p = m.turn
+                if !m.over { bots[p].play(mut m)? }
+            }
+        }
+        assert seen > 3
+    }
+}

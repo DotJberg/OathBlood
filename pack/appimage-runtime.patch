@@ -1,0 +1,28 @@
+diff --git a/src/runtime/runtime.c b/src/runtime/runtime.c
+index a073f60..7af35b9 100644
+--- a/src/runtime/runtime.c
++++ b/src/runtime/runtime.c
+@@ -1577,6 +1577,14 @@ int main(int argc, char* argv[]) {
+         free(abspath);
+     }
+ 
++    /* Blood: without FUSE, unpack and run instead of giving up */
++    if (arg == NULL && getenv("FUSERMOUNT_PROG") == NULL) {
++        char* mounter = find_fusermount(false);
++        if (mounter == NULL || access("/dev/fuse", R_OK | W_OK) != 0)
++            setenv("APPIMAGE_EXTRACT_AND_RUN", "1", 1);
++        free(mounter);
++    }
++
+     if (getenv("APPIMAGE_EXTRACT_AND_RUN") != NULL || (arg && strcmp(arg, "appimage-extract-and-run") == 0)) {
+         char* hexlified_digest = NULL;
+ 
+@@ -1628,7 +1636,7 @@ int main(int argc, char* argv[]) {
+             strcat(apprun_path, apprun_fname);
+ 
+             // create copy of argument list without the --appimage-extract-and-run parameter
+-            char* new_argv[argc];
++            char* new_argv[argc + 1]; /* Blood: with room for the NULL */
+             int new_argc = 0;
+             new_argv[new_argc++] = strdup(apprun_path);
+             for (int i = 1; i < argc; ++i) {

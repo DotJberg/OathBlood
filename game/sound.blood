@@ -1,0 +1,531 @@
+namespace game
+
+// What a unit sounds like and what it throws, by its people, class and weapon. Then the player of sounds and music.
+
+/// Positions in `rules.ATTACKS`.
+const SPEAR: u64 = 1
+const MAGIC: u64 = 4
+
+/// The beings whose voice isn't their people's.
+const VOICED: [(str, str); 16] = [
+    ("beast", "wood-wolves dire-wolves giant-hounds snow-leopards bullkin")
+    ("undead", "barrow-hounds")
+    ("human", "thralls lock-breakers pistoleers penny-farthings key-keepers guild-master")
+    ("bird", "great-eagle griffon-riders")
+    ("rat", "bat-cloud cellar-beasts rat-king")
+    ("stone", "gargoyles stone-giant rune-walker")
+    ("clockwork", "iron-golem")
+    ("wood", "oakwalkers old-oak")
+    ("horse", "unicorns")
+    ("spirit", "corpse-lights banshees")
+    ("giant", "giant")
+    ("insect", "brood-mother centipede")
+    ("tidefolk", "kraken-spawn")
+    ("dinosaur", "thunder-jaw three-horn spitter-beast sun-mirror")
+    ("raptor", "raptor-riders")
+    ("pterosaur", "wing-riders")
+]
+/// How much higher than their kind small ones sound, and how much lower great ones, in percent.
+const PITCHES: [(str, str); 7] = [
+    ("@150", "bat-cloud")
+    ("@130", "goblins goblin-bows shoalings sprouts drones long-stingers needle-wasps lamp-flies tick-tocks magpies kingfishers")
+    ("@115", "gutter-mob harekin puffballs needle-caps soldier-ants crow-mob cuckoo-flight woodpeckers")
+    ("@85", "brutes stag-beetles boulder-rollers crab-knights bearkin pendulum-men giant-hounds terror-birds grave-king cap-guard")
+    ("@75", "bullkin turtle-mortar stonebacks cellar-beasts brood-mother centipede great-eagle griffon-riders kraken-spawn bone-colossus barrow-hounds")
+    ("@65", "rat-king great-roc iron-golem clock-tower mould-hulk spore-mother stone-giant old-oak")
+    ("@90", "cliff-giant hill-sleeper mountain-king mammoth-riders two-heads")
+]
+/// Those who walk in a way of their own.
+const WALKS: [(str, str); 14] = [
+    ("paws", "wood-wolves dire-wolves giant-hounds wolf-riders dog-riders bear-riders cellar-beasts snow-leopards")
+    ("bones", "barrow-hounds")
+    ("claws", "raptor-riders ostrich-riders terror-birds crab-knights")
+    ("soft", "snail-riders toad-riders")
+    ("clockwork", "windup-knights")
+    ("giant", "mammoth-riders turtle-mortar stonebacks")
+    ("insects", "leapers brood-mother centipede")
+    ("iron", "iron-golem clock-tower")
+    ("wheels", "penny-farthings corpse-cart")
+    ("water", "kraken-spawn shoalings seahorse-riders")
+    ("buzz", "needle-wasps locusts lamp-flies")
+    ("hover", "sky-skiff corpse-lights banshees drifters")
+    ("wings-great", "great-roc great-eagle gargoyles")
+    ("wings-bone", "bone-dragon")
+]
+/// Riders whose horse is heard as they fall.
+const HORSED: str = "knights outriders stag-riders kelpie-riders blink-riders blood-knights black-coach"
+/// Those who strike with a tree, a rock, a ram or a fist as big as a man.
+const GREAT_BLOWS: str = "troll giant oakwalkers old-oak iron-golem stone-giant hill-giant young-giants cliff-giant hill-sleeper mammoth-riders gate-crasher two-heads old-mother horn-blower mountain-king battering-ram boulder-rollers bone-colossus mould-hulk clock-tower bullkin"
+const BLUNT_BLOWS: str = "brutes hammerers shieldbearers coffin-bearers pendulum-men war-drummers bark-shelves cap-guard sprouts puffballs drill-mole stag-beetles penguins"
+const BITES: str = "drones soldier-ants leapers mantises antlions raptor-riders ghouls shamblers dog-riders wolf-riders bear-riders cellar-beasts rat-king"
+
+/// The row of a table that a unit is in.
+fn row_of(u: rules.UnitType, table: [(str, str)]) -> str {
+    for r in table { if r.1.split(" ").contains(u.id) { return r.0.clone() } }
+    ""
+}
+
+fn among(u: rules.UnitType, ids: str) -> bool { ids.split(" ").contains(u.id) }
+
+/// The beings a voice belongs to.
+fn voice(u: rules.UnitType) -> str {
+    let own = row_of(u, VOICED)
+    if !own.is_empty() { return own }
+    if u.stats.skill == rules.BREATH { return "dragon" }
+    if u.stats.has(rules.CLOCKWORK) { return "clockwork" }
+    match u.faction {
+        "undead" => "undead"
+        "vampires" => "vampire"
+        "giants" => "giant"
+        "sporelings" => "mushroom"
+        "avians" => "bird"
+        _ if u.stats.class == rules.MONSTER => "monster"
+        "orcs" => "orc"
+        "dwarves" => "dwarf"
+        "ryole-beasts" => "beast"
+        "gnawers" => "rat"
+        "saurians" => "lizard"
+        "hive" => "insect"
+        "tidefolk" => "tidefolk"
+        "wood-elves" | "water-elves" | "mountain-elves" => "elf"
+        _ => "human"
+    }
+}
+
+fn hurt_sound(u: rules.UnitType) -> str {
+    if u.stats.class == rules.ENGINE { return "engine-hit" }
+    match voice(u) {
+        "raptor" => "hurt-dinosaur@122"
+        "pterosaur" => "hurt-dinosaur@140"
+        v => "hurt-$v${row_of(u, PITCHES)}"
+    }
+}
+
+fn fall_sound(u: rules.UnitType) -> str {
+    if u.stats.class == rules.ENGINE { return "engine-breaks" }
+    if among(u, HORSED) { return "fall-horse" }
+    match voice(u) {
+        "raptor" | "pterosaur" => "fall-lizard"
+        "wood" => "tree-falls"
+        v => "fall-$v${row_of(u, PITCHES)}"
+    }
+}
+
+/// What the greatest beasts let everyone hear now and then, or nothing.
+fn roar_sound(u: rules.UnitType) -> str { if voice(u) == "dragon" { "roar-dragon" } else if u.id == "thunder-jaw" { "roar-dinosaur" } else { "" } }
+
+fn step_sound(u: rules.UnitType) -> str {
+    let own = row_of(u, WALKS)
+    if own.starts_with("wings-") { return own }
+    if !own.is_empty() { return "step-$own${if u.id == "penny-farthings" { "@150" } else { row_of(u, PITCHES) }}" }
+    if voice(u) == "dragon" { return if u.id == "chained-dragon" { "step-chained" } else if u.stats.gait != rules.FLY { "step-dragon" } else { "wings-great" } }
+    let plain = match u.stats.gait {
+        rules.HOOF => "step-hooves"
+        rules.WHEEL => "step-wheels"
+        rules.FLY => "step-wings"
+        _ => match voice(u) {
+            "beast" | "rat" => "step-paws"
+            "insect" => "step-insects"
+            "undead" => "step-bones"
+            "monster" | "giant" | "dinosaur" | "stone" | "wood" => "step-giant"
+            "clockwork" => "step-clockwork"
+            "mushroom" => "step-soft"
+            "bird" => "step-claws"
+            _ => if u.stats.armour >= 3 { "step-armoured" } else { "step-boots" }
+        }
+    }
+    let own_pitch = row_of(u, PITCHES)
+    if !own_pitch.is_empty() || u.stats.gait != rules.FOOT { return "$plain$own_pitch" }
+    // Most walk in boots: light ones for elves, heavy ones for orcs and dwarves.
+    "$plain${match voice(u) { "elf" => "@114", "orc" => "@88", "dwarf" => "@93", _ => "" }}"
+}
+
+/// Who throws something of their own. Everybody else shoots arrows, boulders or orbs, by their weapon.
+const SHOTS: [(Missile, str); 18] = [
+    (.Bolt, "pavisiers ballista crossbows sky-bolt repeaters night-hunters")
+    (.Axe, "axe-throwers")
+    (.Javelin, "harpooners sun-javelins one-eye")
+    (.Dart, "spitters dart-blowers blowpipes chameleons needle-wasps inkcaps needle-caps kingfishers")
+    (.Pebble, "pebble-slingers pearl-slingers harekin")
+    (.Bullet, "handgunners barrel-gunners pistoleers guild-master")
+    (.Thread, "web-spinners")
+    (.Boulder, "rock-throwers")
+    (.Ball, "bombard scrap-rocket stonebacks turtle-mortar")
+    (.Skull, "skull-thrower")
+    (.Egg, "egg-thrower")
+    (.Pod, "thornthrower seed-slinger spore-mortar")
+    (.Glob, "stink-thrower spitter-beast bombardiers acid-ants")
+    (.Water, "spout-cannon geyser-shell")
+    (.Ice, "frost-engine")
+    (.Ray, "burning-glass sun-mirror sun-priests prism-engine star-cannon rune-walker lumen-archers")
+    (.Leaf, "druids")
+    (.Lightning, "storm-mages storm-caller storm-giant")
+]
+/// Those who strike with their voice, or with what they ring and play, and how it sounds.
+const SINGERS: [(str, str); 4] = [("banshees", "wail"), ("blood-singers", "high-note"), ("dirge-bell", "bell-toll"), ("night-organ", "organ-blast")]
+
+fn missile_of(u: rules.UnitType) -> Missile {
+    for s in SHOTS { if s.1.split(" ").contains(u.id) { return s.0 } }
+    for s in SINGERS { if s.0 == u.id { return .Wave } }
+    match u.stats.attack {
+        rules.SIEGE => .Boulder
+        MAGIC => if u.stats.has(rules.BURN) { .Flame } else { .Orb }
+        _ => .Arrow
+    }
+}
+
+/// The colour of a people's magic.
+fn magic_hue(u: rules.UnitType) -> u32 {
+    match u.faction {
+        "undead" | "sporelings" => 0x8dffa8
+        "vampires" => 0xff4a5e
+        "wood-elves" | "hive" => 0xc6f060
+        "orcs" | "saurians" => 0xffb04a
+        "dwarves" | "clockmakers" | "humans" => 0xffd27a
+        "ryole-beasts" => 0x9a8cff
+        "tidefolk" => 0x4fe6cf
+        "ryole" | "mountain-elves" | "avians" | "giants" => 0xcfeaff
+        _ => 0x6cc8ff
+    }
+}
+
+/// Nothing for a long pike: it is heard when it lands.
+fn shot_sound(u: rules.UnitType) -> str {
+    if u.stats.attack == SPEAR { return "" }
+    for s in SINGERS { if s.0 == u.id { return s.1.clone() } }
+    match missile_of(u) {
+        .Boulder | .Egg | .Pod => "catapult-launch"
+        .Skull => "skull-howl"
+        .Ball => "cannon-shot"
+        .Bullet => "gun-shot"
+        .Pebble => "sling"
+        .Dart => "blowpipe"
+        .Glob => "poison-spit"
+        .Thread => "web"
+        .Water => "water-shot"
+        .Ice => "ice-shot"
+        .Ray => "light-ray"
+        .Lightning => "lightning"
+        .Orb | .Leaf | .Wave => "magic-bolt"
+        .Flame => "fire"
+        .Axe | .Javelin => "thrown-axe"
+        .Bolt => "crossbow"
+        .Arrow => "arrow-shot"
+    }
+}
+
+/// What it sounds like when a unit strikes someone with this much armour.
+fn hit_sound(u: rules.UnitType, armour: i32) -> str {
+    if u.stats.far > 1 {
+        match missile_of(u) {
+            .Water => return "water-hit"
+            .Ice => return "ice-hit"
+            .Egg => return "egg-bursts"
+            .Pebble | .Skull => return "blunt-hit"
+            .Boulder => return "boulder-hit"
+            .Bullet => return "bullet-hit"
+            .Dart => return "arrow-hit@140"
+            .Javelin => return "spear-thrust"
+            .Flame => return "fire"
+            _ => {}
+        }
+    }
+    match u.stats.attack {
+        rules.SIEGE => "boulder-hit"
+        MAGIC => "magic-hit"
+        rules.ARROW => "arrow-hit"
+        SPEAR => if voice(u) == "giant" { "great-hit" } else { "spear-thrust" }
+        _ => if among(u, GREAT_BLOWS) { "great-hit" } else if among(u, BLUNT_BLOWS) { "blunt-hit" } else if among(u, BITES) || voice(u) is "monster" | "beast" | "bird" | "dinosaur" | "dragon" || u.stats.class == rules.FLYER || u.faction is "ryole-beasts" | "avians" { "claws-and-bite" } else if armour >= 3 { "blade-on-armour" } else { "blade-hit" }
+    }
+}
+
+// ---- Playing them ----
+
+/// At most this many sounds at a time, so a big fight stays clear.
+const VOICES: u64 = 11
+/// How much of the music is left while blows fall.
+const DUCKED: f32 = 0.6
+/// Seconds from one track to the next.
+const CROSSFADE: f32 = 1.8
+
+/// A track that is playing, or fading away.
+struct Track { name: str, music: raylib.Music, level: f32 = 0.0, going: bool = true }
+
+/// Sounds load when they are first heard. A missing file is silent, and so is a computer without speakers.
+pub struct Audio {
+    live: bool
+    /// The files of each sound: `blade-hit`, `blade-hit-2` and so on.
+    files: Map<str, Vec<str>>
+    songs: Vec<str>
+    loaded: Map<str, raylib.Sound> = Map.new()
+    /// When each sound was last heard.
+    heard: Map<str, f64> = Map.new()
+    /// The variant of each that came last, so the same one doesn't come twice running.
+    before: Map<str, u64> = Map.new()
+    tracks: Vec<Track> = []
+    /// How loud the music is beside a fight, and when the last blow fell.
+    duck: f32 = 1.0
+    struck: f64 = -9.0
+    /// What the screen asked for, and which battle track is next.
+    asked: str = ""
+    battles: u64
+    volume: f32 = 1.0
+    rng: std.rand.Rng
+}
+
+/// Sounds with files of others: their name and the files.
+const BORROWED: [(str, str); 2] = [("step-dragon", "step-dragon"), ("step-chained", "step-dragon-2")]
+
+/// "hurt-rat@75" is "hurt-rat" at 75% of its pitch.
+fn pitched(name: str) -> (str, f32) {
+    let at = name.find("@") ?? return (name.clone(), 1.0)
+    ("${name[..at]}", (std.num.parse_i32(name[at + 1..]) ?? 100).to_f32() / 100.0)
+}
+
+/// Seconds before the same sound may come again. A squad that is hit five times cries out once or twice, or it
+/// sounds like a machine; the blows are all heard.
+fn pause(name: str) -> f64 { if name.starts_with("hurt-") { 0.6 } else if name.starts_with("fall-") { 0.45 } else { 0.08 } }
+
+fn is_blow(name: str) -> bool { name.contains("-hit") || name.contains("thrust") || name.contains("bite") || name.contains("on-armour") }
+
+/// What must be heard however much is in the air.
+fn urgent(name: str) -> bool { name.starts_with("turn-") || name is "squad-lost" | "timer-low" | "base-attacked" | "ui-error" | "bowl-full" }
+
+/// How far from its own pitch a sound may come, up or down. What comes again and again in a fight varies most, and what
+/// has a tune hardly.
+fn sway(name: str) -> f32 {
+    // The air of a place is as long as the pause before it comes again: at another pitch it would end early or late.
+    if name == "tavern-room" || name == "yard-night" { return 0.0 }
+    for s in ["step-", "hurt-", "fall-", "wings-"] { if name.starts_with(s) { return 0.09 } }
+    if is_blow(name) || name.contains("-shot") { 0.08 } else { 0.02 }
+}
+
+/// "blade-hit-2" is a variant of "blade-hit".
+fn plain_name(file: str) -> str {
+    let end = file.len()
+    let i = file.rfind("-") ?? return file.clone()
+    if i + 2 == file.len() && file[i + 1..] >= "2" && file[i + 1..] <= "9" { end = i }
+    "${file[..end]}"
+}
+
+fn oggs(folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = ["${f.name[..f.name.len() - 4]}" for f in std.sys.Fs.list(folder) catch { std.sys.IoError { .. } => return [] } if f.name.ends_with(".ogg")]
+    out.sort()
+    out
+}
+
+/// The files of every sound.
+fn sound_files() -> Map<str, Vec<str>> needs { std.sys.Fs } {
+    let files: Map<str, Vec<str>> = Map.new()
+    for f in oggs("data/audio/sounds") {
+        let name = plain_name(f)
+        let all = files.remove(name) ?? []
+        all.push(f.clone())
+        files.insert(name, all)
+    }
+    for b in BORROWED { files.insert(b.0.clone(), [f.clone() for f in b.1.split(" ")]) }
+    files
+}
+
+fn Audio.open() -> Audio needs { raylib.RL, std.sys.Fs } {
+    // Room for a third of a second, so a busy computer doesn't break the music.
+    raylib.RL.SetAudioStreamBufferSizeDefault(16384)
+    raylib.RL.OpenSound()
+    let rng = std.rand.seeded(std.perf.now_ns())
+    Audio { live: raylib.RL.IsAudioDeviceReady(), files: sound_files(), songs: oggs("data/audio/music"), battles: rng.next() % 8, rng }
+}
+
+fn Audio.close(mut a: Audio) needs { raylib.RL } {
+    for t in a.tracks { raylib.RL.DropMusic(t.music) }
+    a.tracks.clear()
+    for s in a.loaded.values() { raylib.RL.UnloadSound(s) }
+    a.loaded.clear()
+    if a.live { raylib.RL.CloseSound() }
+}
+
+/// Plays a sound, with a different variant and pitch each time. `side` goes from -1, left, to 1, right.
+fn Audio.play(mut a: Audio, name: str, side: f32) needs { raylib.RL } {
+    if !a.live || a.volume <= 0.0 { return }
+    let now = raylib.RL.GetTime()
+    if now - (a.heard.get(name) ?? -9.0) < pause(name) { return }
+    let (plain, high) = pitched(name)
+    let .Some(files) = a.files.lookup(plain) else { return }
+    let busy: u64 = 0
+    for s in a.loaded.values_view() {
+        if raylib.RL.IsSoundPlaying(s) { busy += 1 }
+    }
+    if busy >= VOICES && !urgent(plain) { return }
+    let first = a.rng.next() % files.len()
+    if a.before.lookup(plain) is .Some(last) && last == first { first += 1 }
+    for i in 0..files.len() {
+        let k = (first + i) % files.len()
+        let file = files[k].clone()
+        if !a.loaded.contains(file) {
+            let s = load_sound("data/audio/sounds/$file.ogg") ?? {
+                // A broken file isn't read again.
+                a.heard.insert(name.clone(), std.f64.INFINITY)
+                return
+            }
+            a.loaded.insert(file.clone(), s)
+        }
+        let s = a.loaded.get(file) ?? return
+        // Every variant in the air already: one more would only be noise.
+        if raylib.RL.IsSoundPlaying(s) { continue }
+        raylib.RL.SetSoundPitch(s, high * (1.0 + sway(plain) * ((a.rng.next() % 201).to_f32() * 0.01 - 1.0)))
+        raylib.RL.SetSoundPan(s, 0.7 * std.f32.clamp(side, -1.0, 1.0))
+        // How loud each is among the others is in the files: LEVELS in art/music/sounds.py.
+        raylib.RL.SetSoundVolume(s, a.volume * 0.62)
+        raylib.RL.PlaySound(s)
+        a.heard.insert(name.clone(), now)
+        if is_blow(plain) || plain.starts_with("fall-") || plain == "squad-lost" { a.struck = now }
+        a.before.insert(plain, k)
+        return
+    }
+}
+
+/// Ends a sound that is in the air.
+fn Audio.hush(mut a: Audio, name: str) needs { raylib.RL } {
+    let .Some(files) = a.files.lookup(name) else { return }
+    for file in files {
+        if !a.loaded.contains(file) { continue }
+        raylib.RL.StopSound(a.loaded.get(file) ?? return)
+    }
+}
+
+fn load_sound(path: str) -> Option<raylib.Sound> needs { raylib.RL } {
+    provide { std.mem.Arena } {
+        let s = raylib.RL.LoadSound(std.ffi.CStr.from_str(path) catch { std.Malformed { .. } => return .None })
+        if s.frameCount == 0 { .None } else { .Some(s) }
+    }
+}
+
+/// How loud a track is `dt` seconds later. After a stop, such as a window that was dragged, it goes on fading from where
+/// it was and doesn't jump.
+fn faded(level: f32, going: bool, dt: f32) -> f32 {
+    let part = std.f32.min(dt, 0.1) / CROSSFADE
+    std.f32.clamp(level + if going { part } else { -part }, 0.0, 1.0)
+}
+
+/// Changes the music: `want` is a track, "battle" for the battle tracks in turn, or "" for silence.
+fn Audio.step(mut a: Audio, want: str, s: Settings, dt: f32) needs { raylib.RL } {
+    if !a.live { return }
+    // What plays goes on unheard, so everything comes back in the middle of what it was doing.
+    // A minimised window can still say that it has the focus.
+    raylib.RL.SetAudible(!s.hush || raylib.RL.IsWindowFocused() && !raylib.RL.IsWindowMinimized())
+    a.volume = s.effects.to_f32() / 100.0
+    raylib.RL.SetMasterVolume(s.master.to_f32() / 100.0)
+    if want != a.asked {
+        a.asked = want.clone()
+        // After a hand-over the piece asked for may be the one that plays: it isn't begun over itself.
+        if a.tracks.find_index({ t => t.going && t.name == want }) is .None { a.start(want) }
+    }
+    // The music steps back quickly when blows fall and comes back slowly.
+    let fight = raylib.RL.GetTime() - a.struck < 0.8
+    a.duck = std.f32.clamp(a.duck + std.f32.min(dt, 0.1) * if fight { -1.6 } else { 0.25 }, DUCKED, 1.0)
+    // A piece that plays once hands over before it ends: a battle to the next battle piece, and the pieces for a
+    // recruit and for the end of a match, which are shorter than one may stay there, to the collection's.
+    let next = if want == "battle" { want.clone() } else if want is "box-opening" | "victory" | "defeat" { "collection" } else { "" }
+    let ending = false
+    let i: u64 = 0
+    while i < a.tracks.len() {
+        let going = a.tracks[i].going
+        a.tracks[i].level = faded(a.tracks[i].level, going, dt)
+        let t = a.tracks[i]
+        raylib.RL.SetMusicVolume(t.music, t.level * a.duck * s.music.to_f32() / 100.0)
+        if going && !t.music.looping && !next.is_empty() && raylib.RL.GetMusicTimeLength(t.music) - raylib.RL.GetMusicTimePlayed(t.music) < CROSSFADE { ending = true }
+        if !going && t.level <= 0.0 || !raylib.RL.IsMusicStreamPlaying(t.music) {
+            raylib.RL.DropMusic(t.music)
+            let _ = a.tracks.remove(i) ?? return
+        } else {
+            i += 1
+        }
+    }
+    if ending { a.start(next) }
+}
+
+/// Fades what is playing and begins a track.
+fn Audio.start(mut a: Audio, want: str) needs { raylib.RL } {
+    for t in mut a.tracks { t.going = false }
+    let name = want.clone()
+    if want == "battle" {
+        let fit = [n.clone() for n in a.songs if n.starts_with("battle-") || n.starts_with("march-")]
+        if fit.is_empty() { return }
+        name = fit[a.battles % fit.len()].clone()
+        a.battles += 1
+    }
+    if a.songs.find_index({ n => n == name }) is .None { return }
+    let music = provide { std.mem.Arena } { raylib.RL.LoadMusicStream(std.ffi.CStr.from_str("data/audio/music/$name.ogg") catch { std.Malformed { .. } => return }) }
+    if music.frameCount == 0 { return }
+    music.looping = !(want == "battle" || want == "victory" || want == "defeat" || want == "box-opening")
+    raylib.RL.SetMusicVolume(music, 0.0)
+    if !raylib.RL.KeepMusic(music) { return raylib.RL.DropMusic(music) }
+    a.tracks.push(Track { name, music })
+}
+
+test "muting fades everything in a sixth of a second, and turns round where it is" {
+    provide { raylib.RL } {
+        let gain: f32 = 1.0
+        for _ in 0..4000 { gain = raylib.RL.NextGain(gain, false) }
+        assert (gain - 0.5).abs() < 0.001
+        // Back before it was silent: no jump, and then all of it.
+        assert (raylib.RL.NextGain(gain, true) - gain).abs() < 0.001
+        for _ in 0..4100 { gain = raylib.RL.NextGain(gain, true) }
+        assert gain == 1.0
+        for _ in 0..8100 { gain = raylib.RL.NextGain(gain, false) }
+        assert gain == 0.0 && raylib.RL.NextGain(gain, false) == 0.0
+    }
+}
+
+test "a track fades over its time, and a long stop doesn't make it jump" {
+    let level: f32 = 0.0
+    for _ in 0..54 { level = faded(level, true, CROSSFADE / 54.0) }
+    assert level > 0.99 && faded(level, true, 9.0) == 1.0
+    assert faded(1.0, false, 9.0) > 0.9 && faded(0.01, false, 0.1) == 0.0
+}
+
+test "a number at the end marks a variant" {
+    assert plain_name("blade-hit-2") == "blade-hit"
+    assert plain_name("blade-hit") == "blade-hit"
+    assert plain_name("web") == "web"
+}
+
+test "every sound of every unit has a file, and every name in the tables is a unit" {
+    provide { std.sys.Host } {
+        let there = sound_files()
+        let on_disk = oggs("data/audio/sounds")
+        for b in BORROWED { for f in b.1.split(" ") { assert "$f ${on_disk.contains(f)}" == "$f true" } }
+        for s in ["fire", "frost", "light", "grave", "water"] { assert there.contains("breath-$s") }
+        for s in ["chains", "squad-lost", "build-up", "hex", "timer-low", "tree-falls", "step-water"] { assert "$s ${there.contains(s)}" == "$s true" }
+        assert there.get("step-dragon")?.len() == 1
+        let book = test_book()?
+        for u in book.units {
+            for name in [hurt_sound(u), fall_sound(u), step_sound(u), hit_sound(u, 0), hit_sound(u, 9), if u.stats.far > 1 { shot_sound(u) } else { "" }, roar_sound(u)] {
+                assert name.is_empty() || "${u.id} $name ${there.contains(pitched(name).0)}" == "${u.id} $name true"
+            }
+        }
+        let ids = [u.id.clone() for u in book.units]
+        let lists: Vec<str> = [HORSED.clone(), GREAT_BLOWS.clone(), BLUNT_BLOWS.clone(), BITES.clone()]
+        for r in VOICED { lists.push(r.1.clone()) }
+        for r in PITCHES { lists.push(r.1.clone()) }
+        for r in WALKS { lists.push(r.1.clone()) }
+        for l in lists { for id in l.split(" ") { assert "$id ${ids.contains(id)}" == "$id true" } }
+    }
+}
+
+test "the music makes way for blows and not for marching, and what matters passes the limit" {
+    assert is_blow("blade-on-armour") && is_blow("great-hit") && !is_blow("step-armoured") && !is_blow("hurt-human")
+    assert urgent("squad-lost") && urgent("turn-ours") && !urgent("step-boots")
+}
+
+test "a name can carry a pitch" {
+    assert pitched("hurt-rat@75") == ("hurt-rat", 0.75) && pitched("hurt-rat") == ("hurt-rat", 1.0)
+}
+
+test "whoever throws or sings something of their own is a unit that strikes from afar" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let names = [s.0.clone() for s in SINGERS]
+        for s in SHOTS { for id in s.1.split(" ") { names.push(id.clone()) } }
+        for id in names { assert "$id ${[u.stats.far > 1 for u in book.units if u.id == id]}" == "$id [true]" }
+    }
+}

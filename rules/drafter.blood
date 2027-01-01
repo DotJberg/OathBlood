@@ -1,0 +1,133 @@
+namespace rules
+
+// Picks an army for a map as a sensible player would, from whatever they own. The numbers come from 300,000 matches
+// between random armies of fair price: what won more often than its points say, by kind, objective and players.
+// They are hundredths of a logit for an army of nothing else: 100 turns an even match into 73 to 27.
+
+/// The kinds that matter for a map.
+const KINDS: u64 = 7
+fn Stats.kind(s: Stats) -> u64 {
+    if s.class == ENGINE { 6 } else if s.class == FLYER { 5 } else if s.class == MONSTER { 4 } else if s.gait == HOOF { 3 } else if s.far > 1 { 2 } else if s.class == 1 { 1 } else { 0 }
+}
+
+/// What one objective asks for. For each kind, on foot, heavy, shooters, riders, monsters, flyers and engines: on the
+/// usual map, and how much more for every ten tiles to the goal, every eighth of the map under water, and every fifth
+/// of it that blocks the view.
+struct Taste { one_sided: i32, kinds: [[i32; 4]; 7] }
+const SHRINES_TWO: Taste = Taste { one_sided: 90, kinds: [[46, -44, -89, -14], [-56, -115, -64, -26], [56, 30, -2, -42], [156, 139, 36, 9], [11, -20, -3, 55], [-32, 47, 116, -23], [-99, -57, -8, 36]] }
+const SHRINES_MORE: Taste = Taste { one_sided: 50, kinds: [[77, -34, -16, -5], [157, -46, 12, 29], [-60, 38, -16, -41], [-22, 48, 65, 8], [78, 10, -20, 3], [-64, 6, 46, -17], [-58, 3, -70, -13]] }
+const ROUT_TWO: Taste = Taste { one_sided: 50, kinds: [[0, -43, -121, -46], [42, -62, -131, -23], [-12, 75, 51, -51], [58, -1, -71, 52], [67, 17, -26, -8], [65, 48, 101, -19], [98, 38, 184, 66]] }
+const ROUT_MORE: Taste = Taste { one_sided: 53, kinds: [[142, -32, -9, 52], [95, -26, 37, 62], [-23, 72, -16, -12], [4, 18, 60, -7], [14, 18, -5, 7], [120, 7, -3, -40], [11, 44, -61, -70]] }
+const BASE_TWO: Taste = Taste { one_sided: 50, kinds: [[87, -17, -20, -11], [77, -54, -1, 5], [-19, 10, 11, 27], [-7, 59, -18, -89], [-2, 7, 5, 121], [-141, 46, -9, -12], [105, -46, 26, -44]] }
+const BASE_MORE: Taste = Taste { one_sided: 50, kinds: [[254, 25, 0, -41], [191, 3, -14, -2], [-7, 64, -26, -15], [121, 128, -37, 24], [171, -77, 24, -3], [48, -16, -8, 30], [40, -53, 43, -19]] }
+const KEEP: Taste = Taste { one_sided: 67, kinds: [[-6, -46, 7, -8], [-44, -81, 16, -30], [203, 83, -13, -4], [29, 20, 11, -24], [235, -24, -2, -45], [139, 9, -4, -41], [543, -6, -35, 81]] }
+/// The usual map: tiles from home to the goal, then water and what blocks the view, in thousandths.
+const USUAL_WAY: i32 = 18
+const USUAL_WATER: i32 = 50
+const USUAL_COVER: i32 = 350
+
+/// What the points themselves are worth, all of them together.
+const ALL_POINTS: i32 = 400
+/// For having at least this many squads that can take a shrine or a base.
+const HOLDERS: u64 = 3
+const HOLDING: i32 = 25
+/// For an answer to flyers, one to armour, someone who strikes from afar, and a leader. They hardly show in the numbers.
+const ANSWER: i32 = 4
+/// Points a clockwork squad counts less than it costs in an army without a keeper to wind it up. Run down it loses only
+/// one tile a turn and about a tenth of its worth. This is far more, because an army of machines nobody winds looks wrong.
+const UNWOUND: i32 = 80
+
+/// Random armies it chooses the best of. More make it a better player, and its armies more alike.
+pub const LOOKED_AT: u64 = 40
+/// A normal computer player looks at fewer, and only at one or two factions.
+const GLANCED_AT: u64 = 4
+/// A hard one chooses among so many factions, so that its army has a face and some squads come twice.
+const HARD_FACTIONS: u64 = 3
+
+/// How much this map asks for each kind, and last what an army loses for having everything of one kind.
+fn wishes(board: Board, goal: Goal) -> Vec<i32> {
+    let two = board.starts.len() == 2
+    // Nobody has measured yet what the waves ask for. Holding a keep comes nearest.
+    let taste = match goal {
+        .Shrines => if two { SHRINES_TWO } else { SHRINES_MORE }
+        .Rout => if two { ROUT_TWO } else { ROUT_MORE }
+        .Base => if two { BASE_TWO } else { BASE_MORE }
+        .Siege | .Waves => KEEP
+    }
+    let homes = [z.base for z in board.starts]
+    let goals = if goal is .Shrines { [board.spot(t * FLOORS.to_u64()) for t in 0..board.tiles.len() if board.tiles[t].ground is .Shrine] } else { homes.clone() }
+    let (way, ways): (i32, i32) = (0, 0)
+    for home in homes {
+        for g in goals {
+            if g == home { continue }
+            way += home.steps_to(g)
+            ways += 1
+        }
+    }
+    let far = if ways == 0 { 0 } else { way * 10 / ways - USUAL_WAY * 10 }
+    let all = board.tiles.len().to_i32()
+    let water = [t for t in board.tiles if t.ground is .Water].len().to_i32() * 1000 / all - USUAL_WATER
+    let cover = [t for t in board.tiles if t.ground is .Forest | .Hill | .Wall | .Rocks | .Building | .Hedge | .Crops].len().to_i32() * 1000 / all - USUAL_COVER
+    let out = [t[0] + t[1] * far / 100 + t[2] * water / 125 + t[3] * cover / 200 for t in taste.kinds]
+    out.push(taste.one_sided)
+    out
+}
+
+/// How well an army suits these wishes, in thousandths of a logit.
+fn suits(book: Book, army: Vec<u64>, wishes: Vec<i32>, points: i32) -> i32 {
+    let spent: Vec<i32> = Vec.filled(KINDS, 0)
+    let holders: u64 = 0
+    let answers: Vec<bool> = [false, false, false, false]
+    let keeper = army.find_index({ u => book.units[u].stats.has(KEEPER) }) is .Some(_)
+    let lost: i32 = 0
+    for u in army {
+        let s = book.units[u].stats
+        spent[s.kind()] += s.cost
+        if s.holds() { holders += 1 }
+        if matchup(book.matchups, s.attack, FLYER) >= 100 { answers[0] = true }
+        if matchup(book.matchups, s.attack, 1) >= 100 || s.has(PIERCE) { answers[1] = true }
+        if s.far > 1 && s.class != ENGINE { answers[2] = true }
+        if s.has(LEADER) { answers[3] = true }
+        if s.has(CLOCKWORK) && !keeper { lost += UNWOUND }
+    }
+    let sum: i32 = (if holders >= HOLDERS { HOLDING * 10 } else { 0 }) - lost * ALL_POINTS * 10 / points
+    for a in answers { if a { sum += ANSWER * 10 } }
+    for k in 0..KINDS {
+        let share = spent[k] * 1000 / points
+        sum += share * (ALL_POINTS + wishes[k]) / 100 - share * share / 1000 * wishes[KINDS] / 100
+    }
+    sum
+}
+
+/// An army for this map and objective from so many copies of each unit, never better than the best of a few dozen that chance deals.
+pub fn pick_army(mut rng: std.rand.Rng, book: Book, copies: Vec<u64>, board: Board, goal: Goal, points: i32, tries: u64) -> Vec<u64> requires copies.len() == book.units.len() {
+    let wishes = wishes(board, goal)
+    let best = draft_from(mut rng, book, copies, points)
+    let most = suits(book, best, wishes, points)
+    for _ in 1..tries {
+        let army = draft_from(mut rng, book, copies, points)
+        let n = suits(book, army, wishes, points)
+        if n > most {
+            most = n
+            best = army
+        }
+    }
+    best
+}
+
+/// The army a computer player brings. An easy one, friend or foe, brings one of the factions a new player can start
+/// with, a normal one a sensible army of one or two factions, and a hard one the best it finds for the map in three.
+pub fn rival_army(mut rng: std.rand.Rng, book: Book, board: Board, goal: Goal, points: i32, level: Level) -> Vec<u64> {
+    let names = factions(book)
+    match level {
+        .Easy => draft(mut rng, book, .Some(names[rng.below(STARTING)].clone()), points)
+        .Normal => {
+            let (one, other) = (names[rng.below(names.len())].clone(), names[rng.below(names.len())].clone())
+            pick_army(mut rng, book, [if u.faction == one || u.faction == other { MOST_ALIKE } else { 0u64 } for u in book.units], board, goal, points, GLANCED_AT)
+        }
+        .Hard => {
+            rng.shuffle(mut names)
+            pick_army(mut rng, book, [if names.slice(0, HARD_FACTIONS).contains(u.faction) { MOST_ALIKE } else { 0u64 } for u in book.units], board, goal, points, LOOKED_AT)
+        }
+    }
+}

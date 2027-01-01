@@ -1,0 +1,409 @@
+namespace game
+
+// Cards: a small one for lists, and the large one with everything about a unit.
+
+const STATURE: [str; 4] = ["on foot", "mounted", "on wheels", "in the air"]
+
+/// Where faces are in most portraits, in percent of the height.
+const FACE_DOWN: i32 = 36
+
+/// Where a strip of a portrait begins that has the faces in its middle, as far as the portrait reaches.
+fn strip_from(tall: f32, strip: f32, face: i32) -> f32 { std.f32.clamp(tall * face.to_f32() / 100.0 - strip / 2.0, 0.0, std.f32.max(tall - strip, 0.0)) }
+
+test "a strip of a portrait has the faces in it, and all of it is picture" {
+    assert strip_from(576.0, 576.0, 90) == 0.0 && strip_from(576.0, 200.0, 5) == 0.0 && strip_from(576.0, 200.0, 95) == 376.0 && strip_from(576.0, 200.0, 50) == 188.0
+    provide { std.sys.Host } {
+        let (a, art) = (load()?, Art.new()?)
+        let known: Set<str> = Set.new()
+        for u in a.book.units {
+            known.insert(u.id.clone())
+            let face = art.faces.get_cloned(u.id) ?? return assert false
+            assert art.cards.contains("${u.id}.png") && face >= 10 && face <= 90
+        }
+        for id in art.faces.keys() { assert known.contains(id) }
+    }
+}
+
+/// The picture of a unit: its portrait, else its fighters as they stand on the board, else a flag.
+fn likeness(book: rules.Book, i: u64, at: Area, faded: bool, now: f32, mut art: Art) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    let people = people_of(book, i)
+    let t = art.portrait(book, i)
+    let waits = t is .None && art.has_portrait(book, i)
+    let drawn = t is .Some(_) || waits || art.units.contains("${book.units[i].id}.png")
+    if !drawn { return flag(book, i, at, faded) }
+    let paints = Lettering.paints()
+    // Behind them hangs their people's colour, with their mark.
+    let (w, h) = (at.w.to_f32(), at.h.to_f32())
+    stamp(paints.wall, rect(700.0, 380.0, w * 1.6, h * 1.6), at, rgb(shade(wax_of(people), if faded { 0.8 } else { 1.5 })))
+    let size = std.num.min(at.w, at.h)
+    mark(people, Area { x: at.x + (at.w - size) / 2, y: at.y + (at.h - size) / 2, w: size, h: size }, glass(shade(wax_of(people), 1.3), 0.16))
+    let tone = if faded { rgb(0x787878) } else { WHITE }
+    if t is .Some(p) {
+        // Fills the area. What is too much goes above and below, never the faces.
+        let k = std.f32.min(p.width.to_f32() / w, p.height.to_f32() / h)
+        let down = strip_from(p.height.to_f32(), h * k, art.faces.get_cloned(book.units[i].id) ?? FACE_DOWN)
+        stamp(p, rect((p.width.to_f32() - w * k) / 2.0, down, w * k, h * k), at, tone)
+        return
+    }
+    // Its fighters are ten times as much to read, and would only stand there for a moment.
+    if waits { return }
+    art.want(book, [(i, 0)], false)
+    let .Some(l) = art.look(i, 0, false) else { return }
+    let c = art.looks[l].cells[0]
+    let place = place(at)
+    let zoom = place.height * 0.78 / std.num.max(c.h, 1).to_f32() / art.looks[l].grain
+    raylib.RL.BeginBlendMode(raylib.BLEND_ALPHA_PREMULTIPLY)
+    art.looks[l].draw((now * 6.0).to_u64() % 6, place.x + place.width / 2.0, place.y + place.height * 0.88, zoom, 1.0, tone)
+    raylib.RL.EndBlendMode()
+}
+
+/// A small card: picture, name and cost. Tells whether the mouse is over it, and whether it was clicked.
+fn tile_card(book: rules.Book, i: u64, at: Area, owned: bool, lit: bool, now: f32, mut art: Art) -> (bool, bool) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    let (over, hit) = touched(at)
+    card_face(book, i, at, owned, if lit { 1.0 } else if over { 0.7 } else { 0.0 }, now, mut art)
+    (over, hit)
+}
+
+/// The same only to look at. `gold` is how clear the frame is that a chosen card has.
+fn card_face(book: rules.Book, i: u64, at: Area, owned: bool, gold: f32, now: f32, mut art: Art) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    let u = book.units[i]
+    // A narrow card has room for a long name only in two lines.
+    let name = title(u.id)
+    let lines: Vec<str> = if at.w < 110 { wrap(name, at.w - 20, 16) } else { [name] }
+    let foot: i32 = if lines.len() > 1 { 46 } else { 30 }
+    likeness(book, i, Area { x: at.x + 5, y: at.y + 5, w: at.w - 10, h: at.h - foot - 7 }, !owned, now, mut art)
+    let strip = Area { x: at.x + 5, y: at.y + at.h - foot - 3, w: at.w - 10, h: foot - 2 }
+    cover(Lettering.paints().slate, strip, if owned { WHITE } else { rgb(0x9a9a9a) })
+    for n in 0..std.num.min(lines.len(), 2) { text(short(lines[n], strip.w - 10, 16), strip.x + 7, strip.y + 6 + n.to_i32() * 17, 16, if owned { PAPER } else { DIM }) }
+    // A bare number could be coins, so a card too narrow for the word goes without.
+    if at.w >= 110 {
+        let cost = "${u.stats.cost}"
+        let unit = width("points", 16)
+        let w = width(cost, 20) + unit + 21
+        fill(Area { x: at.x + at.w - w - 5, y: at.y + 5, w, h: 26 }, tint(INK, 190))
+        text(cost, at.x + at.w - w + 3, at.y + 8, 20, if owned { GOLD } else { DIM })
+        text("points", at.x + at.w - unit - 13, at.y + 11, 16, if owned { PAPER } else { DIM })
+    }
+    border(CARD_FRAME, at, 12, rgb(if owned { shade(wax_of(people_of(book, i)), 1.1) } else { 0x6e6a64 }))
+    if gold > 0.0 { border(GOLD_FRAME, at.inset(-3), 20, glass(0xffffff, gold)) }
+}
+
+/// The numbers on a card, in two rows of four: who is in the squad and what protects it, then what it does.
+/// Damage and health are the whole squad's; one soldier's come with the words.
+fn card_stats(u: rules.UnitType) -> Vec<Stat> {
+    let s = u.stats
+    let name = title(u.id)
+    // Damage, moves, range, sight, armour, health.
+    let b = unit_stats(s)
+    let shield = match s.guard {
+        rules.BLOCK => Stat { sign: I_SHIELD, value: "${s.shield}%", words: "Shield\nStops ${s.shield}% of the damage from arrows." }
+        rules.WARD => Stat { sign: I_WARD, value: "${s.shield}", words: "Ward\nSoaks up ${s.shield} damage, and is back after a round without a hit or poison." }
+        rules.SHELL => Stat { sign: I_SHELL, value: "${s.shield}", words: "Shell\nSoaks up ${s.shield} damage, once." }
+        rules.TIDE => Stat { sign: I_TIDE, value: "${s.shield}", words: "Tide\nSoaks up ${s.shield} damage, and is back beside water." }
+        _ => Stat { sign: I_SHIELD, value: "-", words: "Shield\nNone.", color: DIM }
+    }
+    [
+        Stat { sign: S_SOLDIERS, value: "${s.size}", words: if s.size == 1 { "Squad\n$name fights alone." } else { "Squad\n${s.size} $name in a squad." } }
+        Stat { sign: b[5].sign, value: "${b[5].value}", words: "${b[5].words}" }
+        Stat { sign: b[4].sign, value: "${b[4].value}", words: "${b[4].words}" }
+        shield
+        Stat { sign: b[0].sign, value: "${b[0].value}", words: "${b[0].words} Weapon: ${rules.ATTACKS[s.attack]}." }
+        Stat { sign: b[2].sign, value: "${b[2].value}", words: "${b[2].words}" }
+        Stat { sign: b[1].sign, value: "${b[1].value}", words: "${b[1].words}" }
+        Stat { sign: b[3].sign, value: "${b[3].value}", words: "${b[3].words}" }
+    ]
+}
+
+/// The same numbers to compare two units by, in the order of `card_stats`. Damage counts for the whole squad.
+fn card_values(s: rules.Stats) -> [i32; 8] { [s.size, s.hp, s.armour, s.shield, squad_damage(s), s.far, s.moves, s.sight] }
+
+/// Damage from one full squad's attack, before armour, cover or shields.
+fn squad_damage(s: rules.Stats) -> i32 { s.damage * s.blows * s.size }
+
+/// How much damage one attack can do, counting every living soldier and every blow.
+fn damage_words(s: rules.Stats) -> str {
+    let per_soldier = s.damage * s.blows
+    "Damage\n${if s.blows == 1 { "${s.damage}" } else { "${s.damage} x ${s.blows} = $per_soldier" }} from each soldier, ${squad_damage(s)} from the full squad."
+}
+
+test "card damage counts soldiers and all blows" {
+    let s = rules.Stats { cost: 0, size: 3, health: 19, hp: 57, armour: 0, guard: 0, shield: 0, class: 0, moves: 0, gait: 0, attack: 0, damage: 19, blows: 1, near: 1, far: 1, sight: 0, traits: 0, skill: 0 }
+    assert squad_damage(s) == 57
+    assert damage_words(s) == "Damage\n19 from each soldier, 57 from the full squad."
+    let many = rules.Stats { damage: 7, blows: 2, ..s }
+    assert squad_damage(many) == 42
+    assert damage_words(many) == "Damage\n7 x 2 = 14 from each soldier, 42 from the full squad."
+}
+
+/// What the unit can do, a name and a sentence for each.
+fn gifts_in_words(s: rules.Stats) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for g in gifts_of(s) { out.push(("${gift_name(g)}${if g >= rules.TRAITS.len() { " (skill)" } else { "" }}", if g >= rules.TRAITS.len() { title(s.skill_help()) } else { gift_help(g) })) }
+    out
+}
+
+/// The smallest army that may bring a unit, for those too heavy for the usual ones.
+fn army_for(cost: i32) -> str {
+    let n = SIZES.find_index({ n => rules.heaviest(n) >= cost }) ?? return ""
+    if SIZES[n] > 1000 { " Only for armies of ${SIZES[n]} points or more." } else { "" }
+}
+
+/// A faction's colour lifted so it reads clearly on dark slate.
+fn faction_tint(people: u64) -> u32 {
+    let c = rgb(wax_of(people))
+    let r = c.r.to_u32() + (255 - c.r.to_u32()) * 35 / 100
+    let g = c.g.to_u32() + (255 - c.g.to_u32()) * 35 / 100
+    let b = c.b.to_u32() + (255 - c.b.to_u32()) * 35 / 100
+    r << 16 | g << 8 | b
+}
+
+/// The keyword boxes below a unit's faction: its class, its role if different, and how it moves, each with its explanation.
+fn card_keywords(u: rules.UnitType) -> Vec<(str, str)> {
+    let s = u.stats
+    let class_help = match s.class {
+        0 => "Light\nGets full shelter from cover. Weak against blades and arrows."
+        1 => "Heavy\nFull cover counts as half. Strong against blades and arrows; weak against siege and magic."
+        rules.CAVALRY => "Cavalry\nOnly walls, rocks and houses give half cover. Spears hit hard."
+        rules.MONSTER => "Monster\nToo big for houses. Only walls, rocks and houses give half cover; spears and siege hit hard."
+        rules.FLYER => "Flyer\nGets no cover and can't take shrines, bases or keeps. Arrows hit hard; siege can't hit it."
+        _ => "Engine\nOnly walls, rocks and houses give half cover, and can't take shrines, bases or keeps."
+    }
+    let out: Vec<(str, str)> = [(title(rules.CLASSES[s.class]), class_help)]
+    if rules.CLASSES[s.class] != u.role {
+        let role_help = match u.role {
+            "infantry" => "Infantry\nFront-line fighters who hold ground and fight close up."
+            "spears" => "Spears\nPolearm fighters, strong against cavalry and charging foes."
+            "ranged" => "Ranged\nFights from afar, keeping behind the front line."
+            "cavalry" => "Cavalry\nFast strikers that flank and run down rear squads."
+            "siege" => "Siege\nMade to break walls, houses and bridges, or hit heavy targets."
+            _ => "Special\nA leader, healer, caster or specialist with a unique part in the army."
+        }
+        out.push((title(u.role), role_help))
+    }
+    let gait_help = match s.gait {
+        0 => if s.class == rules.MONSTER { "On foot\nWalks on foot. Slowed in marsh, and too big for houses." } else { "On foot\nWalks on foot. Can enter houses; slowed in marsh." }
+        1 => "Mounted\nRides on hooves. Can't enter houses or cross marsh."
+        2 => "On wheels\nRolls on wheels. Can't enter houses or cross marsh."
+        _ => "In the air\nFlies over walls, water, marsh and squads. Can't enter houses."
+    }
+    out.push((title(STATURE[s.gait]), gait_help))
+    out
+}
+
+struct CardLayout {
+    heads: Vec<(u64, Vec<str>, u32)>
+    good: Vec<str>
+    gifts: Vec<(u64, Vec<str>)>
+    saga: Vec<str>
+    tall: i32
+    sagas: i32
+    h: i32
+}
+
+/// Measures a large card so it is only as tall as its words need, up to `most` units high.
+fn card_layout(book: rules.Book, lore: Vec<str>, i: u64, wide: i32, most: i32) -> CardLayout needs { raylib.RL, Lettering } {
+    let u = book.units[i]
+    let s = u.stats
+    let w = wide - 36
+    let abilities = gifts_in_words(s)
+    let gifts = [(g.0.len(), wrap("${g.0}: ${g.1}.", w, 16)) for g in abilities]
+    let saga = if i < lore.len() { wrap(lore[i], w - 12, 16) } else { [] }
+    let (strong, weak) = (kinds(book, s, true), kinds(book, s, false))
+    let heads: Vec<(u64, Vec<str>, u32)> = []
+    if !strong.is_empty() { heads.push((7, wrap("Strong: $strong", w, 16), GOOD)) }
+    if !weak.is_empty() { heads.push((5, wrap("Weak: $weak", w, 16), BAD)) }
+    let good = wrap("${if s.holds() { "" } else { CANT_HOLD }}${army_for(s.cost)}${if s.most() == 1 { " ${most_text(s)}" } else { "" }}".trim(), w, 16)
+    let words: i32 = 0
+    for h in heads { words += h.1.len().to_i32() * 19 }
+    if !heads.is_empty() { words += 4 }
+    words += good.len().to_i32() * 19
+    if !good.is_empty() { words += 4 }
+    for g in gifts { words += g.1.len().to_i32() * 19 + 5 }
+    // Below portrait: 8 gap + 30 name + 24 faction + 32 keywords + 74 stats + words + bottom 12.
+    let body = 94 + 74 + words + 12
+    let sagas = if saga.is_empty() { 0 } else { saga.len().to_i32() * 19 + 18 }
+    let saga_block = if sagas == 0 { 0 } else { 6 + sagas }
+    // A card with much to tell leaves out the tale before it runs over.
+    if 12 + 90 + body + saga_block > most {
+        saga.clear()
+        sagas = 0
+        saga_block = 0
+    }
+    let tall = std.num.clamp(most - 12 - body - saga_block, 90, (wide - 24) * 4 / 5)
+    let h = std.num.min(most, 12 + tall + body + saga_block)
+    CardLayout { heads, good, gifts, saga, tall, sagas, h }
+}
+
+/// How tall a unit's card needs to be at width `wide`, at most `most`.
+fn card_height(book: rules.Book, lore: Vec<str>, i: u64, wide: i32, most: i32) -> i32 needs { raylib.RL, Lettering } { card_layout(book, lore, i, wide, most).h }
+
+/// The large card. With `beside`, numbers are green where this unit is better than that one and red where it is worse.
+fn full_card(book: rules.Book, lore: Vec<str>, i: u64, at: Area, copies: Option<u64>, beside: Option<u64>, now: f32, mut art: Art, mut dwell: Dwell) needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    let u = book.units[i]
+    let s = u.stats
+    let people = people_of(book, i)
+    let lay = card_layout(book, lore, i, at.w, at.h)
+    let card = Area { h: lay.h, ..at }
+    let x = card.x + 18
+    let w = card.w - 36
+    fill(Area { x: card.x + 8, y: card.y + 10, ..card }, tint(0x000000, 110))
+    cover(Lettering.paints().slate, card.inset(5), WHITE)
+    let top = Area { x: card.x + 12, y: card.y + 12, w: card.w - 24, h: lay.tall }
+    likeness(book, i, top, copies == .Some(0), now, mut art)
+    fill(Area { y: top.y + top.h - 2, h: 2, ..top }, tint(0x000000, 160))
+    let cost = "${s.cost}"
+    let unit = width("points", 16)
+    let cw = std.num.max(std.num.max(carved_width(cost, 28), unit) + 24, 66)
+    slab(WAX, Area { x: card.x + card.w - cw - 14, y: card.y + 14, w: cw, h: 54 })
+    carve_centred(cost, card.x + card.w - cw / 2 - 14, card.y + 19, 28, 0xfff1dc)
+    centred("points", card.x + card.w - cw / 2 - 14, card.y + 46, 16, 0xfff1dc)
+    if copies is .Some(n) {
+        let own = if n == 0 { "Not yet yours" } else if n == 1 { "1 owned" } else { "$n owned" }
+        let ow = width(own, 16) + 18
+        fill(Area { x: card.x + 14, y: card.y + 14, w: ow, h: 26 }, tint(INK, 200))
+        text(own, card.x + 23, card.y + 18, 16, if n == 0 { DIM } else { PAPER })
+    }
+    let y = top.y + lay.tall + 8
+    seal(people, Area { x: card.x + card.w - 76, y: y - 36, w: 64, h: 64 }, 0, WHITE)
+    let name = title(u.id)
+    carve(name, x, y, if carved_width(name, 28) > w - 60 { 22 } else { 28 }, PAPER)
+    carve(title(u.faction), x, y + 30, 20, faction_tint(people))
+    let (mx, my) = mouse()
+    let tip = ""
+    let tip_y = y + 54
+    // The two pieces of wax: what it costs, and whose it is.
+    for (n, wax, words) in [(9u64, Area { x: card.x + card.w - cw - 14, y: card.y + 14, w: cw, h: 54 }, "Cost\nThe points it takes up in an army."), (15, Area { x: card.x + card.w - 76, y: y - 36, w: 64, h: 64 }, "${title(u.faction)}\nThe faction it belongs to.")] {
+        if wax.has(mx, my) && dwell.rests((i * 16 + n).to_u32(), raylib.RL.GetTime()) { tip = words.clone() }
+    }
+    let kx = x
+    let ky = y + 54
+    let tags = card_keywords(u)
+    for k in 0..tags.len() {
+        let bw = width(tags[k].0, 16) + 18
+        let tag = Area { x: kx, y: ky, w: bw, h: 24 }
+        let over = tag.has(mx, my)
+        fill(tag, tint(0x0b0908, 130))
+        outline(tag, if over { 2 } else { 1 }, rgb(if over { 0xf0b64a } else { 0xa98b4e }))
+        text(tags[k].0, kx + 9, ky + 4, 16, 0xe8c57a)
+        if over && dwell.rests((i * 16 + 10 + k).to_u32(), raylib.RL.GetTime()) {
+            tip = tags[k].1.clone()
+            tip_y = ky
+        }
+        kx += bw + 6
+    }
+    y += 86
+    let mine = card_stats(u)
+    let (us, them) = (card_values(s), if beside is .Some(b) { card_values(book.units[b].stats) } else { card_values(s) })
+    let cell = w / 4
+    let stats_top = y
+    for n in 0..mine.len() {
+        let cx = x + (n % 4).to_i32() * cell
+        let cy = y + (n / 4).to_i32() * 34
+        let box = Area { x: cx, y: cy, w: cell - 4, h: 30 }
+        let over = box.has(mx, my)
+        fill(box, tint(0x0b0908, 110))
+        if over { outline(box, 2, rgb(0xf0b64a)) }
+        let f = Stat { sign: mine[n].sign, value: mine[n].value.clone(), words: "", color: if us[n] > them[n] { GOOD } else if us[n] < them[n] { BAD } else { mine[n].color } }
+        let _ = stat(f, cx + 6, cy + 3, cell - 4)
+        // The words come when the mouse has rested on a number for a moment.
+        if over && dwell.rests((i * 16 + n + 1).to_u32(), raylib.RL.GetTime()) {
+            tip = mine[n].words.clone()
+            tip_y = stats_top
+        }
+    }
+    y += 74
+    for h in lay.heads {
+        for n in 0..h.1.len() {
+            text(h.1[n], x, y, 16, PAPER)
+            if n == 0 { text(short_to(h.1[0], h.0), x, y, 16, h.2) }
+            y += 19
+        }
+    }
+    if !lay.heads.is_empty() { y += 4 }
+    for l in lay.good {
+        text(l, x, y, 16, DIM)
+        y += 19
+    }
+    if !lay.good.is_empty() { y += 4 }
+    for g in lay.gifts {
+        for n in 0..g.1.len() {
+            text(g.1[n], x, y, 16, PAPER)
+            // The name of the ability again, in gold.
+            if n == 0 { text(short_to(g.1[0], g.0 + 1), x, y, 16, GOLD) }
+            y += 19
+        }
+        y += 5
+    }
+    if !lay.saga.is_empty() {
+        let page = Area { x: card.x + 12, y: y + 6, w: card.w - 24, h: lay.sagas }
+        cover(Lettering.paints().vellum, page, WHITE)
+        let sy = page.y + 9
+        for l in lay.saga {
+            text(l, page.x + 12, sy, 16, SEPIA)
+            sy += 19
+        }
+    }
+    border(CARD_FRAME, card, 24, rgb(shade(wax_of(people), 1.1)))
+    if tip.is_empty() { return }
+    // The words stand beside the card, level with what is pointed at, so nothing on it is covered.
+    let lines: Vec<str> = []
+    let wide: i32 = 0
+    for part in tip.split("\n") { for l in move wrap(part, 300, 16) { lines.push(l) } }
+    for l in lines { wide = std.num.max(wide, width(l, 16)) }
+    let nw = wide + 28
+    let nh = lines.len().to_i32() * 19 + 18
+    let sheet = Lettering.sheet()
+    let right = card.x + card.w + 10
+    let fits = right + nw <= sheet.w
+    // Away from the middle of the screen, so that next to another card the words don't lie on it.
+    let nx = if card.x - nw - 10 >= 0 && !(fits && card.x + card.w / 2 > sheet.w / 2) { card.x - nw - 10 } else if fits { right } else { std.num.clamp(right, 10, sheet.w - nw - 10) }
+    let note = Area { x: nx, y: std.num.clamp(tip_y, 10, sheet.h - nh - 10), w: nw, h: nh }
+    iron_box(note, 1.0)
+    for n in 0..lines.len() { text(lines[n], note.x + 14, note.y + 9 + n.to_i32() * 19, 16, if n == 0 { PAPER } else { DIM }) }
+}
+
+/// The first bytes of a line, or all of it.
+fn short_to(s: str, n: u64) -> str { if s.len() <= n { s.clone() } else { "${s[..s.floor_char_boundary(n)]}" } }
+
+/// Two cards side by side. The arrows go through the others in the list, for the right card. True when done.
+fn App.compare(mut a: App, mut kit: Kit) -> bool needs { raylib.RL, raylib.Pixels, Lettering, Workshop } {
+    let (.Some(one), .Some(two)) = (a.pinned, a.shown) else { return true }
+    let room = Lettering.sheet()
+    // Darker than behind other dialogs: these cards lie on a page full of cards.
+    fill(Area { x: 0, y: 0, w: room.w + 1, h: room.h + 1 }, tint(0x0a0908, 214))
+    let most = std.num.min(room.h - 110, 780)
+    let w: i32 = 380
+    let h1 = card_height(a.book, a.lore, one, w, most)
+    let h2 = card_height(a.book, a.lore, two, w, most)
+    let h = std.num.max(h1, h2)
+    let y = (room.h - h - 58) / 2
+    let middle = room.w / 2
+    let copies = a.mine.copies(a.book)
+    full_card(a.book, a.lore, one, Area { x: middle - w - 14, y, w, h: h1 }, .Some(copies[one]), .Some(two), a.now, mut kit.art, mut a.dwell)
+    full_card(a.book, a.lore, two, Area { x: middle + 14, y, w, h: h2 }, .Some(copies[two]), .Some(one), a.now, mut kit.art, mut a.dwell)
+    let list = a.find.pick(a.book, copies)
+    let step: i32 = 0
+    // Each button stands under the card it is about.
+    let pager = middle + 14 + w / 2
+    let tag = width("Another unit", 20) + 32
+    if icon_button(Area { x: pager - tag / 2 - 68, y: y + h + 14, w: 52, h: 44 }, I_LEFT, "", false, true) || pressed(raylib.KEY_LEFT) { step = -1 }
+    if icon_button(Area { x: pager + tag / 2 + 16, y: y + h + 14, w: 52, h: 44 }, I_RIGHT, "", false, true) || pressed(raylib.KEY_RIGHT) { step = 1 }
+    backed("Another unit", pager, y + h + 26, 20, PAPER)
+    if step != 0 && !list.is_empty() {
+        let n = list.len().to_i32()
+        let at = (list.find_index({ i => i == two }) ?? 0).to_i32()
+        a.shown = .Some(list[((at + step + n) % n).to_u64()])
+    }
+    button(Area { x: middle - 14 - w / 2 - 90, y: y + h + 14, w: 180, h: 44 }, "Done", false, true)
+}
+
+test "a card shows the whole squad's health, and one soldier's in the words" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let u = book.units[book.find("footmen") ?? 0]
+        let all = card_stats(u)
+        assert all.len() == 8 && all[0].value == "${u.stats.size}" && all[1].value == "${u.stats.hp}" && u.stats.hp == u.stats.size * u.stats.health
+        assert all[0].words == "Squad\n${u.stats.size} Footmen in a squad." && all[1].words == "Health\n${u.stats.hp} health in total, ${u.stats.health} each."
+        assert card_values(u.stats)[1] == u.stats.hp && !kinds(book, u.stats, true).contains(" and ")
+    }
+}

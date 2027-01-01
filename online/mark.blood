@@ -1,0 +1,56 @@
+namespace online
+
+// Marks: a player points at a place on the map, and their team sees it for a moment. They are no orders, so they are
+// neither in the record nor in the diary, and a mark that is lost is no harm.
+
+@derive(Copy, Eq, std.Json)
+pub enum Sign { Attack, Defend, Careful, Look }
+
+/// Who points where.
+@derive(Copy, Eq, std.Json)
+pub struct Mark { pub player: u64, pub sign: Sign, pub x: i32, pub y: i32 }
+
+/// So long a mark is shown, so many of one player at once, and never faster than this.
+pub const MARK_TIME: u64 = 8 * SECOND
+pub const MOST_MARKS: u64 = 3
+const MARK_EVERY: u64 = SECOND / 2
+
+/// A guest whose screen stands still keeps no more than this.
+const MARKS_KEPT: u64 = 12
+
+/// The host points at something.
+pub fn Table.point(mut t: Table, sign: Sign, x: i32, y: i32) { t.point_from(0, sign, x, y) }
+
+/// Takes a mark from someone at the table, unless they have pointed too much just now.
+fn Table.point_from(mut t: Table, seat: u64, sign: Sign, x: i32, y: i32) {
+    if !(t.phase is .Placing | .Playing) { return }
+    let now = t.now
+    let times = [at for at in t.seats[seat].pointed if now < at + MARK_TIME]
+    let hasty = !times.is_empty() && now < times[times.len() - 1] + MARK_EVERY
+    if times.len() < MOST_MARKS && !hasty {
+        times.push(now)
+        t.pointed.push(Mark { player: t.player_of[seat], sign, x, y })
+    }
+    t.seats[seat].pointed = times
+}
+
+/// Shows the new marks to the team of whoever made them, and to nobody else. Those who are out neither point nor see it.
+fn Table.pass_marks(mut t: Table, m: rules.Match) {
+    for mark in std.mem.take(mut t.pointed) {
+        if m.over || !m.board.has(mark.x, mark.y) || !m.players[mark.player].playing { continue }
+        for i in 0..t.seats.len() {
+            let q = m.players[t.player_of[i]]
+            if !q.playing || q.team != m.players[mark.player].team { continue }
+            if i == 0 { t.marks.push(mark) } else if !t.seats[i].fresh { t.tell(i, .Mark { mark }) }
+        }
+    }
+}
+
+/// Points at something, for the host to pass on.
+pub fn Guest.point(mut g: Guest, sign: Sign, x: i32, y: i32) { g.ask(.Mark { sign, x, y }) }
+
+/// Keeps a mark for the screen. The host may have made it up.
+fn Guest.see_mark(mut g: Guest, mark: Mark) {
+    let there = g.game is .Some(game) && game.board.has(mark.x, mark.y)
+    if g.started && there && mark.player < g.players && g.marks.len() < MARKS_KEPT { g.marks.push(mark) }
+}

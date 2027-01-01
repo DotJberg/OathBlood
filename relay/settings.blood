@@ -1,0 +1,131 @@
+namespace relay
+
+// What the server's owner chose. It is kept in `server.txt` beside the logs, in a folder that only the owner can
+// open, and each line of it can also be given as `--name value` for one start.
+
+/// Who can reach the server.
+@derive(Copy, Eq)
+enum Reach { Home, Open, Tunnel }
+
+const REACHES: [(str, Reach); 3] = [("home", .Home), ("open", .Open), ("tunnel", .Tunnel)]
+
+/// The shortest password an owner may choose. Strangers can try many of them on an open server.
+const SHORTEST: u64 = 12
+
+@derive(Eq)
+struct Settings {
+    password: str = ""
+    key: str = ""
+    reach: Reach = .Home
+    address: str = ""
+    port: u16 = online.GATE_PORT
+    /// Stop after so many minutes without anyone playing, or 0 to stay on.
+    idle_stop: u64 = 0
+}
+
+/// Takes over one setting. Says what is wrong with it, if something is.
+fn Settings.set(mut s: Settings, name: str, value: str) -> Option<str> {
+    match name {
+        "password" => {
+            if !value.is_empty() && (value.len() < SHORTEST || !online.readable(value)) { return .Some("The password needs at least $SHORTEST characters: plain letters, digits and signs, no spaces. Leave it empty to get a new one.") }
+            s.password = value.clone()
+        }
+        "key" => s.key = value.clone()
+        "reach" => {
+            let i = REACHES.find_index({ r => r.0 == value }) ?? return .Some("reach is home, open or tunnel, not \"$value\".")
+            s.reach = REACHES[i].1
+        }
+        "address" => {
+            if !value.is_empty() && (value.contains("/") || online.address_problem("$value/${"A".repeat(online.MARK)}") is .Some(_)) { return .Some("address is a name or a number like 203.0.113.5, not \"$value\".") }
+            s.address = value.clone()
+        }
+        "port" => {
+            let n = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+            if n == 0 || n > 65535 { return .Some("port is a number up to 65535, not \"$value\".") }
+            s.port = n.to_u16()
+        }
+        "idle-stop" => s.idle_stop = std.num.parse_u64(value) catch { std.Malformed { .. } | std.Overflow { .. } => return .Some("idle-stop is a number of minutes, or 0 to stay on, not \"$value\".") }
+        _ => return .Some("There is no setting called \"$name\".")
+    }
+    .None
+}
+
+/// Reads the file. Lines that start with # are for people.
+fn Settings.read(mut s: Settings, text: str) -> Option<str> {
+    for l in text.split("\n") {
+        let line = l.trim()
+        if line.is_empty() || line.starts_with("#") { continue }
+        let at = line.find(" ") ?? line.len()
+        if s.set(line[..at], line[at..].trim()) is .Some(why) { return .Some(why) }
+    }
+    .None
+}
+
+/// Reads what was typed behind the program's name.
+fn Settings.take(mut s: Settings, args: Vec<str>) -> Option<str> {
+    let i: u64 = 0
+    while i < args.len() {
+        let name = if args[i].starts_with("--") { "${args[i][2..]}" } else { "" }
+        // Everyone on this computer can see what programs were started with.
+        if name == "password" || name == "key" { return .Some("The $name belongs in the file with the settings, where nobody else can read it.") }
+        if name.is_empty() || i + 1 >= args.len() { return .Some("\"${args[i]}\" isn't a setting with a value. --help shows them all.") }
+        if s.set(name, args[i + 1]) is .Some(why) { return .Some(why) }
+        i += 2
+    }
+    .None
+}
+
+fn Settings.text(s: Settings) -> str {
+    let reach = REACHES[REACHES.find_index({ r => r.1 == s.reach }) ?? 0].0
+    "# The settings of your OathBlood server. Change them with any text editor, save the file, and start the server again.
+# This file holds secrets: don't send it to anyone. Friends only need the line that the server shows.
+
+# What your friends have to know. At least $SHORTEST plain letters, digits and signs, no spaces. Empty: the server makes
+# a new one.
+password ${s.password}
+
+# Who can reach the server:
+#   home     this computer and your home network
+#   open     everyone, once your router passes the port on to this computer
+#   tunnel   a tunnel on this computer that does the encrypting, such as Tailscale Funnel
+reach $reach
+
+# The address friends elsewhere use: a name, or a number like 203.0.113.5
+address ${s.address}
+
+port ${s.port}
+
+# Stop after so many minutes without anyone playing. 0: stay on.
+idle-stop ${s.idle_stop}
+
+# The server's own key. The line your friends have belongs to it, so leave it as it is.
+key ${s.key}
+"
+}
+
+pub struct Trouble { why: str }
+
+/// The settings in this folder. A password and a key are made if there are none, and kept.
+fn load(folder: str) -> Settings needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError, std.os.Errno, Trouble } {
+    if !std.sys.Fs.exists(folder)? {
+        let above = std.num.max(folder.rfind("/") ?? 0, folder.rfind("\\") ?? 0)
+        if above > 0 { std.sys.Fs.make_dir_all("${folder[..above]}")? }
+        std.sys.Fs.create_dir_mode(folder, 0o700)?
+    } else if !(std.os.target() is .Windows) && std.sys.Fs.stat("$folder/.")?.mode & 0o022 != 0 {
+        // Someone else could put their own password in here, or read this one.
+        fail Trouble { why: "Other people on this computer can write in $folder. Choose another folder, or run: chmod 700 '$folder'" }
+    }
+    let path = "$folder/$FILE"
+    let s = Settings {}
+    if std.sys.Fs.exists(path)? {
+        let text = std.sys.Fs.read_text(path) catch { std.Malformed { .. } => fail Trouble { why: "$path isn't a text file." }, e => fail e }
+        if s.read(text) is .Some(why) { fail Trouble { why: "$why Change it in $path" } }
+        if !s.password.is_empty() && !s.key.is_empty() { return s }
+    }
+    if s.password.is_empty() { s.password = online.new_password()? }
+    if s.key.is_empty() { s.key = online.new_key()? }
+    online.keep_secret(path, s.text())?
+    s
+}
+
+const FILE: str = "server.txt"

@@ -1,0 +1,1091 @@
+namespace online
+
+const FOUR: str = "name: four\npoints: 400\nstart: 0 0 2 2 0 0\nstart: 8 0 2 2 9 0\nstart: 0 2 2 2 0 3\nstart: 8 2 2 2 9 3\nmap:\n....w.....\n..f....f..\n....2.....\n....r....."
+
+/// A host, guests and maybe a relay on this computer, with a clock that only moves when told.
+struct World {
+    book: rules.Book
+    relay: Vec<Relay> = []
+    table: Table
+    guests: Vec<Guest> = []
+    /// The match, once it starts, and what each guest's screen shows.
+    m: Vec<rules.Match> = []
+    shown: Vec<rules.Match> = []
+    now: u64
+    /// Over real sockets, not in memory.
+    real: bool = false
+}
+
+bundle Outside = { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs }
+
+fn World.new(game: Game, logs: Option<str>) -> World needs { std.sys.Env, Outside } fails { std.sys.IoError, std.os.Errno, rules.BadData } {
+    let book = book()?
+    let now = std.sys.Clock.now()
+    let relay: Vec<Relay> = []
+    if logs is .Some(folder) { relay.push(Relay.open(0, folder, "", now)?) }
+    let where = if relay.is_empty() { "" } else { "localhost:${relay[0].port}" }
+    let table = Table.open(game.clone(), book, "Host", true, where)?
+    World { book, relay, table, now }
+}
+
+/// Everything real but the network, which only lives in memory: nobody there waits for a slow connection.
+layer InMemory = { std.sys.SystemFs, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.Random.Live, std.sim.SimNet }
+
+/// Whether a call of someone here hasn't got through yet.
+fn World.dialing(w: World) -> bool {
+    w.table.post.open && w.table.post.dialing || w.guests.find_index({ g => g.wire.open && g.wire.dialing }) is .Some(_)
+}
+
+/// Lets time pass, a second at a time so nobody goes silent.
+fn World.wait(mut w: World, seconds: u64) needs { Outside } {
+    for _ in 0..seconds {
+        w.now += SECOND
+        // A call through the relay and its answer take six hops.
+        for _ in 0..16u64 { w.look() }
+        // The clock is made up, so it mustn't run away from a real connection, which can take a quarter of a second.
+        for _ in 0..5000u64 {
+            if !w.real || !w.dialing() { break }
+            w.look()
+        }
+        if w.real { for _ in 0..24u64 { w.look() } }
+    }
+}
+
+/// Lets everyone do what they can, and gives real sockets a moment for it.
+fn World.look(mut w: World) needs { Outside } {
+    w.pump()
+    if w.real { std.sys.Clock.sleep(std.time.millis(1)) }
+}
+
+/// Waits until the host has its lobby on the relay again.
+fn World.until_hosted(mut w: World) needs { Outside } {
+    for _ in 0..60u64 {
+        if !w.table.code.is_empty() { return }
+        w.wait(1)
+    }
+    assert false
+}
+
+fn World.pump(mut w: World) needs { Outside } {
+    let orders = w.table.pump(w.book, w.now)
+    for o in orders { let _ = w.order(o.0, o.1) }
+    for m in w.m { w.table.catch_up(m) }
+    for r in mut w.relay { r.pump(w.now) }
+    for i in 0..w.guests.len() {
+        w.guests[i].pump(w.now)
+        while w.guests[i].next_view() is .Some(v) {
+            if i < w.shown.len() { w.shown[i].show(v) catch { rules.Illegal { why } => { dbg(why); assert false } } }
+        }
+    }
+    for r in mut w.relay { r.pump(w.now) }
+}
+
+fn World.order(mut w: World, player: u64, order: rules.Order) -> bool {
+    for m in mut w.m {
+        let done = w.table.obey(mut m, player, order)
+        m.events.clear()
+        return done
+    }
+    false
+}
+
+fn World.way(w: World) -> Way { if w.relay.is_empty() { near(w.table) } else { far(w.table) } }
+
+fn World.join(mut w: World, name: str) needs { Outside } fails { std.os.Errno } {
+    w.guests.push(Guest.join(w.way(), w.book, name, w.now)?)
+    w.wait(3)
+}
+
+/// Everyone brings two squads and places them.
+fn World.start(mut w: World) needs { Outside } fails { rules.Illegal } {
+    w.table.bring([0, 1])
+    for g in mut w.guests { g.bring([0, 1]) }
+    w.wait(2)
+    assert w.table.missing() == .None
+    let (m, _) = w.table.start(w.book, [[0, 1] for _ in w.table.chairs()])
+    w.m.push(m)
+    for _ in 0..5000u64 {
+        if w.guests.find_index({ g => !g.started }) is .None { break }
+        if w.real { std.sys.Clock.sleep(std.time.millis(1)) }
+        for g in mut w.guests { g.pump(w.now) }
+        for r in mut w.relay { r.pump(w.now) }
+        let _ = w.table.pump(w.book, w.now)
+    }
+    // Only a guest who knows the match may begin it. The game waits for that too.
+    for g in w.guests { assert g.started }
+    for g in w.guests { w.shown.push(g.begin(w.book)?) }
+    w.table.ready()
+    for g in mut w.guests { g.ready() }
+    w.wait(2)
+    assert w.table.phase == .Playing
+}
+
+/// The line of guest `i` breaks without a word, as when their computer goes off.
+fn World.cut(mut w: World, i: u64) needs { std.sys.Net } { w.guests[i].wire.close() }
+
+fn World.player(w: World, i: u64) -> u64 { w.guests[i].player }
+
+/// Lets the others end their goes until `player` can give orders.
+fn World.until_turn(mut w: World, player: u64) needs { Outside } {
+    for _ in 0..24u64 {
+        if w.m[0].may_order(player) { return }
+        w.pass(player)
+        w.wait(1)
+    }
+    assert false
+}
+
+/// Ends goes until a round begins that `player` opens, guests through their own line. So nobody has played yet.
+fn World.until_open(mut w: World, player: u64) needs { Outside } {
+    for _ in 0..24u64 {
+        let m = w.m[0].clone()
+        if m.turn == player && m.squads.all({ s => s.hp <= 0 || !s.done }) && m.chosen is .None { return }
+        w.end_turn()
+    }
+    assert false
+}
+
+/// Whoever has the go, if it isn't `player`, lets all their squads stay.
+fn World.pass(mut w: World, player: u64) {
+    if !w.m[0].over && w.m[0].turn != player { let _ = w.order(w.m[0].turn, .EndTurn) }
+}
+
+/// The player is done for the round, and so are the others: the next round begins.
+fn World.done(mut w: World, player: u64) needs { Outside } {
+    let round = w.m[0].round
+    w.until_turn(player)
+    let _ = w.order(player, .EndTurn)
+    for _ in 0..8u64 { if w.m[0].round == round { w.pass(player) } }
+    w.wait(1)
+}
+
+/// Drops whoever hosts and joins, without anyone leaving.
+fn World.close(mut w: World) needs { std.sys.Net } {
+    for g in mut w.guests { g.close() }
+    w.table.close()
+    for r in mut w.relay { r.close() }
+}
+
+/// Ann is cut off, closes her game, comes back both times, and wins when the host gives up.
+fn there_and_back(real: bool) needs { std.sys.Env, Outside } fails { std.sys.IoError, std.os.Errno, rules.BadData, rules.Illegal } {
+    for logs in [Option<str>.None, .Some("")] {
+        let w = World { real, ..World.new(small()?, logs)? }
+        w.wait(2)
+        w.join("Ann")?
+        w.start()?
+        let ann = w.player(0)
+        w.until_turn(ann)
+        w.guests[0].order(.EndTurn)
+        w.wait(1)
+        assert w.guests[0].witness.gave.len() == 1 && w.m[0].orders[w.m[0].orders.len() - 1] is .EndTurn
+
+        // Cut off with an order on the way. The others see it, and the match goes on.
+        w.until_turn(ann)
+        w.guests[0].order(.EndTurn)
+        w.cut(0)
+        w.wait(1)
+        assert w.guests[0].hope() is .Some(_) && w.guests[0].waiting()
+        assert w.table.away().len() == 1 && w.table.away()[0].player == ann && w.table.away()[0].left > 170_000
+        // Nobody else gets the seat. In a match a name gets nobody a seat, only its key does.
+        let thief = Guest.join(w.way(), w.book, "Ann", w.now)?
+        w.guests.push(move thief)
+        w.wait(3)
+        assert w.guests[1].ended == .Some(STARTED)
+        w.wait(8)
+        assert w.guests[0].hope() is .None && w.table.away().is_empty() && !w.guests[0].waiting()
+        w.until_turn(ann)
+        w.guests[0].order(.EndTurn)
+        w.wait(1)
+        assert w.shown[0].round == w.m[0].round && w.shown[0].turn == w.m[0].turn && w.guests[0].ended is .None
+
+        // The game was closed: all that is left is the ticket.
+        let ticket = w.guests[0].take_ticket() ?? ""
+        w.cut(0)
+        w.wait(1)
+        let _ = w.order(w.table.me(), .EndTurn)
+        let again = Guest.rejoin(ticket, w.now, w.now) ?? return
+        assert again.name == w.guests[0].name && again.rules == w.table.rules
+        w.guests[0] = move again
+        w.wait(8)
+        assert w.guests[0].started && w.guests[0].playing && w.guests[0].hope() is .None && w.guests[0].player == ann
+        w.until_turn(ann)
+        w.guests[0].order(.EndTurn)
+        w.wait(1)
+        assert w.guests[0].refusal is .None
+
+        // The host gives up: the guest wins, and what it saw matches the record.
+        let host = w.table.me()
+        w.table.seats[0].out = true
+        assert w.order(host, .Leave { player: host })
+        w.wait(1)
+        assert w.guests[0].record is .Some(_) && w.shown[0].over && w.shown[0].winner == .Some(w.m[0].players[ann].team)
+        assert w.guests[0].verdict(w.book) == .None
+        // A host who hides a view, or throws the guest out, doesn't get away with it.
+        let .Some(r) = w.guests[0].record else { return }
+        r.orders.push(.Leave { player: ann })
+        assert w.guests[0].witness.check(w.table.game, w.book, r) == .Some("the host threw you out")
+        r.orders.truncate(r.orders.len() - 2)
+        assert w.guests[0].witness.check(w.table.game, w.book, r) is .Some(_)
+        w.close()
+    }
+}
+
+test "a dropped guest comes back to their seat and the record still adds up" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } { there_and_back(false)? }
+}
+
+test "the same over real connections, however long they take" {
+    provide { std.sys.Host } { there_and_back(true)? }
+}
+
+test "a guest takes a move back, and the record still adds up" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        // A step that shows nothing new, or it couldn't be taken back. A few matches begin without one.
+        let found: Option<(World, u64, u64, rules.Spot)> = .None
+        for _ in 0..8 {
+            let w = World.new(small()?, .None)?
+            w.wait(2)
+            w.join("Ann")?
+            w.start()?
+            let ann = w.player(0)
+            w.until_turn(ann)
+            let step: Option<(u64, rules.Spot)> = .None
+            for i in 0..w.m[0].squads.len() {
+                let at = w.m[0].squads[i].at
+                for (x, y) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+                    let to = rules.Spot { x: at.x + x, y: at.y + y, floor: at.floor }
+                    let m = w.m[0].clone()
+                    let fine = try { m.follow_from(ann, .Act { squad: i, to, target: .None, way: 0 })?; true } catch { rules.Illegal { .. } => false }
+                    if fine && m.takes_back(ann) == .Some(i) { step = .Some((i, to)) }
+                }
+            }
+            if step is .Some((i, to)) { found = .Some((move w, ann, i, to)); break }
+            w.close()
+        }
+        let .Some((w, ann, i, to)) = found else { assert false; return }
+        w.guests[0].order(.Act { squad: i, to, target: .None, way: 0 })
+        w.wait(1)
+        assert w.shown[0].takes_back(ann) == .Some(i)
+        w.guests[0].order(.TakeBack)
+        w.wait(1)
+        assert w.guests[0].refusal is .None && !w.shown[0].squads[i].acted() && w.shown[0].takes_back(ann) is .None
+        assert !w.order(w.table.me(), .TakeBack) && !w.order(ann, .TakeBack)
+        let host = w.table.me()
+        w.table.seats[0].out = true
+        assert w.order(host, .Leave { player: host })
+        w.wait(1)
+        assert w.guests[0].verdict(w.book) == .None
+        w.close()
+    }
+}
+
+test "whoever gives up a duel gets the record at once, and in a larger match they wait for its end in the room" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .None)?
+        w.wait(2)
+        w.join("Ann")?
+        w.start()?
+        let ann = w.player(0)
+        w.until_turn(ann)
+        w.guests[0].order(.EndTurn)
+        w.wait(1)
+        w.guests[0].leave()
+        w.wait(1)
+        assert w.m[0].over && w.shown[0].over && w.shown[0].winner == .Some(w.m[0].players[w.table.me()].team)
+        assert w.guests[0].record is .Some(r) && r.orders == w.m[0].orders && w.guests[0].verdict(w.book) == .None
+        w.guests[0].witness.left = false
+        assert w.guests[0].verdict(w.book) == .Some("the host threw you out")
+        w.close()
+
+        let four = World.pairs(.None)?
+        four.guests[0].sit_out()
+        four.wait(1)
+        assert !four.m[0].over && four.guests[0].record is .None && four.guests[0].wire.open && four.guests[0].ended is .None
+        assert !four.guests[0].underway() && !four.guests[0].behind() && four.table.away().is_empty()
+        // Without an army, too, and twice in one breath is once.
+        let bob = four.player(1)
+        for s in mut four.m[0].squads { if s.owner == bob { s.hp = 0 } }
+        four.m[0].players[bob].playing = false
+        four.guests[1].sit_out()
+        four.wait(1)
+        assert !four.m[0].over && four.guests[1].wire.open && !four.guests[1].over()
+        // The host ends it. Both are back in their places without a code, and nobody who gave up is paid for that.
+        four.table.call_off()
+        four.wait(1)
+        assert four.guests[0].over() && four.guests[0].abandoned_pay() == 0 && four.guests[2].abandoned_pay() > 0
+        four.table.again()?
+        // Whoever takes long over the result keeps their place, also when the units are drawn for all.
+        four.table.set_same(true)
+        four.wait(30)
+        assert [c.reading for c in four.table.chairs()] == [false, true, true, true] && four.table.missing() == .Some("Ann is still at the results")
+        for g in mut four.guests {
+            assert g.invited_back()
+            g.again()
+        }
+        four.wait(1)
+        assert [c.name.clone() for c in four.table.chairs()] == ["Host", "Ann", "Bob", "Cid"]
+        assert four.table.game.draw is .Some(_)
+        four.table.set_same(false)
+        four.wait(1)
+        for g in four.guests { assert !g.aside && !g.started && !g.over() && !g.witness.left && g.ended is .None }
+        // Ann may also leave the room while the others play. Bob waits on when his line breaks, however long the match takes.
+        four.m.clear()
+        four.shown.clear()
+        four.start()?
+        for i in 0..2u64 { four.guests[i].sit_out() }
+        four.wait(1)
+        four.guests[0].leave()
+        four.guests[0].close()
+        four.cut(1)
+        four.wait(2)
+        four.wait(400)
+        assert !four.m[0].over && four.guests[1].hope() is .None && four.guests[1].ended is .None && four.guests[1].aside
+        four.table.call_off()
+        four.table.again()?
+        assert [c.name.clone() for c in four.table.chairs() if c.human] == ["Host", "Cid"]
+        four.wait(20)
+        assert four.guests[1].invited_back()
+        four.guests[1].again()
+        four.wait(1)
+        assert [c.name.clone() for c in four.table.chairs() if c.human] == ["Host", "Bob", "Cid"] && !four.guests[1].aside && !four.guests[1].started
+        // In his old place, and Ann's is kept for her from strangers while there is another. She comes with the invite alone.
+        assert four.table.chairs()[2].name == "Bob" && four.table.chairs()[1].free
+        four.join("Ann")?
+        assert [(c.name.clone(), c.team) for c in four.table.chairs()] == [("Host", 0), ("Ann", 1), ("Bob", 0), ("Cid", 1)]
+        four.close()
+
+        // Two gave up and are gone. A stranger who comes first takes a place all the same, and the other one finds the
+        // side they had. What the host has given to the computer meanwhile isn't free any more.
+        let gone = World.pairs(.None)?
+        gone.table.swap_team(0)
+        for i in 0..2u64 {
+            gone.guests[i].leave()
+            gone.guests[i].close()
+        }
+        gone.wait(1)
+        gone.table.call_off()
+        gone.table.again()?
+        gone.wait(1)
+        gone.join("Bob")?
+        assert gone.table.chairs()[2].name == "Bob" && gone.table.chairs()[2].team == 0
+        gone.table.set_place(1, .Computer(.Easy))
+        gone.table.set_place(1, .Open)
+        gone.join("Dan")?
+        assert gone.table.chairs()[1].name == "Dan" && gone.table.chairs()[1].team == 1
+        gone.close()
+
+        // Whoever waits asks every few seconds. The log says once that they came to the door.
+        let shelf = std.r#test.TempDir.with_prefix("waits")?.keep()
+        let long = World.pairs(.Some(shelf.clone()))?
+        long.guests[0].sit_out()
+        long.wait(1)
+        long.cut(0)
+        long.wait(120)
+        long.table.leave()
+        long.wait(2)
+        long.close()
+        for f in files(shelf)? {
+            let log = std.sys.Fs.read_text("$shelf/$f")?
+            assert log.split("REFUSED someone at the door").len() == 2 && !log.contains("SERVER let in")
+        }
+
+        let folder = std.r#test.TempDir.with_prefix("logs")?.keep()
+        let twice = World.pairs(.Some(folder.clone()))?
+        twice.guests[0].ask(.Leave)
+        twice.guests[0].leave()
+        twice.wait(1)
+        assert !twice.m[0].over && [o for o in twice.m[0].orders if o is .Leave { .. }].len() == 1
+        assert twice.table.seats[1].took == 0
+        twice.close()
+    }
+}
+
+test "whoever loses the line just as the match starts still has their place in it" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        for logs in [Option<str>.None, .Some("")] {
+            let w = World.new(small()?, logs)?
+            w.wait(2)
+            w.join("Ann")?
+            w.table.bring([0, 1])
+            w.guests[0].bring([0, 1])
+            w.wait(2)
+            assert w.table.missing() == .None
+            // The word that it starts never reaches her.
+            w.cut(0)
+            let (m, _) = w.table.start(w.book, [[0, 1] for _ in w.table.chairs()])
+            w.m.push(m)
+            w.wait(8)
+            assert w.guests[0].ended is .None && w.guests[0].started && w.guests[0].hope() is .None && w.table.away().is_empty()
+            w.table.ready()
+            w.guests[0].ready()
+            w.wait(2)
+            assert w.table.phase == .Playing && w.guests[0].playing
+            let ann = w.player(0)
+            w.until_turn(ann)
+            w.guests[0].order(.EndTurn)
+            w.wait(1)
+            assert w.guests[0].witness.gave.len() == 1 && w.guests[0].refusal is .None
+            // Someone else with the invite gets no place in the match by asking the same way.
+            let thief = Guest.join(w.way(), w.book, "Ann", w.now)?
+            thief.key = "not the key"
+            w.guests.push(move thief)
+            w.wait(3)
+            assert w.guests[1].ended == .Some(STARTED) && w.guests[0].ended is .None
+            // What she saw from then on still matches the record.
+            let host = w.table.me()
+            w.table.seats[0].out = true
+            assert w.order(host, .Leave { player: host })
+            w.wait(1)
+            assert w.guests[0].record is .Some(_) && w.guests[0].verdict(w.book) == .None
+            w.close()
+        }
+    }
+}
+
+test "after three minutes a duel is lost, and the seat is gone" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .None)?
+        w.table.set_timer(0)
+        w.join("Ann")?
+        w.start()?
+        let ticket = w.guests[0].take_ticket() ?? ""
+        w.guests[0].close()
+        w.guests.clear()
+        w.wait(170)
+        assert !w.m[0].over && w.table.away().len() == 1
+        w.wait(15)
+        assert w.m[0].over && w.m[0].winner == .Some(w.m[0].players[w.table.me()].team) && w.table.away().is_empty()
+        assert w.m[0].orders[w.m[0].orders.len() - 1] is .Leave { .. }
+        let late = Guest.rejoin(ticket, w.now, w.now) ?? return
+        w.guests.push(move late)
+        w.wait(8)
+        assert (w.guests[0].ended ?? "").contains("too long") && !w.guests[0].won
+        assert Guest.rejoin("nonsense", w.now, w.now) is .None
+        w.close()
+    }
+}
+
+test "with four players one can leave and the others play on" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        for teams in [false, true] {
+            let game = Game { board: rules.parse_board("four", FOUR)?, goal: .Rout, points: 400, teams }
+            let w = World.new(game, .None)?
+            w.join("Ann")?
+            w.join("ann")?
+            w.join("Computer 1")?
+            let names = [c.name.clone() for c in w.table.chairs()]
+            assert names == ["Host", "Ann", "ann 2", "Guest"]
+            w.start()?
+            let ann = w.player(0)
+            // At once, because they chose to.
+            w.guests[0].leave()
+            w.guests[0].close()
+            w.wait(2)
+            assert !w.m[0].over && !w.m[0].players[ann].playing && w.m[0].army_left(ann) == 0
+            assert w.shown[1].players[ann].playing == false && !w.guests[1].won
+            for p in 0..4u64 { assert p == ann || w.m[0].players[p].playing }
+            // The one after them is cut off, and their turn comes round until the time is up.
+            let bob = w.player(1)
+            w.cut(1)
+            w.guests[1].ended = .Some("off")
+            w.wait(60)
+            assert w.guests[2].away().len() == 1 && w.guests[2].away()[0].player == bob && w.guests[2].away()[0].left < 125_000
+            w.wait(125)
+            assert w.m[0].players[bob].playing == false && w.guests[2].away().is_empty()
+            // In teams of two, seats 0 and 2 play against 1 and 3.
+            assert !w.m[0].over
+            w.until_turn(w.player(2))
+            w.guests[2].order(.EndTurn)
+            w.wait(1)
+            w.guests[2].leave()
+            w.wait(1)
+            assert w.m[0].over && w.m[0].winner == .Some(w.m[0].players[w.table.me()].team)
+            w.close()
+        }
+    }
+}
+
+test "whoever has no army left may go, and the others play on" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let folder = std.r#test.TempDir.with_prefix("logs")?.keep()
+        let w = World.new(Game { board: rules.parse_board("four", FOUR)?, goal: .Rout, points: 400 }, .Some(folder.clone()))?
+        w.wait(2)
+        w.join("Ann")?
+        w.join("Bob")?
+        w.join("Cid")?
+        w.start()?
+        let ann = w.player(0)
+        for s in mut w.m[0].squads { if s.owner == ann { s.hp = 0 } }
+        w.m[0].players[ann].playing = false
+        let before = w.m[0].orders.len()
+        w.guests[0].leave()
+        w.guests[0].close()
+        // A busy computer needs more than a moment.
+        for _ in 0..20u64 { if !w.table.seats[1].out { w.wait(1) } }
+        assert !w.m[0].over && w.m[0].orders.len() == before && w.table.away().is_empty()
+        w.table.leave()
+        // The game hangs up a frame later.
+        w.table.close()
+        w.table.relay = ""
+        let log = ""
+        for _ in 0..20u64 {
+            if log.contains("PAY ") { break }
+            w.wait(1)
+            for f in files(folder)? { log = std.sys.Fs.read_text("$folder/$f")? }
+        }
+        // A fifth of the coins for losing, for one round.
+        assert log.contains("OUT Ann left in round 1") && log.contains("Ann 14 (left)") && !log.contains("REFUSED Ann")
+        w.close()
+    }
+}
+
+test "the clock ends turns, for guests and host alike" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .None)?
+        assert w.table.game.timer == USUAL_TIMER
+        w.table.set_points(1500)
+        assert w.table.game.timer == USUAL_TIMER
+        w.table.set_timer(60)
+        w.join("Ann")?
+        w.start()?
+        let (ann, me) = (w.player(0), w.table.me())
+        w.until_open(ann)
+        let round = w.m[0].round
+        w.wait(1)
+        assert w.guests[0].deadline is .Some(end) && until(end, w.now) > 55_000 && until(end, w.now) <= 60_000 + SHOWN
+        // Nobody can end a go early in the name of the clock.
+        assert !w.order(ann, .TimeUp)
+        w.guests[0].order(.TimeUp)
+        w.wait(1)
+        assert w.guests[0].refusal is .Some(_) && w.m[0].turn == ann && w.m[0].round == round
+        // The clock ends her go, and then the host's.
+        w.wait(64)
+        assert w.m[0].turn == me && w.shown[0].turn == me && w.m[0].round == round
+        w.wait(66)
+        assert w.m[0].turn == ann
+        assert [o for o in w.m[0].orders if o is .TimeUp].len() == 2
+        w.until_turn(ann)
+        w.guests[0].order(.EndTurn)
+        w.wait(1)
+        assert !w.guests[0].witness.rushed
+        w.guests[0].leave()
+        w.wait(1)
+        // They left, and the record is right about that, too.
+        let r = w.table.record(w.m[0])
+        assert w.guests[0].witness.check(w.table.game, w.book, r) is .None
+        let quiet = w.table.game.clone()
+        quiet.timer = 0
+        assert w.guests[0].witness.check(quiet, w.book, r) == .Some("the host ended a turn without a clock")
+        w.guests[0].witness.rushed = true
+        assert w.guests[0].witness.check(w.table.game, w.book, r) == .Some("the host cut your turn short")
+        w.close()
+    }
+}
+
+test "placing squads takes no longer than a turn" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .None)?
+        w.join("Ann")?
+        w.table.bring([0])
+        w.guests[0].bring([0])
+        w.wait(1)
+        let (m, _) = w.table.start(w.book, [[], []])
+        w.m.push(m)
+        w.wait(115)
+        assert w.table.phase == .Placing && w.guests[0].deadline is .Some(_)
+        w.wait(8)
+        assert w.table.phase == .Playing && w.guests[0].playing
+        w.close()
+    }
+}
+
+test "when the host leaves for good the guests have won" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        for logs in [Option<str>.None, .Some("")] {
+            let w = World.new(small()?, logs)?
+            w.wait(2)
+            w.join("Ann")?
+            w.start()?
+            // Without a word: the guest keeps trying for three minutes.
+            let ticket = w.guests[0].take_ticket() ?? ""
+            w.table.close()
+            w.wait(100)
+            assert w.guests[0].ended is .None && w.guests[0].hope() is .Some(left) && left < 85_000
+            w.wait(85)
+            assert w.guests[0].ended is .Some(_) && w.guests[0].won
+            // If even the relay can't be reached, it may as well be the guest who is cut off.
+            if !w.relay.is_empty() {
+                let g = Guest.rejoin(ticket.replace(w.table.relay, "localhost:1"), w.now, w.now) ?? return
+                w.guests[0] = move g
+                w.wait(190)
+                assert w.guests[0].ended is .Some(_) && !w.guests[0].won
+            }
+            w.close()
+
+            let folder = std.r#test.TempDir.with_prefix("logs")?.keep()
+            let polite = World.new(small()?, if logs is .None { .None } else { .Some(folder.clone()) })?
+            polite.wait(2)
+            polite.join("Ann")?
+            polite.start()?
+            polite.table.leave()
+            // The game hangs up a frame later.
+            polite.table.close()
+            polite.table.relay = ""
+            polite.wait(1)
+            assert polite.guests[0].ended == .Some("The host has ended the match.") && polite.guests[0].won
+            for f in files(folder)? {
+                let log = std.sys.Fs.read_text("$folder/$f")?
+                assert log.contains("RESULT Host hosted and left") && log.contains("PAY Host 0 (left), Ann ")
+            }
+            assert files(folder)?.len() == polite.relay.len()
+            polite.close()
+
+            // Without a guest from the relay, it hears nothing about the match.
+            let private = World.new(small()?, if logs is .None { .None } else { .Some(folder.clone()) })?
+            private.wait(2)
+            private.table.open_at_home()?
+            private.guests.push(Guest.join(near(private.table), private.book, "Ann", private.now)?)
+            private.wait(3)
+            private.start()?
+            private.wait(1)
+            assert files(folder)?.len() == polite.relay.len()
+            private.close()
+        }
+    }
+}
+
+test "a host whose line or game broke goes on with the same match" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .Some(""))?
+        w.wait(2)
+        w.join("Ann")?
+        w.table.set_timer(60)
+        w.start()?
+        let ann = w.player(0)
+        let code = w.table.code.clone()
+        w.until_open(ann)
+        // Only the line to the relay breaks.
+        w.table.post.close()
+        w.wait(1)
+        assert w.table.code.is_empty() && w.table.away().len() == 1 && w.guests[0].hope() is .Some(_)
+        w.wait(20)
+        assert w.table.code == code && w.table.away().is_empty() && w.guests[0].hope() is .None
+        w.guests[0].order(.EndTurn)
+        w.wait(1)
+        assert !w.m[0].can_act(w.squad_of(ann)) && w.m[0].turn == w.table.me()
+
+        // The relay starts again and has forgotten everything.
+        let port = w.relay[0].port
+        w.relay[0].close()
+        w.relay.clear()
+        w.wait(3)
+        w.relay.push(Relay.open(port, "", "", w.now)?)
+        w.wait(25)
+        assert w.table.code == code && w.table.away().is_empty() && w.guests[0].hope() is .None
+
+        // The host's game is closed and opened again. All that is left is the file.
+        let (file, start) = w.table.take_unsaved()
+        assert start
+        let before = std.json.encode(w.m[0].view_for(0, w.table.game.board))
+        // What is closed gives no orders any more.
+        let then = w.m[0].clone()
+        w.table.close()
+        w.wait(30)
+        assert w.guests[0].hope() is .Some(_)
+        let (t, m) = Table.resume("$file{\"Act", w.book, w.table.relay, w.now)?
+        assert std.json.encode(m.view_for(0, t.game.board)) == before && m.orders == then.orders
+        // The room after the match keeps the time that the host chose.
+        assert t.timed && t.game.timer == 60
+        w.table = move t
+        w.m[0] = move m
+        w.until_hosted()
+        w.wait(20)
+        assert w.table.code == code && w.table.away().is_empty() && w.guests[0].hope() is .None && w.guests[0].ended is .None
+        w.until_turn(ann)
+        w.guests[0].order(.EndTurn)
+        w.wait(1)
+        w.table.seats[0].out = true
+        let host = w.table.me()
+        assert w.order(host, .Leave { player: host })
+        w.wait(1)
+        assert w.guests[0].verdict(w.book) == .None
+        for bad in ["", "nonsense", "${file}\"EndTurn\"\n{\"Leave\":{\"player\":0}}\n"] {
+            assert try { let (t, _) = Table.resume(bad, w.book, "", w.now)?; t.close(); false } catch { Unusable { .. } => true, std.sys.IoError { .. } => false }
+        }
+        w.close()
+
+        // A host who can't reach the relay for three minutes is the one who is gone.
+        let alone = World.new(small()?, .Some(""))?
+        alone.wait(2)
+        alone.join("Ann")?
+        alone.start()?
+        alone.relay[0].close()
+        alone.relay.clear()
+        alone.wait(190)
+        assert alone.table.cut is .Some(_) && !alone.m[0].over
+        alone.close()
+    }
+}
+
+test "nobody takes a lobby or a seat with a wrong key" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .Some(""))?
+        w.wait(2)
+        let code = w.table.code.clone()
+        w.join("Ann")?
+        w.start()?
+        let address = w.table.relay.clone()
+        let robber = Call.Back { code: code.clone(), key: "guess" }.wire(address, w.now)
+        let ghost = Call.Join { code, pass: pass_of(w.table.room_key) }.wire(address, w.now)
+        ghost.put(std.json.encode(Ask.Back { key: "" }))
+        for _ in 0..3u64 {
+            w.wait(1)
+            robber.pump(w.now)
+            ghost.pump(w.now)
+        }
+        assert (robber.next() ?? "").contains("someone else") && !robber.open
+        assert (ghost.next() ?? "").contains("ended while you were away") && w.guests[0].hope() is .None && w.table.away().is_empty()
+        w.close()
+    }
+}
+
+test "one computer player is just the computer, and more are counted by their places" {
+    assert computer_name([false, true, false], 1) == "Computer"
+    assert computer_name([false, true, false, true], 1) == "Computer 1" && computer_name([false, true, false, true], 3) == "Computer 2"
+}
+
+test "names are checked, and a place is open, a computer's or closed" {
+    for bad in ["", "Al", "a name that is too long", "tab\there", "Zoë", "  Ann", "A  nn", "...", "Computer 2", "YOU", "<b>x</b>"] { assert name_problem(bad) is .Some(_) }
+    for good in ["Ann", "Bob_2", "J. R. Tolkien", "x-X"] { assert name_problem(good) is .None }
+    assert seat_name("\u{1b}[31mred", ["Guest"]) == "Guest 2" && seat_name("Sixteen Letters!", []) == "Guest"
+    assert seat_name("Sixteen Letters", ["sixteen letters", "Sixteen Lette 2"]) == "Sixteen Letter 2"
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let four = Game { board: rules.parse_board("four", FOUR)?, points: 400 }
+        let t = Table.open(four, book()?, "Host", true, "")?
+        t.bring([0])
+        // Not alone, though.
+        assert t.missing() is .Some(_)
+        // A place is a computer's, closed, or open again.
+        t.set_place(1, .Computer(.Easy))
+        assert t.missing() is .None && t.chairs()[1].level == .Some(rules.Level.Easy)
+        t.set_place(3, .Closed)
+        assert t.chairs()[3].closed && !t.chairs()[3].free && t.chairs()[3].name == "Closed"
+        t.set_place(3, .Open)
+        assert t.chairs()[3].free
+        t.set_place(3, .Computer(.Hard))
+        t.set_place(2, .Closed)
+        t.set_place(0, .Closed)
+        assert t.missing() is .None && t.chairs()[1].name == "Computer (easy)" && t.chairs()[2].closed && t.chairs()[3].name == "Computer (hard)" && !t.chairs()[0].closed
+        // In teams the two computers are both on the other side, which is fine. All on one side isn't.
+        t.game.teams = true
+        assert t.missing() is .None
+        t.swap_team(0)
+        assert t.missing() == .Some("Someone has to be on the other team")
+        t.swap_team(0)
+        t.game.teams = false
+        // The match is played by the three who are there. Nobody takes the closed place.
+        let (m, names) = t.start(book()?, [[0] for _ in 0..4u64])
+        assert m.players.len() == 3 && names.len() == 3 && t.game.timer == 0 && t.chairs().len() == 3
+        for p in 0..3u64 { assert m.army_left(p) > 0 }
+        let levels = [t.levels()[t.player_of[i]] for i in 0..3u64]
+        assert levels == [rules.Level.Normal, .Easy, .Hard]
+        t.close()
+        // Alone against the computer, nobody can come in.
+        let solo = Table.open(small()?, book()?, "Host", false, "localhost:1")?
+        solo.bring([0])
+        assert solo.missing() is .None && !solo.online() && solo.game.timer == 0 && solo.take_unsaved().0.is_empty()
+        let _ = solo.pump(book()?, 1)
+        assert !solo.post.open
+        solo.close()
+    }
+}
+
+test "the host changes the map, the objective and the army size, and everyone keeps their place" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let four = Game { board: rules.parse_board("four", FOUR)?, points: 400 }
+        let w = World.new(four.clone(), .None)?
+        w.join("Ann")?
+        w.join("Bob")?
+        w.guests[0].bring([0, 1])
+        w.wait(1)
+        assert w.table.chairs()[1].ready
+        // A map for two has no room for three, and this map has no siege: said in words, and nothing changes.
+        assert w.table.set_game(Game { board: small()?.board, ..four.clone() }) == .Some("Room for 2, you are 3.")
+        assert w.table.set_game(Game { goal: .Siege, ..four.clone() }) is .Some(_)
+        assert w.table.chairs().len() == 4 && w.table.chairs()[1].ready && w.table.game.goal is .Shrines
+        // Another army size: Ann's army doesn't fit any more. She is told, isn't ready, and brings another.
+        assert w.table.set_game(Game { points: 300, ..four.clone() }) is .None
+        w.wait(1)
+        assert !w.table.chairs()[1].ready && w.guests[0].unfit && !w.guests[1].unfit && w.guests[0].ended is .None
+        assert w.guests[0].game is .Some(g) && g.points == 300
+        w.guests[0].bring([0])
+        w.wait(1)
+        assert w.table.chairs()[1].ready && !w.guests[0].unfit
+        // Bob leaves. Now the map for two fits, and Ann still has her place.
+        w.guests[1].leave()
+        w.wait(2)
+        w.table.set_place(3, .Computer(.Hard))
+        // Neither does a computer lose its place.
+        assert w.table.set_game(Game { board: small()?.board, points: 300, ..four.clone() }) == .Some("Room for 2, you are 3 with the computer.")
+        w.table.set_place(3, .Closed)
+        assert w.table.set_game(Game { board: small()?.board, points: 300, ..four.clone() }) is .None
+        w.wait(1)
+        assert w.table.chairs().len() == 2 && w.table.chairs()[1].name == "Ann" && w.guests[0].seat == 1 && w.guests[0].chairs.len() == 2 && w.guests[0].unfit
+        // Back on the map for four, the places that are new are open.
+        assert w.table.set_game(Game { points: 300, ..four.clone() }) is .None
+        w.wait(1)
+        assert w.table.chairs().len() == 4 && w.table.chairs()[1].name == "Ann" && w.table.chairs()[2].free && w.table.chairs()[3].free && w.guests[0].ended is .None
+        w.close()
+    }
+}
+
+test "a full map lets friends in up to four, and the room waits for a bigger map" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .None)?
+        w.join("Ann")?
+        w.table.squeeze_in(.Easy)
+        w.join("Bob")?
+        w.wait(1)
+        let chairs = w.table.chairs()
+        // The map stays, everybody has a seat, and all of them read the same.
+        assert chairs.len() == 4 && chairs[2].level is .Some(.Easy) && w.guests[1].seat == 3 && w.guests[1].chairs.len() == 4 && w.table.game.board.starts.len() == 2
+        assert w.table.missing() == .Some("This map has room for 2 and you are 4. Pick a bigger map to start.")
+        assert too_many(w.guests[1].chairs, 2) == .Some("Room for 2, you are 4 with the computer") && too_many(w.guests[1].chairs, 4) is .None
+        // Neither open nor closed places count.
+        assert too_many([Chair { free: true, human: false, ..chairs[1].clone() }, Chair { closed: true, human: false, ..chairs[1].clone() }, chairs[0].clone(), chairs[1].clone()], 2) is .None
+        // Another army size on the same map is no reason to refuse.
+        assert w.table.set_game(Game { points: 300, ..small()? }) is .None && w.table.chairs().len() == 4
+        // Four is the most.
+        w.join("Cid")?
+        assert w.guests[2].ended == .Some(FULL)
+        // Who goes takes the extra seat along, and the others move up.
+        w.guests[0].leave()
+        w.wait(2)
+        assert w.table.chairs().len() == 3 && w.guests[1].seat == 2 && w.table.chairs()[2].name == "Bob"
+        w.table.set_place(1, .Open)
+        w.wait(1)
+        assert w.table.chairs().len() == 2 && w.guests[1].seat == 1 && !((w.table.missing() ?? "").contains("bigger"))
+        // Two who sit on a map for two are always on different sides.
+        assert w.table.chairs()[0].team != w.table.chairs()[1].team
+        w.close()
+    }
+}
+
+test "a seat beyond the map goes only after the units are drawn again, and nobody sits beside their old self" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(Game { same: true, ..small()? }, .None)?
+        w.join("Ann")?
+        w.join("Bob")?
+        w.wait(2)
+        assert w.table.game.draw is .Some(_) && w.table.chairs().len() == 3
+        // Another Ann while the first is on the line: that is most likely herself, after a restart.
+        w.join("Ann")?
+        assert (w.guests[2].ended ?? "").contains("try again") && w.table.chairs().len() == 3
+        // Ann's line breaks for good. Bob moves up, and his check of the draw still holds.
+        let old = w.table.game.draw
+        w.cut(0)
+        w.guests[0].ended = .Some("off")
+        w.wait(GRACE / SECOND + 5)
+        assert w.guests[1].ended is .None && w.guests[1].seat == 1 && w.table.chairs().len() == 2 && w.table.game.draw is .Some(_) && w.table.game.draw != old
+        // Closed places in front of him go the same way when the map gets another size.
+        w.join("Cid")?
+        w.table.set_place(1, .Closed)
+        w.wait(2)
+        let _ = w.table.set_game(Game { points: 300, ..w.table.game.clone() })
+        w.table.set_place(1, .Open)
+        w.wait(3)
+        assert w.guests[w.guests.len() - 1].ended is .None && w.table.chairs().len() == 2
+        w.close()
+    }
+}
+
+test "the host closes a place somebody holds, and a name only gets back a place that is marked as lost" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(Game { board: rules.parse_board("four", FOUR)?, points: 400 }, .None)?
+        w.join("Ann")?
+        w.join("Bob")?
+        // Only closing moves a person.
+        w.table.set_place(1, .Open)
+        w.table.set_place(1, .Computer(.Easy))
+        w.wait(1)
+        assert w.table.chairs()[1].name == "Ann" && w.guests[0].ended is .None
+        w.table.set_place(1, .Closed)
+        w.wait(2)
+        assert w.guests[0].ended == .Some(PLACE_CLOSED) && w.table.chairs()[1].closed && !w.table.chairs()[1].human && w.guests[0].hope() is .None
+        // With the invite she comes into an open place, never into the closed one. Once all are closed she stays out.
+        w.join("Ann")?
+        assert w.guests[2].seat == 3 && w.guests[2].ended is .None
+        w.table.set_place(3, .Closed)
+        w.wait(2)
+        w.join("Ann")?
+        assert w.guests[2].ended == .Some(PLACE_CLOSED) && w.guests[3].ended == .Some(FULL)
+        // Someone who calls themselves Bob doesn't get the place of the Bob who is there.
+        w.table.set_place(1, .Open)
+        w.join("Bob")?
+        assert w.guests[4].seat == 1 && w.table.chairs()[1].name == "Bob 2" && w.guests[1].ended is .None && w.guests[1].seat == 2
+        // Bob's computer goes off. While his place is marked as lost, his name gets it back, with nothing of what was his.
+        w.guests[1].bring([0, 1])
+        w.wait(1)
+        let key = w.table.seats[2].key.clone()
+        w.cut(1)
+        w.guests[1].ended = .Some("off")
+        w.wait(2)
+        assert w.table.chairs()[2].away is .Some(_) && w.table.chairs()[2].name == "Bob"
+        w.join("Bob")?
+        assert w.guests[5].seat == 2 && w.table.chairs()[2].away is .None && w.table.chairs()[2].name == "Bob" && !w.table.chairs()[2].ready && w.table.seats[2].key != key && w.table.seats[2].army.is_empty()
+        // A place that nobody comes back to is open again after three minutes.
+        w.cut(4)
+        w.guests[4].ended = .Some("off")
+        w.wait(GRACE / SECOND - 2)
+        assert w.table.chairs()[1].away is .Some(_)
+        w.wait(4)
+        assert w.table.chairs()[1].free
+        w.close()
+    }
+}
+
+test "three play on a map for four, an objective that can't says why, and the empty place is back afterwards" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(Game { board: rules.parse_board("four", FOUR)?, goal: .Rout, points: 400 }, .None)?
+        w.join("Ann")?
+        w.join("Bob")?
+        w.table.set_place(3, .Closed)
+        w.table.bring([0, 1])
+        for g in mut w.guests { g.bring([0, 1]) }
+        w.wait(1)
+        assert w.table.missing() is .None
+        // A place closed in the very moment the match starts doesn't keep its holder.
+        let late = World.new(Game { board: rules.parse_board("four", FOUR)?, goal: .Rout, points: 400 }, .None)?
+        late.join("Ann")?
+        late.join("Bob")?
+        late.table.bring([0, 1])
+        for g in mut late.guests { g.bring([0, 1]) }
+        late.wait(1)
+        late.table.set_place(1, .Closed)
+        let (m, _) = late.table.start(late.book, [[0, 1] for _ in late.table.chairs()])
+        late.m.push(m)
+        late.wait(2)
+        assert late.table.names().len() == 2 && late.table.names().contains("Bob") && late.guests[0].ended == .Some(PLACE_CLOSED) && !late.guests[0].started && late.guests[1].started
+        late.close()
+        w.guests[1].build(true)
+        w.guests[1].bring([])
+        w.wait(1)
+        assert w.table.chairs()[2].building && w.guests[0].chairs[2].building && w.table.missing() == .Some("Bob is building an army")
+        w.guests[1].build(false)
+        w.wait(1)
+        assert !w.table.chairs()[2].building && w.table.missing() == .Some("Waiting for Bob to be ready")
+        w.guests[1].bring([0, 1])
+        w.wait(1)
+        // What needs two even sides says so.
+        w.table.game.teams = true
+        w.table.game.goal = .Base
+        assert w.table.missing() == .Some("Bases on this map is two against two: fill all four places, two on each team")
+        w.table.game.goal = .Siege
+        assert w.table.missing() == .Some("A siege needs as many attackers as defenders")
+        w.table.game.goal = .Rout
+        w.table.game.teams = false
+        w.start()?
+        assert w.m[0].players.len() == 3 && w.table.chairs().len() == 3 && w.guests[0].teams.len() == 3 && w.guests[1].names.len() == 3
+        for p in 0..3u64 { assert w.m[0].army_left(p) > 0 }
+        // Bob leaves, the host gives up, and what Ann saw matches the record of a match with three.
+        let host = w.table.me()
+        w.guests[1].leave()
+        w.wait(2)
+        assert !w.m[0].over
+        w.table.seats[0].out = true
+        assert w.order(host, .Leave { player: host })
+        w.wait(1)
+        assert w.m[0].over && w.guests[0].record is .Some(_) && w.guests[0].verdict(w.book) == .None
+        // Back in the room the map has its four places again: Ann and Bob in theirs, the closed one closed.
+        w.table.again()?
+        w.wait(1)
+        let chairs = w.table.chairs()
+        assert chairs.len() == 4 && chairs[1].name == "Ann" && chairs[2].name == "Bob" && chairs[3].closed && w.table.phase == .Gathering
+        w.close()
+    }
+}
+
+test "a relay that starts again in a match gets everyone back at the first call" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.duel(60)?
+        let port = w.relay[0].port
+        w.relay[0].close()
+        w.relay.clear()
+        w.wait(2)
+        assert w.guests[0].hope() is .Some(_)
+        // It counts its callers from one again. The host calls first, so Ann gets the number of the line she lost.
+        let number = w.table.seats[1].wire.who
+        w.relay.push(Relay.open(port, "", "", w.now)?)
+        w.guests[0].call_at = w.now + 60 * SECOND
+        w.until_hosted()
+        assert w.relay[0].next == number
+        w.guests[0].call_at = w.now
+        w.wait(3)
+        assert w.calm()
+        w.close()
+    }
+}
+
+/// Whether anybody listens on the first port for rooms.
+fn someone_listens() -> bool needs { std.sys.Env, std.sys.Net } fails { std.sys.IoError } {
+    let (fd, port) = listen_from(FIRST_PORT)?
+    std.sys.Net.close_quiet(std.os.from_raw(fd))
+    port != FIRST_PORT
+}
+
+test "with a server the room doesn't listen in the home network, also when the host comes back" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .Some(""))?
+        assert w.table.online() && !w.table.at_home() && !someone_listens()?
+        w.wait(2)
+        assert !w.table.unreached()
+        w.join("Ann")?
+        w.start()?
+        assert w.guests[0].ended is .None && w.table.has_guests() && !someone_listens()?
+        let (file, _) = w.table.take_unsaved()
+        // The host's game is closed and opened again. Ann's finds it through the server.
+        w.table.close()
+        assert !w.table.online()
+        let (t, m) = Table.resume(file, w.book, "localhost:${w.relay[0].port}", w.now)?
+        w.table = move t
+        w.m = [m]
+        assert w.table.online() && !w.table.at_home() && !someone_listens()?
+        w.wait(20)
+        assert w.table.away().is_empty() && w.guests[0].ended is .None && !w.guests[0].behind() && !someone_listens()?
+        w.close()
+    }
+}
+
+test "without a server the room listens at home, and a lost server changes nothing until the host says so" {
+    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+        let w = World.new(small()?, .None)?
+        assert w.table.online() && w.table.at_home() && !w.table.unreached() && someone_listens()?
+        w.table.close()
+        assert !someone_listens()?
+        // No server answers there.
+        w.table = Table.open(small()?, w.book, "Host", true, "localhost:9")?
+        assert !w.table.unreached()
+        w.wait(30)
+        assert w.table.unreached() && !w.table.at_home() && !someone_listens()?
+        w.table.open_at_home()?
+        w.table.open_at_home()?
+        assert w.table.at_home() && w.table.port == FIRST_PORT && someone_listens()?
+        // A friend at home gets in with the code, and back in after the host's game was closed.
+        w.join("Ann")?
+        w.start()?
+        let (file, _) = w.table.take_unsaved()
+        w.table.close()
+        let (t, m) = Table.resume(file, w.book, "localhost:9", w.now)?
+        w.table = move t
+        w.m = [m]
+        assert w.table.at_home() && w.table.port == FIRST_PORT
+        w.wait(20)
+        assert w.table.away().is_empty() && w.guests[0].ended is .None
+        w.close()
+        // A match alone never listens.
+        let solo = Table.open(small()?, w.book, "Host", false, "")?
+        solo.open_at_home()?
+        assert !solo.online() && !solo.at_home() && !someone_listens()?
+        solo.close()
+    }
+}

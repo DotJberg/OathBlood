@@ -1,0 +1,493 @@
+namespace game
+
+// How a squad's go ends: the one red button and what it means now, the small column beside it, and the question before
+// a whole round is skipped.
+
+/// What the red button does now. It always belongs to one squad.
+@derive(Copy, Eq, Show)
+enum Close {
+    /// It is not the player's go.
+    Wait
+    /// No squad is meant.
+    Nobody
+    /// This squad has done nothing yet and stays where it is. That is its go.
+    Stay(u64)
+    /// It walks to the tile that is marked.
+    Walk(u64)
+    /// Its go is open, and ends.
+    End(u64)
+}
+
+/// Seconds in which a second press of the red button counts for nothing: a double click must not go into the next squad's go.
+const TWICE: f32 = 0.35
+/// The same after the button has come to mean something else: the press was meant for what was there before.
+const MEANT: f32 = 1.0
+/// Seconds before the question about the round takes an answer.
+const ANSWERS_AFTER: f32 = 0.6
+/// How wide the column beside the red button is.
+const ASIDE_W: i32 = 168
+/// Units from the bottom that three of its buttons take, with a little air.
+const ASIDE_H: i32 = 144
+
+fn Battle.close(b: Battle) -> Close {
+    // While the view goes back to the player's squads their go hasn't begun.
+    if !b.my_turn() || b.homing { return .Wait }
+    let marked = b.to is .Some(_)
+    if b.m.chosen is .Some(j) { return if b.picked == .Some(j) && marked { .Walk(j) } else { .End(j) } }
+    let .Some(i) = b.picked else { return .Nobody }
+    let q = b.m.squads[i]
+    if q.owner != b.me || q.hp <= 0 || q.done { return .Nobody }
+    if marked { .Walk(i) } else { .Stay(i) }
+}
+
+/// The name of a squad's kind, as everything on the field calls it.
+fn Battle.called(b: Battle, book: rules.Book, i: u64) -> str { title(book.units[b.m.squads[i].kind].id) }
+
+/// Notices when the button comes to mean another squad or another deed.
+fn Battle.notice(mut b: Battle) {
+    let now = b.close()
+    if now != b.meant {
+        b.meant = now
+        b.meant_at = b.age
+    }
+}
+
+/// Whether the button says something new that its player can't have read yet. "Move there" is the player's own last click.
+fn Battle.too_new(b: Battle) -> bool { b.age - b.meant_at < MEANT && b.close() is .Stay(_) | .End(_) }
+
+/// The words on the red button, and the line under them.
+fn Battle.close_words(b: Battle, book: rules.Book) -> (str, str) {
+    match b.close() {
+        .Wait => (if b.my_turn() { "Your turn comes" } else { "Waiting for ${bare(b.names[b.m.turn])}" }, "")
+        .Nobody => ("Choose a squad", "Tab picks the next one")
+        .Stay(i) => ("Stay here", "${b.called(book, i)}: no move this round")
+        .Walk(i) => ("Move there", b.called(book, i))
+        .End(i) => ("End turn", if b.wish is .Some(_) { "as soon as it stands" } else { if b.rest.is_empty() && !b.undo && b.m.brims(b.me) { "you can still keep your oath" } else { "${b.called(book, i)} ${if !b.rest.is_empty() { b.rest.clone() } else if b.undo { "can take its move back" } else { "can do nothing more" }}" } })
+    }
+}
+
+/// The red button, Space and Enter: ends the open go, lets the picked squad stay, or sends it to the marked tile.
+fn Battle.end_turn(mut b: Battle, book: rules.Book, mut line: Line) {
+    // Those who click "Start the match" more than once don't mean this, and the button is in the same place. A double
+    // click on it must not go into the next turn either.
+    if b.stage.now - b.banner < if b.m.goes == 0 { 1.2 } else { 0.4 } || b.age - b.pressed < TWICE || b.too_new() { return }
+    // Its button is grey while a place for the oath is chosen, so the keys do nothing either.
+    if b.swearing || b.ending { return }
+    b.pressed = b.age
+    match b.close() {
+        .Wait => {}
+        .Nobody => b.deny(CHOOSE_FIRST, .None)
+        .End(i) => if b.stage.still() && !line.busy() { b.finish_go(book, mut line) } else { b.wish = .Some((b.m.goes, i)) }
+        .Stay(i) | .Walk(i) => if b.stage.still() && !line.busy() { b.act(book, mut line, i, .None) } else if b.onward is .Some(j) { b.wish = .Some((b.m.goes, j)) }
+    }
+}
+
+const CHOOSE_FIRST: str = "Choose a squad first"
+
+/// The player has done what these words asked for. They lie on the red button, which says something else by now.
+fn Battle.answered(b: Battle, why: str) -> bool { why == CHOOSE_FIRST && !(b.close() is .Nobody) }
+
+fn Battle.finish_go(mut b: Battle, book: rules.Book, mut line: Line) {
+    b.wish = .None
+    if b.m.chosen is .Some(_) { b.give(book, mut line, .EndTurn) }
+}
+
+/// The go was to end while its squad was still on the way. Now it stands. Whatever came between makes the wish void.
+fn Battle.grant(mut b: Battle, book: rules.Book, mut line: Line) {
+    let w = b.wish ?? return
+    if b.m.goes != w.0 || !b.my_turn() || b.swearing { return b.wish = .None }
+    if !b.stage.still() || line.busy() { return }
+    b.wish = .None
+    if b.m.chosen == .Some(w.1) { b.finish_go(book, mut line) }
+}
+
+/// Lets all squads that are left stay for this round, once the player has said so twice.
+fn Battle.skip_round(mut b: Battle, book: rules.Book, mut line: Line) {
+    if !b.can_skip() || b.swearing { return b.ending = false }
+    if !b.ending {
+        b.drop_choice()
+        b.ending = true
+        b.pressed = b.age
+    } else if b.age - b.pressed >= ANSWERS_AFTER {
+        b.ending = false
+        b.pressed = b.age
+        b.give(book, mut line, .EndTurn)
+    }
+}
+
+/// Only while no squad has its go open, or that one would be ended with the rest.
+fn Battle.can_skip(b: Battle) -> bool { b.my_turn() && b.m.chosen is .None && !b.left.is_empty() }
+
+/// The question before the round is skipped, in the middle, where the mouse is not. The squads it means are marked.
+fn Battle.ask_skip(mut b: Battle, book: rules.Book, mut line: Line) needs { raylib.RL, Lettering } {
+    if !b.ending { return }
+    if !b.can_skip() || b.telling || line.lost() is .Some(_) { return b.ending = false }
+    let room = Lettering.sheet()
+    let a = Area { x: room.w / 2 - 210, y: room.h * 2 / 5 - 80, w: 420, h: 160 }
+    b.back(a)
+    let n = b.left.len()
+    carve_centred("Skip the round?", room.w / 2, a.y + 16, 28, PAPER)
+    centred(if n == 1 { "1 squad stays where it is" } else { "$n squads stay where they are" }, room.w / 2, a.y + 54, 20, LABEL)
+    let open = b.age - b.pressed >= ANSWERS_AFTER
+    let yes = big_button(Area { x: a.x + 20, y: a.y + 92, w: 230, h: 50 }, "Skip the round", "", open, 0.0)
+    if button(Area { x: a.x + 262, y: a.y + 92, w: 138, h: 50 }, "Back [Esc]", false, true) { return b.ending = false }
+    if yes || open && room.awake && entered() { b.skip_round(book, mut line) }
+}
+
+/// The small column left of the red button: what happened, who can attack, and the round for all the rest.
+fn Battle.beside_end(mut b: Battle, book: rules.Book, x: i32, y: i32, mut line: Line) needs { raylib.RL, Lettering } {
+    let left = x - ASIDE_W - 14
+    let (mx, my) = mouse()
+    let low = y + 154
+    if b.can_skip() && b.left.len() > 1 {
+        let a = Area { x: left, y: low - 34, w: ASIDE_W, h: 34 }
+        b.claim(a)
+        if a.has(mx, my) {
+            b.leaving = true
+            b.tip = "Skip the round\nAll ${b.left.len()} squads that are left stay where they are."
+        }
+        if button(a, "Skip the round", b.ending, true) { b.skip_round(book, mut line) }
+        low -= 40
+        if !b.armed.is_empty() {
+            let n = b.armed.len()
+            let a = Area { x: left, y: low - 34, w: ASIDE_W, h: 34 }
+            b.claim(a)
+            if a.has(mx, my) {
+                b.hinting = true
+                b.tip = "${if n == 1 { "1 squad" } else { "$n squads" }} can attack an enemy now\nThey and their targets are marked in red. Click to pick ${if n == 1 { "it" } else { "one after the other" }}."
+            }
+            if icon_button(a, I_SWORDS, "$n can attack", false, true) {
+                let next = b.armed.find({ i => b.picked is .Some(p) && i > p }) ?? b.armed[0]
+                b.show_prey(book, next)
+            }
+            low -= 40
+        }
+    }
+    if b.can_recall() {
+        let a = Area { x: left, y: low - 34, w: ASIDE_W, h: 34 }
+        b.claim(a)
+        if a.has(mx, my) { b.tip = "What happened? [R]\nShows the others' last turns again, slowly." }
+        if button(a, "What happened?", false, true) { b.recall() }
+    }
+}
+
+/// Two squads each, crossroads, the first player to go.
+fn open_field(book: rules.Book) -> Battle needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, rules.BadData } {
+    let b = Battle.new(two_people(book)?, 0, ["Ada", "Ben"], mut std.rand.seeded(1))
+    b.placing = false
+    while !b.my_turn() { b.m.end_turn() }
+    b.m.events.clear()
+    let _ = b.show(book)
+    b.stage.skip(b.m, book, 0)
+    b.announce()
+    // Long after the banner and any press.
+    b.stage.now += 9.0
+    b.age = 9.0
+    b
+}
+
+test "the red button belongs to one squad, and says which" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = open_field(book)?
+        let line = Line {}
+        let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == 0]
+        assert b.close() is .Nobody && b.close_words(book).0 == "Choose a squad"
+        // With nobody picked it ends nothing.
+        b.end_turn(book, mut line)
+        assert b.my_turn() && !b.ending && b.denied is .Some(d) && d.0 == "Choose a squad first" && !b.answered(d.0)
+        b.age += 1.0
+        b.take_up(mine[0])
+        // Those words go once somebody is chosen, and others stay their time.
+        assert b.answered("Choose a squad first") && !b.answered("Already played")
+        assert b.close() == .Stay(mine[0]) && b.close_words(book).0 == "Stay here" && b.close_words(book).1.starts_with(b.called(book, mine[0]))
+        // A marked tile is not forgotten: the button goes there.
+        let near = b.m.board.spot(b.reach_cells(1)[0])
+        b.to = .Some(near)
+        assert b.close() == .Walk(mine[0]) && b.close_words(book).0 == "Move there"
+        b.end_turn(book, mut line)
+        assert b.m.squads[mine[0]].at == near && b.m.chosen == .Some(mine[0]) && b.close() == .End(mine[0])
+        // Another one is looked at: the button still means the open one, and names it.
+        b.stage.skip(b.m, book, 0)
+        b.take_up(mine[1])
+        assert b.close() == .End(mine[0]) && b.close_words(book).0 == "End turn" && b.close_words(book).1.starts_with(b.called(book, mine[0]))
+        // Too soon after the last press it counts for nothing.
+        b.end_turn(book, mut line)
+        assert b.m.chosen == .Some(mine[0])
+        b.age += 1.0
+        b.end_turn(book, mut line)
+        assert !b.my_turn() && b.close() is .Wait && b.m.squads[mine[0]].done && !b.m.squads[mine[1]].done
+    }
+}
+
+test "staying is a squad's go, and a press right after the button has changed its meaning comes too soon" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = open_field(book)?
+        let line = Line {}
+        let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == 0]
+        b.turn_to(book, mine[0])
+        b.notice()
+        b.end_turn(book, mut line)
+        assert b.my_turn() && b.too_new()
+        // The player's own mark on a tile is no surprise.
+        b.to = .Some(b.m.board.spot(b.reach_cells(1)[0]))
+        b.notice()
+        assert !b.too_new()
+        b.to = .None
+        b.notice()
+        b.age += MEANT + 0.1
+        b.notice()
+        b.end_turn(book, mut line)
+        assert !b.my_turn() && b.m.squads[mine[0]].done && !b.m.squads[mine[0]].has(rules.MOVED)
+    }
+}
+
+test "a go that is ended while its squad still walks ends when it stands" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = open_field(book)?
+        let line = Line {}
+        let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == 0]
+        b.take_up(mine[0])
+        b.to = .Some(b.m.board.spot(b.reach_cells(1)[0]))
+        b.act(book, mut line, mine[0], .None)
+        assert !b.stage.still() && b.my_turn()
+        b.end_turn(book, mut line)
+        b.grant(book, mut line)
+        assert b.wish is .Some(_) && b.my_turn()
+        b.stage.skip(b.m, book, 0)
+        b.grant(book, mut line)
+        assert b.wish is .None && !b.my_turn() && b.m.squads[mine[0]].done
+        // One that comes to nothing doesn't end a later go.
+        while !b.my_turn() { b.m.end_turn() }
+        b.wish = .Some((b.m.goes - 1, mine[0]))
+        b.grant(book, mut line)
+        assert b.wish is .None && b.my_turn()
+    }
+}
+
+test "the round is skipped only after an answer, which can't come at once" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = open_field(book)?
+        let line = Line {}
+        b.skip_round(book, mut line)
+        assert b.ending && b.my_turn()
+        b.skip_round(book, mut line)
+        assert b.ending && b.my_turn()
+        // Esc takes the question back, and so does picking a squad.
+        assert b.step_back() && !b.ending
+        b.skip_round(book, mut line)
+        b.take_up(b.left[0])
+        assert !b.ending
+        // Not while one squad has begun: only the red button ends that.
+        let i = b.left[0]
+        b.to = .Some(b.m.board.spot(b.reach_cells(1)[0]))
+        b.act(book, mut line, i, .None)
+        assert !b.can_skip()
+        b.skip_round(book, mut line)
+        assert !b.ending && b.my_turn()
+        let c = open_field(book)?
+        c.skip_round(book, mut line)
+        c.age += ANSWERS_AFTER + 0.1
+        c.skip_round(book, mut line)
+        assert !c.ending && !c.my_turn() && !c.m.squads.any({ q => q.owner == 0 && !q.done })
+    }
+}
+
+test "a blow of others takes the view along, and it comes back when the player's go does, unless they moved it" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        for moves in [false, true] {
+            let b = open_field(book)?
+            let line = Line {}
+            b.half = (3.0, 3.0)
+            b.x = 4.0
+            b.y = 4.0
+            b.glide = .None
+            // The player's own squad has gone, and an enemy hits it far out of the view.
+            b.give(book, mut line, .Act { squad: b.left[0], to: b.m.squads[b.left[0]].at, target: .None, way: 0 })
+            b.stage.skip(b.m, book, 0)
+            assert !b.my_turn()
+            b.stage.mover = .Some(1)
+            b.stage.busy = b.stage.now + 1.0
+            b.stage.scene = [0]
+            b.stage.fight = true
+            b.stage.focus = .Some((16.0, 9.0))
+            b.follow(0.1)
+            assert b.glide == .Some((16.0, 9.0)) && b.was_at == .Some((4.0, 4.0)) && b.calls.is_empty()
+            b.x = 16.0
+            b.y = 9.0
+            b.glide = .None
+            if moves { b.push(1.0, 0.0) }
+            while !b.my_turn() { b.m.end_turn() }
+            b.m.events.clear()
+            let _ = b.show(book)
+            b.stage.skip(b.m, book, 0)
+            b.announce()
+            assert b.was_at is .None && b.homing == !moves && (b.announced == .Some(b.m.goes)) == moves && b.close() is .Wait == !moves && b.glide == (if moves { Option<(f32, f32)>.None } else { .Some((4.0, 4.0)) })
+            // The next squad is picked only when the view is back, and no click falls on what passes under it.
+            assert b.hush > b.stage.now || moves
+            // The go begins when the view is there, and it doesn't go a second time.
+            b.glide = .None
+            b.follow(0.1)
+            b.announce()
+            assert b.announced == .Some(b.m.goes) && !b.homing && b.glide is .None && b.my_turn()
+        }
+        // The match is with the player already while the last go before theirs is shown. The view goes there all the same,
+        // and the blow their squad gives back doesn't make it theirs to keep.
+        let b = open_field(book)?
+        b.half = (3.0, 3.0)
+        b.x = 4.0
+        b.y = 4.0
+        b.glide = .None
+        assert b.my_turn()
+        for (mover, hurt) in [(1u64, 0u64), (0, 1)] {
+            b.stage.mover = .Some(mover)
+            b.stage.busy = b.stage.now + 1.0
+            b.stage.scene = [hurt]
+            b.stage.fight = true
+            b.stage.focus = .Some((16.0, 9.0))
+            b.follow(0.1)
+            assert b.glide == .Some((16.0, 9.0)) && b.was_at == .Some((4.0, 4.0)) && b.calls.is_empty()
+        }
+        // Near the top the words would cover it, so the view goes there too. Farther down it stays.
+        for (y, goes) in [(2.0f32, true), (4.0, false)] {
+            b.glide = .None
+            b.stage.focus = .Some((4.0, y))
+            b.follow(0.1)
+            assert b.glide is .Some(_) == goes
+        }
+        // Whoever plans something keeps their view, and gets a mark.
+        let b = open_field(book)?
+        b.half = (3.0, 3.0)
+        b.x = 4.0
+        b.y = 4.0
+        b.glide = .None
+        b.give(book, mut Line {}, .Act { squad: b.left[0], to: b.m.squads[b.left[0]].at, target: .None, way: 0 })
+        b.stage.skip(b.m, book, 0)
+        b.to = .Some(rules.Spot { x: 4, y: 4 })
+        b.stage.mover = .Some(1)
+        b.stage.busy = b.stage.now + 1.0
+        b.stage.scene = [0]
+        b.stage.fight = true
+        b.stage.focus = .Some((16.0, 9.0))
+        b.follow(0.1)
+        assert b.glide is .None && b.was_at is .None && b.calls.len() == 1
+    }
+}
+
+test "what the others did to a squad stands there for one go of the player's" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = open_field(book)?
+        let line = Line {}
+        let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == 0]
+        let foe = b.m.squads.find_index({ q => q.owner == 1 }) ?? 0
+        b.give(book, mut line, .Act { squad: mine[0], to: b.m.squads[mine[0]].at, target: .None, way: 0 })
+        assert !b.my_turn()
+        b.m.events.push(.Hit { by: foe, squad: mine[0], at: b.m.squads[mine[0]].at, damage: 7, soaked: 0, teams: 3 })
+        let _ = b.show(book)
+        assert b.wounds[mine[0]] == 7
+        while !b.my_turn() { b.m.end_turn() }
+        b.m.events.clear()
+        let _ = b.show(book)
+        assert b.wounds[mine[0]] == 7
+        // The other squad plays its go, and with that the number is old.
+        b.give(book, mut line, .Act { squad: mine[1], to: b.m.squads[mine[1]].at, target: .None, way: 0 })
+        assert b.wounds[mine[0]] == 0
+    }
+}
+
+test "every squad shows whether its go is over, and a button marks exactly the squads it speaks of" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = open_field(book)?
+        let line = Line {}
+        let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == 0]
+        assert b.to_go(mine[0]) && b.to_go(mine[1])
+        b.armed = [mine[1]]
+        b.take_up(mine[0])
+        assert b.corners_of(mine[0]) is .Some(_) && b.corners_of(mine[1]) is .None
+        b.hinting = true
+        assert b.corners_of(mine[0]) is .None && b.corners_of(mine[1]) == .Some((BAD, true))
+        b.hinting = false
+        b.leaving = true
+        assert b.corners_of(mine[0]) is .Some(_) && b.corners_of(mine[1]) is .Some(_)
+        b.leaving = false
+        b.give(book, mut line, .Act { squad: mine[0], to: b.m.squads[mine[0]].at, target: .None, way: 0 })
+        // Also while the others play.
+        assert !b.my_turn() && !b.to_go(mine[0]) && b.to_go(mine[1])
+    }
+}
+
+test "whoever can attack is shown together with an enemy they could hit" {
+    provide { std.sys.Host } {
+        let (book, m) = skirmish("................\n................", [("footmen", 0, ground_at(4, 1)), ("knights", 0, ground_at(9, 0)), ("footmen", 1, ground_at(13, 0))])?
+        let b = Battle { placing: false, ..Battle.new(m, 0, ["Ada", "Ben"], mut std.rand.seeded(1)) }
+        let i = b.m.squads.find_index({ q => q.at == ground_at(9, 0) }) ?? 9
+        b.armed = b.find_armed()
+        assert b.armed == [i]
+        // Under the mouse, picked, or counted by the button, it shows its target, which it must walk to. Who can't attack shows nothing.
+        let foe = b.m.squads.find_index({ q => q.owner == 1 }) ?? 9
+        let other = b.m.squads.find_index({ q => q.at == ground_at(4, 1) }) ?? 9
+        for (over, picked, hinting, shown) in [(Option<u64>.Some(i), Option<u64>.None, false, true), (.None, .Some(i), false, true), (.None, .None, true, true), (.None, .None, false, false), (.Some(other), .None, false, false)] {
+            b.picked = picked
+            b.hinting = hinting
+            b.look_for_prey(over)
+            assert b.quarry == (if shown { [(i, foe)] } else { Vec<(u64, u64)>.new() })
+        }
+        b.hinting = false
+        for (wide, both) in [(4.0f32, true), (2.0, false), (10.0, true)] {
+            b.half = (wide, 3.0)
+            b.glide = .None
+            b.x = 7.0
+            b.y = 1.0
+            b.show_prey(book, i)
+            let (x, _) = b.glide ?? (b.x, b.y)
+            assert b.picked == .Some(i) && (9.5 - x).abs() <= wide && ((13.5 - x).abs() <= wide) == both
+            // Nothing moves that is in the view already.
+            assert b.glide is .None == (wide == 10.0)
+        }
+    }
+}
+
+test "a loss is read for longer than a blow, and outlasts blows when there are too many" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = open_field(book)?
+        b.tells = [(Tell { line: "serpent", owner: .None, gone: true }, b.age)]
+        for n in 0..4 { b.tells.push((Tell { line: "blow $n", owner: .None, gone: false }, b.age)) }
+        b.keep_tells()
+        assert [t.0.line.clone() for t in b.tells] == ["serpent", "blow 2", "blow 3"]
+        b.age += TELL_TIME + 0.1
+        b.keep_tells()
+        assert [t.0.line.clone() for t in b.tells] == ["serpent"]
+        b.age += LOSS_TIME
+        b.keep_tells()
+        assert b.tells.is_empty()
+    }
+}
+
+test "the squad that was picked before the oath is picked again after it, unless the player picks another" {
+    provide { std.sys.Host } {
+        let book = test_book()?
+        let b = open_field(book)?
+        let mine = [i for i in 0..b.m.squads.len() if b.m.squads[i].owner == 0]
+        for other in [false, true] {
+            b.take_up(mine[0])
+            b.reach_for_bowl()
+            b.pick_again(false)
+            assert b.swearing && b.picked is .None
+            let _ = b.step_back()
+            if other { b.take_up(mine[1]) }
+            // A guest waits for the host's answer.
+            b.pick_again(true)
+            assert b.picked == (if other { .Some(mine[1]) } else { Option<u64>.None })
+            b.pick_again(false)
+            let n: u64 = if other { 1 } else { 0 }
+            assert b.picked == .Some(mine[n]) && b.swearer is .None
+        }
+    }
+}

@@ -1,0 +1,329 @@
+# One line per unit: its id, then what it is. Shown on cards, and what the pictures are drawn from.
+
+# ---- Humans: wool, leather, dented steel, painted shields. Farmers' faces. ----
+footmen: Village levies in padded coats and kettle hats, with round shields their grandparents painted.
+spearmen: Ash spears, oval shields and one simple order: stay in the line.
+archers: They practise on Sundays, by law. Yew bows, brown hoods, a sheaf of arrows stuck in the mud.
+knights: Full plate on heavy horses in cloth to the hooves. Expensive, and they will tell you so.
+catapult: Two beams, a rope and a bucket, with three crew who no longer hear very well.
+captain: A veteran in half plate with a plumed helmet, and two guards who have stopped asking questions.
+militia: Bakers, millers and a priest, with pitchforks, cleavers and a door used as a shield.
+shortbows: Poachers with a royal pardon. Light bows, soft shoes, always already leaving.
+greatblades: Two-handed swords as tall as their owners, swung by people paid double to stand in front.
+halberdiers: Town guards in steel caps. The hook pulls riders down, the axe does the rest.
+pavisiers: Crossbow teams who carry their own wall: a shield as tall as a man, on a prop.
+rangers: Green cloaks, bone whistles, no fire at night. They know every deer path in the kingdom.
+outriders: Young riders on fast ponies in quilted coats, with a sabre and a very good map.
+ballista: A crossbow the size of a cart. It shoots one bolt, and usually one is enough.
+surgeons: Bloody aprons, a saw, clean linen and strong spirits, some of it for the wounded.
+engineers: Mallets, stakes and rolled plans. They can build a wall while you argue about where.
+
+# ---- Wood elves: bark, leaf, horn and undyed linen. Lean, weathered, unhurried. ----
+blade-dancers: Two curved knives, bare feet and bells on the ankles, so you know what is coming.
+glade-spears: Long leaf-shaped spearheads and cloaks sewn from last autumn.
+longbows: Bows taller than the archers, cut from trees that agreed to it.
+stag-riders: Antlered stags with braided manes. The riders use no reins and give no orders, they ask.
+thornthrower: A bent living tree that flings barbed seed. Its crew water it before every battle.
+great-eagle: Wings as wide as a barn. It fights for the elves because it likes them, for now.
+leaf-wardens: Bark masks and short swords. Most trespassers never learn that they were followed.
+glade-runners: Barefoot archers who shoot, run and shoot again before the first arrow lands.
+night-archers: Blackened bows and ash on their faces. They only talk with their hands.
+thorn-guard: Armour of living briar, watered daily. Shaking hands with them is a mistake.
+wood-wolves: A grey pack that hunts beside the elves and takes its share first.
+unicorns: Nothing like the tapestries: scarred, heavy and bad-tempered, with a horn that closes wounds.
+seed-slinger: Throws ripe pods that burst into itching, choking spores.
+druids: Old elves in moss cloaks with living staffs. They remember this forest as a meadow.
+oakwalkers: Young trees that learned to walk and have not yet learned to forgive axes.
+old-oak: Nine hundred years old, with owls in it. It has moved twice, both times for a war.
+
+# ---- Orcs: hide, iron rings, boar tusks, red paint. Broad, grey-green, loud. ----
+raiders: Axes, war paint and the firm belief that armour is for people who expect to be hit.
+boar-pikes: Boar spears with crossbars, held by people who grew up with boars in the house.
+axe-throwers: Six axes in the belt. They get them back afterwards, that is half the fun.
+boar-riders: Tusked war boars in iron collars. Stopping was never part of the training.
+rock-lobber: A bent trunk with a sling on it. Aiming means shouting at the rock.
+troll: Moss-backed, twice the height of a door. Cut something off and it grows back angry.
+goblins: Small, many and armed with whatever the orcs threw away.
+wolf-riders: Goblins on lean wolves. The wolves chose them, nobody knows why.
+berserkers: No shirt, two axes, foam. They do not remember battles, only the food after.
+brutes: The biggest three of every village, with clubs that used to be gate posts.
+goblin-bows: Tiny bows, and arrows kept overnight in something dead.
+pitch-throwers: Clay pots of burning pitch on long slings. Eyebrows are rare in this unit.
+battering-ram: A trunk with an iron boar's head under a roof of wet hides, pushed at a run.
+war-drummers: Drums of troll hide, played with thigh bones. You feel them in your teeth first.
+bog-shaman: Two old orcs in frog skins who speak with the swamp, and the swamp answers.
+giant: He was told there would be cows. He carries half a tree and steps over most walls.
+chained-dragon: It burned four villages before they caught it. The orcs were so pleased that they gave it a fifth.
+
+# ---- Dwarves: riveted steel, brass, leather aprons, plaited beards on everyone who has one. ----
+axe-guard: Four bearded veterans in mail to the knee. They have not lost this spot of ground yet.
+gatewardens: Tower shields and short spears, made for corridors, just as good on a field.
+crossbows: Steel crossbows with a crank. Slow to load, and nothing survives being worth the bolt.
+ram-riders: Mountain rams with iron on the horns, ridden by people with low centres of gravity.
+bombard: A fat bronze barrel on two wheels, cast from the bells of a lost city.
+sappers: Leather caps, lamps and picks. If the ground hums, move.
+clansmen: Miners with their own hammers and helmets, out for the day.
+handgunners: Brass-bound barrels on forked rests. Loud, smoky and proud of both.
+hammerers: Two-handed hammers that were made for stone and do not notice armour.
+shieldbearers: Shields locked on all sides. From outside, a small iron house that hits back.
+long-pikes: Pikes three times as long as the dwarves, aimed from the second row.
+bear-riders: Two brown bears in plate, raised from cubs on porridge and beer.
+flame-cannon: A brass dragon's head on wheels with a pump behind it. Two dwarves pump, one laughs.
+rune-smiths: They write one word on a shield with a glowing chisel, and it holds.
+iron-golem: A furnace with arms. It takes a day to heat and a week to stop.
+thane: A lord in gilded plate with an axe named after a grandmother, and two shield guards.
+
+# ---- Water elves: pearl, reed, blue-green silk, polished shell plate. ----
+river-guard: Shields of layered shell that drip even in summer.
+tide-spears: They fight in the shallows on purpose, up to the waist, in step with the current.
+ice-bows: Arrows tipped with ice that never melts. The wound goes numb, then the leg.
+kelpie-riders: Water horses with weed in the mane. Only their riders ever get off again.
+spout-cannon: A silver throat on a wagon that throws a column of river at walls.
+tide-singers: Three voices in long blue coats. Soldiers near them forget to be tired.
+wave-dancers: Two short sabres and a style with no still moment in it.
+harpooners: Barbed spears on a line, made for sharks, handy for knights.
+pearl-knights: Three nobles in mother-of-pearl plate. It is stronger than it looks, and it looks strong.
+trident-guard: Palace guards with heavy tridents, trained to move a crowd without killing it.
+reed-archers: They breathe through a reed below the surface, and then suddenly they do not.
+heron-riders: Slender lancers on grey herons as tall as horses.
+frost-engine: A frozen spring in a cage of silver wheels, thrown one piece at a time.
+mist-weavers: Veiled folk with a bowl of lake water. The fog comes when they stir it.
+storm-caller: Two old sailors with a ship's bell. They ring it, and the sky answers.
+sea-drake: Finned, blue-black and longer than the river it came up. It swims through meadows as if they were waves.
+
+# ---- Mountain elves: white wool, goat horn, bronze, wind-burned faces. ----
+cliff-guard: Iron hooks on their boots and short bronze swords. They hold passes nobody else can reach.
+stone-spears: Spears tipped with sky-blue flint, passed down until the shaft wears out.
+high-archers: They learn to shoot across valleys, so a field feels close.
+goat-riders: Long-horned goats that can stand on a window ledge, and have.
+avalanche: A cradle of poles that lets go of half a hillside at once.
+horn-bearers: Horns two men long. One note, and friends come down paths that are not on any map.
+peak-runners: Messengers with hand axes who run uphill to warm up.
+wind-archers: Light bows and streamers on the wrist to read the wind.
+wind-blades: They jump from a height that should kill them and land with both swords out.
+summit-pikes: Long pikes and heavy sheepskin. Below them is snow, behind them is home.
+far-shots: Two archers, one bow on a stand, and a patience that worries their friends.
+griffon-riders: Eagle in front, lion behind, and a rider with a lance strapped in very tightly.
+sky-bolt: A bronze crossbow on a turntable, built to argue with dragons.
+snow-leopards: White cats that hunt with the elves and are never on a leash.
+wind-speakers: Bald monks with prayer flags. They ask the wind to push, politely.
+stone-giant: A cliff with a face. The elves carved the eyes, and one morning they were open.
+frost-dragon: White, slender and older than the passes. It lets one elf ride it, and only uphill of everybody else.
+
+# ---- Ryole: white coats, brass frames, clear blue light held in glass. Clean lines, tired eyes. ----
+wardblades: Long coats, straight blades and a pane of light in front of the chest.
+glyph-spears: The spear writes as it moves, and what it writes keeps arrows out.
+bolt-casters: Three gunners of the academy with brass gauntlets that spit white fire.
+blink-riders: Riders who are here, and then there, on horses that have learned not to mind.
+star-cannon: A glass barrel full of captured daylight on four thin legs with wheels.
+menders: Field doctors with a lamp instead of a knife. Its light knits skin.
+apprentices: First-year students with sparks in their hands, told to stay behind the line.
+lumen-archers: Bows with no string. They draw a line of light and let go.
+aether-guard: Three soldiers in thick brass frames that hum when they walk.
+phase-blades: Duellists with one foot in the next room. You block, and the sword is behind it.
+storm-mages: Three grey coats, a copper rod and a cold wind that follows them indoors.
+sky-skiff: A small open boat that never touches the water, with two gunners at the rail.
+prism-engine: It splits one lamp into a single line that goes through a wall and whoever leans on it.
+gate-mages: They fold the map so that two far places touch, and wave you through.
+ward-keepers: Three elders carrying a lantern the size of a barrel. Nothing gets in while it burns.
+rune-walker: Four brass legs, one blue eye and a professor inside, taking notes.
+
+# ---- Ryole's beasts: half human, half animal, with faint blue marks in fur, feather and hide. ----
+wolfkin: Grey-furred hunters who eat where they win, and get up stronger.
+stagkin: Tall and antlered, with spears of bone. Their wounds close while they look at you.
+ravenkin: Black feathers, glass beads and a croak that takes the strength out of steel.
+centaurs: Lancers from the waist up, warhorses from there down, insulted by the word cavalry.
+earthcallers: Mole-handed giants who ask the ground to stand up and fall over there.
+catkin: Two daggers and yellow eyes. The grass did not move, and now it is too late.
+hogkin: Bristled backs, tusks and iron-shod clubs. They go through things.
+harekin: Slings, long ears and longer legs. By the time you aim, they have moved.
+bearkin: Three of them fill a doorway. The first wound only wakes them up.
+badgerkin: Striped faces and digging claws. Low, wide and impossible to move.
+ramkin: Curled horns, cloven feet and long spears, sure-footed where goats turn back.
+owlkin: Round eyes that see a mouse at midnight, and a spell that finds it.
+hawkkin: Wings instead of arms and hooked blades on the feet. They fold up and drop.
+stonebacks: Two old tortoise-folk who carry a mortar on the shell and are in no hurry.
+foxkin: Lantern on a stick, smile on the face. The one you are chasing is not the one with the knife.
+bullkin: Two bulls on two legs with axes. The ground gives the warning.
+
+# ---- Tidefolk: people of the sea. Scales, shell, coral, driftwood, wet skin and lantern eyes. ----
+reef-guard: Coral grown into armour over many years, clicking as they walk.
+coral-spears: Red coral spears and a skin of water that runs over them like a shield.
+spitters: They keep sea snails in their cheeks. The dart is small, the poison is not.
+seahorse-riders: Riders on armoured seahorses as tall as ponies, as quick on wet grass as in the reef.
+geyser-shell: A giant whorled shell that breathes in the tide and shouts it out.
+conch-bearers: One blows, two guard. The whole coast knows the call for hold.
+shoalings: Knee-high fish-folk with bone knives, turning all at once like a shoal.
+pearl-slingers: Slings of eel skin, and pearls too ugly to sell.
+drowners: They rise with weed in their hair and pull. What you lose, they breathe.
+crab-knights: Three walking fortresses with one claw each that does not let go.
+urchin-guard: Black spines as long as an arm in every direction. Nobody stands close, friends included.
+lantern-witches: Deep-sea women with a light on the brow. Look at it and your armour feels like paper.
+ray-gliders: Two great rays that never learned the difference between sea and air.
+turtle-mortar: A sea turtle old enough to have barnacles on its barnacles, with a mortar on its back.
+eel-priests: Long robes, longer necks. A touch from them stops a heart, or starts it again.
+kraken-spawn: Only a young one, says the priest. Six arms on land, more below.
+
+# ---- Gnawers: slightly human. Stolen coats, tin lids, rope, candle stubs, clever hands. ----
+gutter-mob: Twelve rats, nine knives. They work it out.
+long-tails: Kitchen forks tied to broom handles, and somehow it is a proper pike wall.
+pebble-slingers: Slings made of stockings. The pebbles are free.
+dog-riders: Terriers with tiny saddles. The dogs think it is a game, the rats do not.
+stink-thrower: A soup cauldron on a cart. It was soup once.
+pipers: Tin whistles and a smoke pot. When the tune changes, a thousand feet change with it.
+sewer-guard: Pan-lid shields, sieve helmets and a discipline that shames the palace.
+cutpurses: Black coats and thin knives, fast up a leg and gone before the scream.
+plague-walkers: Bandaged and coughing. They mean well, mostly. Keep your distance, above all at the end.
+dart-blowers: Knitting needles, a reed and something green from under a bridge.
+barrel-gunners: Three rats, one long gun rolled up in a barrel, and one of them is the stand.
+cellar-beasts: The rats' own nightmare: bald, dog-sized and always hungry.
+scrap-rocket: A drainpipe full of stolen powder. It has a front, they are nearly sure.
+powder-runners: Small brave rats with big round bombs. Statues of them stand in every sewer.
+tunnelers: Spoons, helmets with candles, and a map of everything under your feet.
+rat-king: Not one rat. Do not ask how many. It agrees with itself on nothing but you.
+
+# ---- Saurians: marsh and sun. Scales, gold leaf, feathers, polished stone. ----
+scale-guard: Broad jaws and turtle-shell shields, cold and patient until noon.
+fang-spears: Spears tipped with the teeth of an ancestor, with the family's permission.
+sun-javelins: They stand quite still with a throwing arm raised, all day if need be.
+raptor-riders: Two-legged hunters with scales, teeth and a few vain feathers. The rider points, the rest is instinct.
+spitter-beast: A low wall of bone plates that throws up on command. It has a club at the other end, for critics.
+sun-priests: Gold discs on the chest. They catch the light, bend it and burn a field with it.
+swamp-runners: They run on the water. If they stop they sink, so they do not stop.
+blowpipes: Little bright frogs in a basket, and darts dipped by careful fingers.
+temple-blades: Stone-edged swords as broad as a door, kept for holy days and invasions.
+mudlurkers: Two eyes and a ripple. Crocodile people with hooked clubs, and all the time in the world.
+frill-guard: They open their collars, hiss in one voice, and brave men find other places to be.
+chameleons: The left eye looks at you, the right eye looks at your captain. You see a branch.
+wing-riders: Leather-winged gliders launched from temple steps, with a long lance in front.
+sun-mirror: A long-necked beast that carries a bronze dish. On a clear day it writes its name on a castle.
+three-horn: Three horns, a bone shield and a temper. The howdah on top was a later idea.
+thunder-jaw: They found one egg in the warm mud and decided, wrongly, to be kind to it.
+sun-serpent: The Saurians did not tame it. They built the temple where it was already sleeping.
+
+# ---- The Hive: shells, stings and numbers. Amber, black, moss green, wet light. ----
+drones: Hatched on Monday, marching on Tuesday. Nobody has met one from Wednesday.
+long-stingers: Slim wasps without wings who hold their sting in front like a pike.
+acid-ants: They bend double and spray. It goes through a shield, then through the arm.
+leapers: Green grasshoppers the size of ponies. One click, and they are on top of you.
+bombardiers: Beetles that mix two things in the belly that should never meet.
+brood-mother: Pale, huge and gentle with her own. She hums, and the wounded stand up.
+soldier-ants: Square heads, locked jaws, shoulder to shoulder, without one thought of their own.
+web-spinners: Not insects, they will tell you. They came for the food and stayed for the company.
+mantises: Three thin shapes that look like grass and pray like nothing you believe in.
+stag-beetles: Two black shells with antlers of horn. They fight by moving the battlefield.
+needle-wasps: A thin whine, then a thin pain, then a leg that will not listen.
+locusts: One is a snack. Twelve bodies here, and the sky behind them is not cloud.
+boulder-rollers: A ball of hard clay, higher than a man, with a beetle behind it and a hill in front.
+lamp-flies: Pretty lights over the marsh at dusk. Do not follow them, and do not swat them.
+antlions: The sand in front of you sinks a little, in a circle.
+centipede: It is still coming out of the hole. It has been coming out for some time.
+
+# ---- Undead: bone, burial cloth, green bronze and grave mould. Patient, polite, a little dusty. ----
+bone-soldiers: The army of a king nobody remembers, still in step. Rusted helmets, and no lips to complain with.
+shamblers: They got up as they were buried: Sunday clothes, one shoe, somebody's good umbrella.
+barrow-guard: Chiefs from the burial mounds, in green bronze and gold collars, with shields that went into the earth with them.
+ghouls: Long arms, pale backs, always hungry. They run on all fours and tidy up after battles.
+grave-pikes: Skeletons with pikes longer than their coffins were. Cavalry has never frightened them.
+bone-archers: Their eyes went first, and they shoot no worse for it. The arrows are ribs.
+corpse-lights: Blue flames over the marsh, each with a sad little face in it. Do not follow them.
+banshees: Three grey sisters in torn veils. Whoever hears them remembers something they would rather not.
+dead-riders: They fell in the first war of the pact, and their horses would not go home without them.
+barrow-hounds: The king's hunting dogs, down to the bones and still good dogs.
+skull-thrower: It throws what is at hand, and what is at hand laughs on the way.
+dirge-bell: A cracked church bell on a hearse. Nobody pulls the rope.
+gravediggers: Still alive, as far as anyone knows. Lanterns, spades, and a long list of names.
+corpse-cart: A plague cart full of spare arms, and two sextons with needle and thread.
+bone-colossus: A whole graveyard that decided to stand up together. It has nine skulls and they vote.
+grave-king: The king nobody remembers. He remembers everyone, and calls them by name.
+bone-dragon: It died of old age, twice. The wings are mostly holes now, and nobody has told it.
+
+# ---- Bloodsworn (id vampires): black velvet, silver, red silk lining, candle smoke. Beautiful manners, terrible teeth. ----
+blood-knights: Black plate fluted like a chapel, on horses that only eat meat. They bow before they charge.
+courtiers: Lace cuffs, rapiers and three hundred years of practice. The party followed them out.
+thralls: Villagers with scarves around their necks, very loyal and a little anaemic.
+coffin-bearers: Six feet of oak and brass handles between them and the arrows. Someone inside knocks for quiet.
+mist-walkers: Fog from the ankles down. They come in under the door.
+stake-bearers: They collected every stake that was ever meant for them, and sharpened both ends.
+night-hunters: Long coats and repeating crossbows. They shoot once and then simply follow the drops.
+blood-singers: An opera trio in mourning dress. The high note opens old wounds.
+cup-bearers: Pale pages with silver goblets. What is in them does everyone good.
+dire-wolves: Black, shaggy, the size of ponies. The countess calls all of them Sweetheart.
+night-organ: A church organ on a gun carriage, played with both feet. Windows break first.
+chandelier: A wrought iron tower of candles, wheeled to the front and tipped over with great care.
+bat-cloud: Nine hundred small bats who have agreed on a direction.
+gargoyles: Rain spouts with a grudge. By day they pretend, and nobody has dusted them in years.
+black-coach: Four black horses, no coachman, curtains drawn. It always arrives exactly when it should.
+countess: She founded the house and buried everyone who objected. Red gown, white gloves, no shadow.
+
+# ---- Giants: hill sheepskin, tree trunks, tarred rope, boulders. Slow talkers, moss in the beard. ----
+hill-giant: A shepherd as tall as a barn, in forty sheepskins, with a tree he has grown fond of.
+young-giants: Not yet grown, so only as high as the eaves. They have been told to be careful with the houses.
+cliff-giant: He stood still so long that swallows nest in his shoulder. Skin like slate.
+hill-sleeper: You have had a picnic on this one. Grass, two birches and a bad temper.
+pine-pikes: Two sisters with a whole pine each, bark on, roots to the front.
+rock-throwers: They keep the good round ones in an apron.
+one-eye: One eye, and nothing wrong with it. The bow was a ship's mast.
+storm-giant: Blue lips and hail in the beard. When she sneezes, the harvest is over.
+mammoth-riders: A mammoth is a pony, if you are the right size.
+giant-hounds: Sheepdogs for sheep the size of cows. They bring back what you throw, and whoever stood beside it.
+hill-slinger: A leather sling made from a sail, and half a chapel to put in it.
+gate-crasher: He carries the oak that used to be the gate, and knocks with it.
+two-heads: Left wants to talk, right wants to eat. They agree on hitting things.
+old-mother: She knits with ship's masts and has a bandage for everyone.
+horn-blower: His horn was a bell tower's roof. The mountains answer, and sometimes come.
+mountain-king: Crown of standing stones, beard to the belt. He only gets up for wars and weddings.
+
+# ---- Sporelings: caps, gills, threads and wet bark, spots of red, violet and cream. Soft voices, all of them cousins. ----
+sprouts: Knee-high, all born last Tuesday, already holding twigs.
+cap-guard: They take off the hat to fight and hold it in front of them. Red with white spots, and hard as oak.
+puffballs: Round, cheerful and full to the brim. Please do not poke them.
+bark-shelves: Bracket fungi who used to hold up a dead beech. Now they hold up the line.
+stalk-pikes: Thin, pale and very tall. They grew through the spears one wet night and kept them.
+inkcaps: They drip black. A blowpipe turns that from a bad habit into a career.
+glowcaps: Green lanterns of the deep wood. What they shine on grows, for better or worse.
+needle-caps: They spit pine needles and bob back under the leaves before you have turned around.
+snail-riders: Not fast, but nobody has ever asked them to hurry twice. The snail does not mind walls.
+toad-riders: A saddle, a bridle of roots and a toad with an opinion on where to land.
+spore-mortar: A giant puffball in a pot. Two of them aim, one jumps on it.
+log-roller: A hollow trunk full of rot and bad intentions, on four stone wheels.
+drifters: Little parasols on the wind. They came to see the world and settle on it.
+ring-elder: Three elders who only speak while standing in a circle. Everything they say takes root.
+spore-mother: She has not left her hollow in a century. The hollow came along.
+mould-hulk: An ox fell in the wood long ago. This is what the wood made of it.
+
+# ---- Cogs (id clockmakers): brass, blued steel, walnut and glass, oil under the nails. Precise, sleepless, spectacles. ----
+tin-soldiers: Painted coats, one size, one face. They march beautifully until they do not.
+pendulum-men: Two grandfather clocks with legs. The pendulum has an edge.
+tick-tocks: Alarm clocks on little feet, all set for the same time.
+lock-breakers: Locksmiths with crowbars and files. Every wall is a kind of lock.
+brass-pikes: The spring in the arm drives the pike two feet farther than you expected.
+pistoleers: Apprentices in leather aprons with a brace of wheel-lock pistols and no sense of danger.
+repeaters: A crossbow, a crank and a drum of forty bolts on three legs. It never blinks.
+burning-glass: A lighthouse lens on a cart. On clear days it can light a pipe at two hundred paces, or a general.
+windup-knights: Horse and rider are one piece, with one key between them.
+penny-farthings: Couriers on one high wheel and one small one, with a sabre and the spare keys.
+hour-hammer: A town clock's hammer that now strikes the hour on somebody else's roof.
+drill-mole: A brass mole with a corkscrew for a nose. The driver has not seen daylight since May.
+key-keepers: Each carries a key as long as an arm and wakes up twice a night to use it.
+cuckoo-flight: They come out, they strike, they go back in. On the hour.
+clock-tower: The tower of the guild hall, clock, stairs and all. It was easier than carrying the tools.
+guild-master: She built the first one from a mousetrap and a music box. It still follows her around.
+
+# ---- Avians: feathers, reed, bright beads and hollow bone. Quick eyes, louder than you think. ----
+cockerels: Red combs, brass spurs, and an argument with everyone since dawn.
+magpies: Black and white masks, clever fingers. Count your buttons afterwards.
+penguins: They stood in the snow for four months once, shoulder to shoulder, for fun.
+woodpeckers: Give them a gate and an afternoon. Steel caps, and headaches.
+crane-dancers: One leg up, spear low, perfectly still. Then not still at all.
+owl-archers: They do not turn the body, only the head. You never hear the string.
+wind-callers: Albatross priests who whistle. The wind owes them a favour.
+kingfishers: A blue flash, a splash, a dart in the neck.
+ostrich-riders: Small riders, long necks, no brakes.
+terror-birds: Taller than a man, with a beak like an axe. They never learned to fly and never needed to.
+egg-thrower: Nobody knows who laid them. They are hot, and they do not hatch into anything nice.
+nest-tower: A watchtower of woven reed on wheels, with somebody's aunt on every branch.
+hawk-lancers: They fold the wings, fall out of the sun and are home before you have fallen over.
+crow-mob: They remember every face, and they told the others.
+storks: They deliver. Usually it is somebody armed.
+great-roc: It carries off elephants where it comes from. Here it makes do.

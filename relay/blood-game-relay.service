@@ -1,0 +1,49 @@
+# Start it with `sudo systemctl start blood-game-relay`. It stops by itself after an hour without anyone
+# playing, and its public address on Tailscale only exists while it runs.
+#
+# The server is open to the internet, so it runs as a throwaway user that sees no files but its own settings and
+# logs and can only talk to this computer. The lines with a `+` run as root: only root may change what Tailscale
+# shows the world.
+[Unit]
+Description=Server of the game OathBlood
+After=tailscaled.service
+# If it can't start, it soon stops trying, because every try opens the public address for a moment.
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+[Service]
+# The password is in /var/lib/blood-game-relay/server.txt, which the server makes at its first start. docs/server.md
+# says how to read it.
+ExecStart=/usr/local/bin/blood-game-relay --reach tunnel --port 47400 --idle-stop 60
+ExecStartPost=+/usr/bin/tailscale funnel --bg --yes --tls-terminated-tcp=443 tcp://127.0.0.1:47400
+# `funnel ... off` leaves the port marked as public. Making it private first clears that too.
+ExecStopPost=+/usr/bin/tailscale serve --bg --yes --tls-terminated-tcp=443 tcp://127.0.0.1:47400
+ExecStopPost=+/usr/bin/tailscale serve --yes --tls-terminated-tcp=443 off
+Restart=on-failure
+RestartSec=5
+DynamicUser=yes
+# The settings and one log for each match, in /var/lib/blood-game-relay. Read the logs with relay/logs.
+StateDirectory=blood-game-relay
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+SystemCallFilter=@system-service
+SystemCallArchitectures=native
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=localhost
+MemoryMax=500M
+CPUQuota=50%
