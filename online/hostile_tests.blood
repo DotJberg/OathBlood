@@ -3,13 +3,13 @@ namespace online
 // What strangers, impatient guests and bad luck may not do to a match. The harness is in rejoin_tests.blood.
 
 /// Someone who speaks to the relay without playing.
-fn World.stranger(w: World, call: Call) -> Wire needs { std.sys.Net } { call.wire(w.table.relay, w.now) }
+fn World.stranger(w: World, call: Call) -> Wire needs { std.sys.Net, std.os.Libc } { call.wire(w.table.relay, w.now) }
 
 /// What someone tells the relay who has the invite to the host's room.
 fn World.invited(w: World) -> Call { .Join { code: w.table.code.clone(), pass: pass_of(w.table.room_key) } }
 
 /// Lets the relay and some callers talk for a moment, without time passing.
-fn World.chat(mut w: World, mut callers: Vec<Wire>) needs { Outside } {
+fn World.chat(mut w: World, mut callers: Vec<Wire>) needs { Outside, std.os.Libc } {
     for _ in 0..12u64 {
         for c in mut callers { c.pump(w.now) }
         w.relay[0].pump(w.now)
@@ -18,7 +18,7 @@ fn World.chat(mut w: World, mut callers: Vec<Wire>) needs { Outside } {
 }
 
 /// A match between the host and Ann through a relay.
-fn World.duel(timer: u64) -> World needs { std.sys.Env, Outside } fails { std.sys.IoError, std.os.Errno, rules.BadData, rules.Illegal } {
+fn World.duel(timer: u64) -> World needs { std.sys.Env, Outside, std.os.Libc } fails { std.sys.IoError, std.os.Errno, rules.BadData, rules.Illegal } {
     let w = World.new(small()?, .Some(""))?
     w.wait(2)
     w.table.set_timer(timer)
@@ -38,7 +38,7 @@ fn letters(n: u64) -> str {
 }
 
 test "a flood of small messages costs its sender the line and nobody else" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let theirs: Vec<Wire> = [w.stranger(.Host)]
         w.chat(mut theirs)
@@ -65,7 +65,7 @@ test "a flood of small messages costs its sender the line and nobody else" {
 }
 
 test "long messages and too many at once don't touch the host's line" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         for size in [LONGEST, MOST_BYTES / 4] {
             let theirs: Vec<Wire> = [w.stranger(w.invited())]
@@ -85,7 +85,7 @@ test "long messages and too many at once don't touch the host's line" {
 }
 
 test "a relay that stood still doesn't take waiting callers for silent" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(small()?, .Some(""))?
         let theirs: Vec<Wire> = [w.stranger(.Host), w.stranger(.Host)]
         w.chat(mut theirs)
@@ -102,7 +102,7 @@ test "a relay that stood still doesn't take waiting callers for silent" {
 }
 
 test "silent callers don't lock anyone out, neither of the relay nor of a lobby" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let port = w.relay[0].port
         let silent: Vec<Wire> = []
@@ -139,7 +139,7 @@ test "silent callers don't lock anyone out, neither of the relay nor of a lobby"
 }
 
 test "only the password opens a room, only its invite lets a guest in, and other versions are told apart" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         assert same("", "") && same("abc", "abc") && !same("abc", "abd") && !same("abc", "ab") && !same("abc", "abcd") && !same("abc", "")
         let now = std.sys.Clock.now()
         let w = World { relay: [Relay.open(0, "", "open sesame", now)?], ..World.new(small()?, .None)? }
@@ -206,7 +206,7 @@ test "only the password opens a room, only its invite lets a guest in, and other
 }
 
 test "a lobby's code can't be taken over later, and its host gets a new one" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(small()?, .Some(""))?
         w.wait(2)
         let old = w.table.code.clone()
@@ -227,7 +227,7 @@ test "a lobby's code can't be taken over later, and its host gets a new one" {
 }
 
 test "a room outlives its host's line and the relay's restart with the same invite, and closes when the host says so" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let folder = std.r#test.TempDir.with_prefix("room")?.keep()
         let w = World.new(small()?, .Some(folder.clone()))?
         w.wait(2)
@@ -297,7 +297,7 @@ test "a room outlives its host's line and the relay's restart with the same invi
 }
 
 test "after a match everybody is back in the room, and the next match is fair and has a log of its own" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let folder = std.r#test.TempDir.with_prefix("again")?.keep()
         let w = World.new(small()?, .Some(folder.clone()))?
         w.wait(2)
@@ -373,7 +373,7 @@ test "after a match everybody is back in the room, and the next match is fair an
 }
 
 test "a host can't go back to the room in the middle of a match, nor start over until the luck suits them" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(small()?, .Some(""))?
         w.wait(2)
         w.join("Ann")?
@@ -403,7 +403,7 @@ test "a host can't go back to the room in the middle of a match, nor start over 
 }
 
 test "an hour of thinking doesn't stop the relay" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(0)?
         // In bigger steps than `wait` takes: Windows needs a moment for each look, and there are four in a step.
         for _ in 0..60 * 60 / 5 + 1u64 {
@@ -418,7 +418,7 @@ test "an hour of thinking doesn't stop the relay" {
 }
 
 test "whoever was away too long isn't paid because the host is gone too" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let ticket = w.guests[0].take_ticket() ?? ""
         w.cut(0)
@@ -440,7 +440,7 @@ test "whoever was away too long isn't paid because the host is gone too" {
 }
 
 test "whoever was cut off when the match ended hears that it ended, and wins nothing" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(small()?, .Some(""))?
         w.wait(2)
         w.join("Ann")?
@@ -460,7 +460,7 @@ test "whoever was cut off when the match ended hears that it ended, and wins not
 }
 
 test "a clock that ran out is fair, and one the host pushed on isn't" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         for away in [false, true] {
             let w = World.duel(60)?
             let ann = w.player(0)
@@ -496,7 +496,7 @@ layer Guide.Nowhere: Guide {
 }
 
 test "calling a relay that doesn't answer doesn't hold up the game" {
-    provide { std.sys.Host, Guide.Nowhere } {
+    provide { std.os.Libc, std.sys.Host, Guide.Nowhere } {
         let up = Uplink.new()
         let now = std.sys.Clock.now()
         for _ in 0..3u64 {
@@ -511,7 +511,7 @@ test "calling a relay that doesn't answer doesn't hold up the game" {
 }
 
 test "a host can't send a lobby that crashes a guest" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(small()?, .None)?
         for (seat, timer, fine) in [(1u64, 60u64, true), (2, 60, false), (99, 60, false), (1, 1_000_000_000_000_000, false)] {
             let g = Guest.join(w.way(), w.book, "Ann", w.now)?
@@ -534,7 +534,7 @@ test "a host can't send a lobby that crashes a guest" {
 }
 
 test "a host can't name a turn that crashes a guest" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         for turn in [2u64, 40, 0x1_0000_0000, 0xffff_ffff_ffff_ffff] {
             let w = World.new(small()?, .None)?
             w.join("Ann")?
@@ -549,7 +549,7 @@ test "a host can't name a turn that crashes a guest" {
 }
 
 test "a guest who changes their army all the time doesn't drown the others" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(Game { board: rules.parse_board("four", FOUR)?, points: 400 }, .None)?
         w.join("Ann")?
         w.join("Bob")?
@@ -569,7 +569,7 @@ test "a guest who changes their army all the time doesn't drown the others" {
 }
 
 test "nobody in the room hears what another player's last points bought, until the match starts" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(Game { board: rules.parse_board("four", FOUR)?, goal: .Rout, points: 400 }, .None)?
         w.join("Ann")?
         w.join("Bob")?
@@ -602,7 +602,7 @@ test "nobody in the room hears what another player's last points bought, until t
 fn World.level(w: World, i: u64) -> bool { w.shown[i].round == w.m[0].round && w.shown[i].turn == w.m[0].turn && w.guests[i].ended is .None && w.guests[i].hope() is .None }
 
 /// Whoever has the go is done for the round: guests through their own line, so their record of it stays true.
-fn World.end_turn(mut w: World) needs { Outside } {
+fn World.end_turn(mut w: World) needs { Outside, std.os.Libc } {
     let p = w.m[0].turn
     if w.guests.find_index({ g => g.player == p }) is .Some(i) {
         if w.guests[i].hope() is .None && !w.guests[i].waiting() { w.guests[i].order(.EndTurn) }
@@ -613,7 +613,7 @@ fn World.end_turn(mut w: World) needs { Outside } {
 }
 
 test "drops while placing, two at once in a computer's turn, twice in a row, and right at the end" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let folder = std.r#test.TempDir.with_prefix("logs")?.keep()
         let w = World.new(Game { board: rules.parse_board("four", FOUR)?, goal: .Rout, points: 400 }, .Some(folder.clone()))?
         w.wait(2)
@@ -686,7 +686,7 @@ test "drops while placing, two at once in a computer's turn, twice in a row, and
 }
 
 /// Two against two: the host and Bob, Ann and Cid.
-fn World.pairs(logs: Option<str>) -> World needs { std.sys.Env, Outside } fails { std.sys.IoError, std.os.Errno, rules.BadData, rules.Illegal } {
+fn World.pairs(logs: Option<str>) -> World needs { std.sys.Env, Outside, std.os.Libc } fails { std.sys.IoError, std.os.Errno, rules.BadData, rules.Illegal } {
     let w = World.new(Game { board: rules.parse_board("four", FOUR)?, goal: .Rout, points: 400, teams: true }, logs)?
     w.wait(2)
     for name in ["Ann", "Bob", "Cid"] { w.join(name)? }
@@ -698,7 +698,7 @@ fn World.pairs(logs: Option<str>) -> World needs { std.sys.Env, Outside } fails 
 }
 
 test "a mark reaches living team mates and nobody else, and leaves no trace" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let folder = std.r#test.TempDir.with_prefix("marks")?.keep()
         let w = World.pairs(.Some(folder.clone()))?
         let orders = w.m[0].orders.len()
@@ -735,7 +735,7 @@ test "a mark reaches living team mates and nobody else, and leaves no trace" {
 }
 
 test "a flood of marks is a few marks, and the match goes on" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.pairs(.None)?
         for i in 0..500i32 { w.guests[0].point(.Attack, i % 10, i % 4) }
         for _ in 0..20u64 { w.wait(1) }
@@ -769,7 +769,7 @@ test "a flood of marks is a few marks, and the match goes on" {
 }
 
 /// A lobby where all have the same units, with Ann in it.
-fn World.same() -> World needs { std.sys.Env, Outside } fails { std.sys.IoError, std.os.Errno, rules.BadData } {
+fn World.same() -> World needs { std.sys.Env, Outside, std.os.Libc } fails { std.sys.IoError, std.os.Errno, rules.BadData } {
     let w = World.new(Game { board: rules.parse_board("four", FOUR)?, goal: .Rout, points: 400, same: true }, .None)?
     for i in 2..4u64 { w.table.set_place(i, .Computer(.Easy)) }
     w.wait(1)
@@ -779,7 +779,7 @@ fn World.same() -> World needs { std.sys.Env, Outside } fails { std.sys.IoError,
 }
 
 test "the same units for all: drawn once everyone sits, and an army must come from them" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.same()?
         let .Some(number) = w.table.game.draw else { assert false; return }
         assert w.guests[0].game is .Some(g) && g.draw == .Some(number) && w.guests[0].ended is .None
@@ -805,7 +805,7 @@ test "the same units for all: drawn once everyone sits, and an army must come fr
 }
 
 test "a host can't choose which units are drawn" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         for trick in 0..5u64 {
             let w = World.same()?
             let game = w.table.game.clone()
@@ -840,7 +840,7 @@ test "a host can't choose which units are drawn" {
 }
 
 test "a friend can come after the same units were switched off again" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.same()?
         let old = w.table.game.draw
         w.table.set_same(false)
@@ -861,7 +861,7 @@ test "a friend can come after the same units were switched off again" {
 }
 
 test "someone who has no answer for the draw doesn't hold up the others" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(Game { board: rules.parse_board("four", FOUR)?, goal: .Rout, points: 400, same: true }, .None)?
         for i in 2..4u64 { w.table.set_place(i, .Computer(.Easy)) }
         let mute = near(w.table).wire(w.now)
@@ -881,7 +881,7 @@ test "someone who has no answer for the draw doesn't hold up the others" {
 }
 
 test "an army is only for the terms it was chosen for" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         for trick in 0..3u64 {
             let w = World.new(Game { points: 300, same: trick == 2, ..small()? }, .None)?
             w.join("Ann")?
@@ -948,7 +948,7 @@ test "a match against waves must be one that can be played, and the horde has no
 }
 
 test "a saved match against waves goes on with the same waves" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(Game { board: last_shrine()?, goal: .Waves, points: 400, teams: true }, .None)?
         w.join("Ann")?
         w.start()?

@@ -18,7 +18,7 @@ fn World.step(mut w: World, squad: u64, x: i32, y: i32) -> bool {
 
 
 test "each go has its own clock, and it waits while the go before is shown" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(30)?
         let first = w.m[0].turn
         let second = if first == w.table.me() { w.player(0) } else { w.table.me() }
@@ -39,7 +39,7 @@ test "each go has its own clock, and it waits while the go before is shown" {
 }
 
 test "the clock waits longer for whoever was hit, because their game shows that slowly" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         for blows in 0..6u64 {
             let w = World.duel(30)?
             let m = w.m[0].clone()
@@ -63,7 +63,7 @@ test "the clock waits longer for whoever was hit, because their game shows that 
 }
 
 test "when the time is up the squad of the go stops, and whoever chose none is passed over" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(15)?
         let first = w.m[0].turn
         let squad = w.squad_of(first)
@@ -83,7 +83,7 @@ test "when the time is up the squad of the go stops, and whoever chose none is p
 }
 
 test "the clock doesn't run during a computer player's go" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let book = book()?
         let t = Table.open(small()?, book, "Ann", false, "")?
         t.set_timer(60)
@@ -109,7 +109,7 @@ test "the clock doesn't run during a computer player's go" {
 }
 
 test "somebody whose line is gone gets a moment, is passed over after that, and not when they are back" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let (ann, me) = (w.player(0), w.table.me())
         w.until_open(me)
@@ -149,7 +149,7 @@ test "somebody whose line is gone gets a moment, is passed over after that, and 
 }
 
 test "an order out of turn or for a second squad in one go is refused" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let (ann, me) = (w.player(0), w.table.me())
         w.until_open(me)
@@ -181,7 +181,7 @@ test "an order out of turn or for a second squad in one go is refused" {
 }
 
 test "an order aimed at a squad nobody of the team sees tells nothing about it" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         // Two players at opposite edges, whichever start each is dealt: neither sees the other.
         let w = World.duel(60)?
         let (ann, me) = (w.player(0), w.table.me())
@@ -204,7 +204,7 @@ test "an order aimed at a squad nobody of the team sees tells nothing about it" 
 }
 
 test "an order that doesn't say what its sender saw, or says more than there is, doesn't count" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let ann = w.player(0)
         w.until_turn(ann)
@@ -225,7 +225,7 @@ test "an order that doesn't say what its sender saw, or says more than there is,
 }
 
 test "the first guest who sits down brings a clock to a room that had none" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.new(small()?, .Some(""))?
         w.wait(2)
         w.table.set_timer(0)
@@ -241,7 +241,7 @@ test "the first guest who sits down brings a clock to a room that had none" {
 }
 
 test "the last order comes in the moment the time is up, and the go ends once" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let ann = w.player(0)
         w.until_open(ann)
@@ -263,7 +263,7 @@ test "the last order comes in the moment the time is up, and the go ends once" {
 }
 
 test "the clock for placing begins when the map is on every screen, and nobody holds it up for long" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         for shows in [true, false] {
             let w = World.new(small()?, .Some(""))?
             w.wait(2)
@@ -291,7 +291,7 @@ test "the clock for placing begins when the map is on every screen, and nobody h
 }
 
 test "the clock of a match alone stands still while its board isn't there" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         w.until_turn(w.table.me())
         let end = w.table.deadline() ?? 0

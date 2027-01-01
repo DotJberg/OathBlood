@@ -140,7 +140,7 @@ class Runner:
             to = self.at / f.relative_to(ROOT)
             to.parent.mkdir(parents=True, exist_ok=True)
             if not to.exists() or f.name == "farm_job.py": shutil.copy(f, to)
-        (self.at / "workspace.blood").write_text('Workspace { members: ["rules", "sim"], toolchain: "0.0.25" }\n')
+        (self.at / "workspace.blood").write_text('Workspace { members: ["rules", "sim"], toolchain: "0.0.30" }\n')
         (self.at / "out").mkdir(exist_ok=True)
         # New costs need no new programs.
         code = fingerprint(sources())

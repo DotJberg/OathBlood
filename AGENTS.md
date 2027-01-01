@@ -1,6 +1,6 @@
 # OathBlood, for coding agents
 
-A turn-based fantasy strategy game for 2 to 4 players, with collected armies, computer players and online play. It is written in the language Blood 0.0.25 (`.blood` files), with its own engine on top of raylib. "Blood" alone means the language, or blood; the game is OathBlood.
+A turn-based fantasy strategy game for 2 to 4 players, with collected armies, computer players and online play. It is written in the language Blood 0.0.30 (`.blood` files), with its own engine on top of raylib. "Blood" alone means the language, or blood; the game is OathBlood.
 
 ## Layout
 

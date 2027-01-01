@@ -156,7 +156,7 @@ fn App.resized(mut a: App) {
     if (other || a.spent() == 0) && a.ready_army() is .Some(n) { a.take_army(n) }
 }
 
-fn App.play_screen(mut a: App, mut kit: Kit) needs { raylib.RL, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+fn App.play_screen(mut a: App, mut kit: Kit) needs { raylib.RL, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } {
     // The host of a room is here to change its match, and goes back there.
     let hosting = !a.line.table.is_empty()
     let size = a.points
@@ -546,7 +546,7 @@ fn App.start_alone(mut a: App) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std
 }
 
 /// Opening a room for friends, or joining theirs. For the host of a room: bringing the new choices into it.
-fn App.with_friends(mut a: App, at: Area, y: i32) needs { raylib.RL, Lettering, Workshop, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn App.with_friends(mut a: App, at: Area, y: i32) needs { raylib.RL, Lettering, Workshop, std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } {
     let x = at.x + 22
     let w = at.w - 44
     fill(Area { x, y, w, h: 1 }, rgb(0x8a7458))

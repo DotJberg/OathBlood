@@ -122,7 +122,7 @@ fn translated(ip: std.sys.Ipv4Addr, sample: str) -> Option<str> {
 pub fn Uplink.new() -> Uplink { .Idle { known: Known {} } }
 
 /// Moves what it can for `w`, and calls the relay first if needed. `relay` is what `Address.of` reads.
-pub fn Uplink.pump(move u: Uplink, mut w: Wire, relay: str, now: u64) -> Uplink needs { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+pub fn Uplink.pump(move u: Uplink, mut w: Wire, relay: str, now: u64) -> Uplink needs { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc } {
     if w.road != .Uplink || !w.open {
         let known = u.hang_up()
         let _ = known.learn(Address.of(relay))
@@ -198,7 +198,7 @@ pub fn Uplink.pump(move u: Uplink, mut w: Wire, relay: str, now: u64) -> Uplink 
 }
 
 /// Moves what it can between an encrypted line and its wire. Whether the line is still open, and what broke it.
-fn ferry(mut session: tls.Session, socket: i32, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut w: Wire, now: u64) -> (bool, str) needs { std.sys.Net } {
+fn ferry(mut session: tls.Session, socket: i32, mut rx: std.bytes.Bytes, mut tx: std.bytes.Bytes, mut w: Wire, now: u64) -> (bool, str) needs { std.sys.Net, std.os.Libc } {
     while w.outbox.len() > 0 && tx.len() < LOAD {
         let n = std.num.min(w.outbox.len(), LOAD)
         tx.reserve(tls.sealed_len(n))
@@ -272,7 +272,7 @@ fn greeted_by(rx: std.bytes.Bytes, mark: str) -> Greeted {
 }
 
 /// Finds the relay and starts the greeting, without waiting for an answer.
-fn reach(mut w: Wire, relay: str, move known: Known, now: u64) -> Uplink needs { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+fn reach(mut w: Wire, relay: str, move known: Known, now: u64) -> Uplink needs { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc } {
     let k = move known
     let to = Address.of(relay)
     let name = to.host.clone()
@@ -299,27 +299,27 @@ fn reach(mut w: Wire, relay: str, move known: Known, now: u64) -> Uplink needs {
 }
 
 /// This address didn't answer. Tries the others, and for a moment the same ones again, before it gives up.
-fn call_again(socket: i32, mut w: Wire, move known: Known, why: str, now: u64) -> Uplink needs { std.sys.Net } {
+fn call_again(socket: i32, mut w: Wire, move known: Known, why: str, now: u64) -> Uplink needs { std.sys.Net, std.os.Libc } {
     if known.moved {
         // None of the new ones has been called yet.
         known.moved = false
         known.failed = 0
         known.next = now
-        if socket >= 0 { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
+        if socket != -1 { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
         w.heard = now
         return .Idle { known }
     }
     known.at += 1
     known.failed += 1
     if known.failed >= known.found.len() && now >= w.born + AGAIN { return give_up(socket, mut w, move known, why) }
-    if socket >= 0 { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
+    if socket != -1 { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
     if known.failed % known.found.len() == 0 { known.next = now + SECOND }
     w.heard = now
     .Idle { known }
 }
 
-fn give_up(socket: i32, mut w: Wire, move known: Known, why: str) -> Uplink needs { std.sys.Net } {
-    if socket >= 0 { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
+fn give_up(socket: i32, mut w: Wire, move known: Known, why: str) -> Uplink needs { std.sys.Net, std.os.Libc } {
+    if socket != -1 { std.sys.Net.close_quiet(std.os.from_raw(socket)) }
     w.open = false
     w.why = why.clone()
     .Idle { known: known.rested() }
@@ -328,9 +328,9 @@ fn give_up(socket: i32, mut w: Wire, move known: Known, why: str) -> Uplink need
 /// Ready for the next call.
 fn Known.rested(move k: Known) -> Known { Known { old: true, failed: 0, next: 0, ..k } }
 
-pub fn Uplink.close(move u: Uplink) needs { std.sys.Net } { let _ = u.hang_up() }
+pub fn Uplink.close(move u: Uplink) needs { std.sys.Net, std.os.Libc } { let _ = u.hang_up() }
 
-fn Uplink.hang_up(move u: Uplink) -> Known needs { std.sys.Net } {
+fn Uplink.hang_up(move u: Uplink) -> Known needs { std.sys.Net, std.os.Libc } {
     let known = match move u {
         .Idle { known } => known
         .Asking { socket, known, .. } => {

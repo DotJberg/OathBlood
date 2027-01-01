@@ -56,7 +56,7 @@ pub fn main() -> u8 needs { std.os.Libc } {
     }
 }
 
-fn run(args: Vec<str>) needs { System } fails { Trouble, online.NoGate, std.sys.IoError, std.os.Errno } {
+fn run(args: Vec<str>) needs { System, std.os.Libc } fails { Trouble, online.NoGate, std.sys.IoError, std.os.Errno } {
     let rest = args.clone()
     let folder = std.sys.Env.var_non_empty("STATE_DIRECTORY") ?? "${std.sys.state_dir() ?? "."}/blood-server"
     if rest.find_index({ a => a == "--folder" }) is .Some(i) && i + 1 < rest.len() {

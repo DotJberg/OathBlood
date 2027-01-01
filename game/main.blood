@@ -264,7 +264,7 @@ fn App.game(a: App) -> online.Game { online.Game { board: a.boards[a.map].clone(
 fn App.paired(a: App, goal: rules.Goal) -> bool { a.teams || goal is .Waves || a.board().paired(goal) }
 
 /// `ends` hears when the system or a terminal wants the game to end. Then it does so as with **Quit**, and whole.
-fn run(mut a: App, ends: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.tasks.Tasks, raylib.RL, raylib.Pixels, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, online.Guide, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } fails { rules.Illegal, rules.BadData, NoScreen } {
+fn run(mut a: App, ends: Option<std.sys.SignalWatcher>) needs { std.sys.Signals, std.tasks.Tasks, raylib.RL, raylib.Pixels, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, online.Guide, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } fails { rules.Illegal, rules.BadData, NoScreen } {
     // First, because a copy of the game with half a picture should say so and not open.
     let art = Art.new()?
     let settings = load_settings()
@@ -448,7 +448,7 @@ fn App.lively(a: App, battle: Option<Battle>) -> bool {
 }
 
 /// One frame of the screen that is showing.
-fn App.play(mut a: App, mut battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+fn App.play(mut a: App, mut battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } fails { rules.Illegal } {
     if !(a.screen is .Battle) && !a.line.alone() {
         if a.gather()? is .Some(b) {
             // Its first frame is the next one, when the pictures of the place before are gone.
@@ -540,7 +540,7 @@ fn App.earn(mut a: App, coins: i32) -> str needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// What lies over the screen. Esc closes it.
-fn App.ask(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+fn App.ask(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let done = match a.popup {
         .Gifts => if a.screen is .Collection { a.browse.gifts() } else { a.find.gifts() }
         .Compare => a.compare(mut kit)
@@ -580,7 +580,7 @@ fn App.enter(mut a: App, move b: Battle, mut battle: Option<Battle>) needs { std
 
 pub fn main() -> u8 {
     // The robot of `robot.blood` plays with a save of its own. In an ordinary game the second layer changes nothing.
-    provide { std.sys.Host, raylib.RL, raylib.Pixels, std.tasks.PoolTasks } { provide { std.sys.Env.Overlay(robot_env()) } {
+    provide { std.os.Libc, std.sys.Host, raylib.RL, raylib.Pixels, std.tasks.PoolTasks } { provide { std.sys.Env.Overlay(robot_env()) } {
         try {
             raylib.RL.FewHeaps()
             go_home()

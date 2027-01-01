@@ -272,7 +272,7 @@ fn Battle.done(b: Battle) -> bool { b.m.over && b.stage.still() }
 fn Battle.say(mut b: Battle, move line: str) { b.stage.say(line) }
 
 /// One frame: the others' moves, the player's clicks, and the picture. True when leaving.
-pub fn Battle.frame(mut b: Battle, book: rules.Book, mut line: Line, mut kit: Kit) -> bool needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+pub fn Battle.frame(mut b: Battle, book: rules.Book, mut line: Line, mut kit: Kit) -> bool needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } fails { rules.Illegal } {
     if !b.recalled.is_empty() {
         b.hear(book, mut line)
         // The clock may have ended the turn.
@@ -513,7 +513,7 @@ fn Battle.look_again(mut b: Battle) {
 }
 
 /// Takes in what arrived from the other players.
-fn Battle.hear(mut b: Battle, book: rules.Book, mut line: Line) needs { std.sys.Net, std.sys.Random, std.sys.Clock } {
+fn Battle.hear(mut b: Battle, book: rules.Book, mut line: Line) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let now = std.sys.Clock.now()
     // Nobody's time runs before they can see the board.
     let here = b.shroud < 1.0
@@ -1700,7 +1700,7 @@ fn Battle.hangs_on_me(b: Battle) -> bool {
 
 /// Whether the player goes now, if they want to. Whoever gives up a match that ends with that waits a moment for the
 /// host's record, and with it the replay.
-fn Battle.goes(mut b: Battle, mut line: Line, leave: bool, now: f32) -> bool needs { std.sys.Net } {
+fn Battle.goes(mut b: Battle, mut line: Line, leave: bool, now: f32) -> bool needs { std.sys.Net, std.os.Libc } {
     if b.m.over || line.guest.is_empty() { return leave }
     let .Some(since) = b.gave_up else {
         if !leave || line.lost() is .Some(_) || !b.hangs_on_me() { return leave }
@@ -1790,7 +1790,7 @@ test "a skill that would do nothing says why and stays ready, for host and guest
 }
 
 test "whoever gives up waits for the record, and has won if the host walks out" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let board = rules.parse_board("crossroads", std.sys.Fs.read_text("data/maps/crossroads.txt")?)?
         let book = test_book()?
         let m = rules.Match.new(board, book, rules.Setup { armies: [[0, 1], [0, 1]], teams: [0, 1], seed: 4 })

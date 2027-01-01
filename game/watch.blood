@@ -186,7 +186,7 @@ fn App.watch(mut a: App, t: Tape, me: u64, names: Vec<str>) {
     a.go(.Watch)
 }
 
-fn App.watch_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+fn App.watch_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } fails { rules.Illegal } {
     let done = std.mem.take(mut kit.back)
     for b in mut a.rerun {
         if done && b.step_back() { done = false }

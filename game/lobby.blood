@@ -48,7 +48,7 @@ fn App.recall_room(mut a: App) needs { std.sys.Env, std.sys.Fs } {
 }
 
 /// Leaves for good: a guest gives up their place, and a host's room closes, so there is nothing to open again.
-fn App.part(mut a: App) needs { std.sys.Net, std.sys.Env, std.sys.Fs } {
+fn App.part(mut a: App) needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.os.Libc } {
     if a.line.alone() { return }
     if !a.line.table.is_empty() && !a.room.is_empty() {
         a.room = ""
@@ -58,7 +58,7 @@ fn App.part(mut a: App) needs { std.sys.Net, std.sys.Env, std.sys.Fs } {
 }
 
 /// The host of a room ends the running match for everyone and is back in the room with them. False without a room.
-fn App.end_for_all(mut a: App) -> bool needs { std.sys.Net, std.sys.Random } {
+fn App.end_for_all(mut a: App) -> bool needs { std.sys.Net, std.sys.Random, std.os.Libc } {
     if a.line.table.is_empty() || !a.line.table[0].online() { return false }
     for t in mut a.line.table { t.call_off() }
     a.open_again()
@@ -66,7 +66,7 @@ fn App.end_for_all(mut a: App) -> bool needs { std.sys.Net, std.sys.Random } {
 }
 
 /// The host has seen the result and opens the room for the next match.
-fn App.open_again(mut a: App) needs { std.sys.Net, std.sys.Random } {
+fn App.open_again(mut a: App) needs { std.sys.Net, std.sys.Random, std.os.Libc } {
     for t in mut a.line.table { t.again() catch { std.os.Errno { .. } => a.notice = "This computer has no random numbers to offer." } }
 }
 
@@ -87,7 +87,7 @@ fn App.change_match(mut a: App) {
 }
 
 /// Keeps the room going behind every screen but the match. Returns the match when the host starts it.
-fn App.gather(mut a: App) -> Option<Battle> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs } fails { rules.Illegal } {
+fn App.gather(mut a: App) -> Option<Battle> needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } fails { rules.Illegal } {
     if a.resumed is .Some(_) { return std.mem.take(mut a.resumed) }
     let now = std.sys.Clock.now()
     let away = a.screen is .Armies | .Draft | .Boxes
@@ -157,7 +157,7 @@ fn App.gather(mut a: App) -> Option<Battle> needs { std.sys.Net, std.sys.Random,
 }
 
 /// Calls the host whose invite or code was pasted.
-fn App.call(mut a: App) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn App.call(mut a: App) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } {
     a.slip = Slip {}
     let .Some(way) = online.way_to(a.code) else {
         a.notice = online.paste_problem(a.code)
@@ -172,7 +172,7 @@ fn App.call(mut a: App) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.
 }
 
 /// Waiting: for a host to answer, for the line back into a match, for the others to finish it, or for the host to come back to the room.
-fn App.join(mut a: App, mut kit: Kit) needs { raylib.RL, Lettering, std.sys.Net, std.sys.Clock } {
+fn App.join(mut a: App, mut kit: Kit) needs { raylib.RL, Lettering, std.sys.Net, std.sys.Clock, std.os.Libc } {
     let back = a.header("Friends", mut kit)
     if a.line.guest.is_empty() { return a.go(.Play) }
     let hope = a.line.guest[0].hope()
@@ -205,7 +205,7 @@ fn clock_names() -> Vec<str> { [if n == 0 { "Off" } else { "$n s" } for n in onl
 fn timer_text(seconds: u64) -> str { if seconds == 0 { "no clock" } else { "$seconds seconds a turn" } }
 
 /// Who is here, the terms, and the invite for the others. Returns the match when the host starts it.
-fn App.lobby(mut a: App, mut kit: Kit) -> Option<Battle> needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs, std.sys.Net } {
+fn App.lobby(mut a: App, mut kit: Kit) -> Option<Battle> needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs, std.sys.Net, std.os.Libc } {
     let hosting = !a.line.table.is_empty()
     // After a match a guest is only back in the room when the host is.
     if !hosting && (a.line.guest[0].over() || a.line.guest[0].aside) {
@@ -501,7 +501,7 @@ test "tries are counted the way people say them" {
 }
 
 test "whoever goes back while the host lets them in leaves no place behind, and can come again" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let save = "${std.r#test.TempDir.with_prefix("back")?.keep()}/save.json"
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
             let a = load()?
@@ -532,7 +532,7 @@ test "whoever goes back while the host lets them in leaves no place behind, and 
 }
 
 test "the room: its places in words, the match changed from the Play screen, an army built meanwhile, and the room kept until the host leaves" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let save = "${std.r#test.TempDir.with_prefix("room")?.keep()}/save.json"
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
             let c = online.Chair { name: "Ann", human: true, free: false, ready: false, team: 0, extras: 0 }
@@ -589,7 +589,7 @@ test "the room: its places in words, the match changed from the Play screen, an 
 }
 
 test "ready, then Random: the new army is brought, and one over the limit is taken back" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let save = "${std.r#test.TempDir.with_prefix("lobby")?.keep()}/save.json"
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
             let a = load()?
@@ -615,7 +615,7 @@ test "ready, then Random: the new army is brought, and one over the limit is tak
 }
 
 test "a guest chooses an army for the host's map, whatever map their own game had open" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let save = "${std.r#test.TempDir.with_prefix("guest")?.keep()}/save.json"
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
             let a = load()?
@@ -639,7 +639,7 @@ test "a guest chooses an army for the host's map, whatever map their own game ha
 }
 
 test "after a match the army is still chosen, and being ready is a click of its own" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let save = "${std.r#test.TempDir.with_prefix("lobby")?.keep()}/save.json"
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
             let a = load()?

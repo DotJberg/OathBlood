@@ -192,7 +192,7 @@ test "one line fills address and password, from either field" {
 }
 
 test "a server set in the room is called at once, and is on no screen there" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let save = "${std.r#test.TempDir.with_prefix("server")?.keep()}/save.json"
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
             let a = load()?

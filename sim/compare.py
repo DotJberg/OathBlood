@@ -25,7 +25,7 @@ import numpy as np
 import measure, outliers
 
 KEEP = measure.KEEP / "compare"
-WORKSPACE = 'Workspace { members: ["rules", "sim"], toolchain: "0.0.25" }\n'
+WORKSPACE = 'Workspace { members: ["rules", "sim"], toolchain: "0.0.30" }\n'
 # The second time a version plays against itself it takes seeds this much higher.
 OTHER = 100_000
 # The seed of a file is its number and then these many digits for the setting.

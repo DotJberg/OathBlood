@@ -25,16 +25,16 @@ layer Callers.Outside: Callers {
 /// One game's line to the server: the wire and what carries it.
 linear struct Phone { wire: Wire, up: Uplink, line: str }
 
-fn Phone.call(line: str, call: Call, now: u64) -> Phone needs { std.sys.Net } { Phone { wire: call.wire(line, now), up: Uplink.new(), line: line.clone() } }
+fn Phone.call(line: str, call: Call, now: u64) -> Phone needs { std.sys.Net, std.os.Libc } { Phone { wire: call.wire(line, now), up: Uplink.new(), line: line.clone() } }
 
-fn Phone.pump(move p: Phone, now: u64) -> Phone needs { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots } {
+fn Phone.pump(move p: Phone, now: u64) -> Phone needs { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.os.Libc } {
     let Phone { wire, up, line } = move p
     let next = up.pump(mut wire, line, now)
     wire.pump(now)
     Phone { wire, up: next, line }
 }
 
-fn Phone.close(move p: Phone) needs { std.sys.Net } {
+fn Phone.close(move p: Phone) needs { std.sys.Net, std.os.Libc } {
     let Phone { up, .. } = move p
     up.close()
 }
@@ -42,7 +42,7 @@ fn Phone.close(move p: Phone) needs { std.sys.Net } {
 bundle Street = { std.sys.Net, Guide, std.sys.Random, std.sys.Clock, std.sys.TlsRoots, std.sys.Fs, Callers }
 
 /// Lets a server and one caller talk until the caller hears something or is cut off.
-fn talk(mut g: Gate, mut r: Relay, move p: Phone, now: u64) -> (Phone, str) needs { Street } {
+fn talk(mut g: Gate, mut r: Relay, move p: Phone, now: u64) -> (Phone, str) needs { Street, std.os.Libc } {
     let phone = move p
     for _ in 0..20_000u64 {
         phone = phone.pump(now)
@@ -58,14 +58,14 @@ fn talk(mut g: Gate, mut r: Relay, move p: Phone, now: u64) -> (Phone, str) need
 }
 
 /// What one caller hears first.
-fn hear(mut g: Gate, mut r: Relay, line: str, call: Call, now: u64) -> str needs { Street } {
+fn hear(mut g: Gate, mut r: Relay, line: str, call: Call, now: u64) -> str needs { Street, std.os.Libc } {
     let (phone, text) = talk(mut g, mut r, Phone.call(line, call, now), now)
     phone.close()
     text
 }
 
 /// Looks until so many have called, however slow the sockets are.
-fn knocked(mut g: Gate, mut r: Relay, calls: u32, now: u64) needs { Street } {
+fn knocked(mut g: Gate, mut r: Relay, calls: u32, now: u64) needs { Street, std.os.Libc } {
     for _ in 0..5000u64 {
         g.pump(mut r, now)
         r.pump(now)
@@ -89,7 +89,7 @@ test "a server's address says where it is and what to expect there" {
 }
 
 test "the right line gets in, a wrong password or none doesn't, and another server is left alone" {
-    provide { std.sys.Host, Guide.Here, Callers.Near } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here, Callers.Near } {
         let now = std.sys.Clock.now()
         let key = new_key()?
         let g = Gate.open(std.sys.SocketAddr.localhost(0), key, false, now)?
@@ -112,7 +112,7 @@ test "the right line gets in, a wrong password or none doesn't, and another serv
 }
 
 test "callers from outside only get in once the owner opens the server" {
-    provide { std.sys.Host, Guide.Here, Callers.Outside } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here, Callers.Outside } {
         let now = std.sys.Clock.now()
         for open in [false, true] {
             let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, open, now)?
@@ -125,7 +125,7 @@ test "callers from outside only get in once the owner opens the server" {
 }
 
 test "after ten wrong passwords an address has to wait, even with the right one" {
-    provide { std.sys.Host, Guide.Here, Callers.Near } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here, Callers.Near } {
         let now = std.sys.Clock.now()
         let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
         defer g.close()
@@ -138,7 +138,7 @@ test "after ten wrong passwords an address has to wait, even with the right one"
 }
 
 test "after ten invites that fit no room an address has to wait, even with the right one" {
-    provide { std.sys.Host, Guide.Here, Callers.Near } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here, Callers.Near } {
         let now = std.sys.Clock.now()
         let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
         defer g.close()
@@ -158,7 +158,7 @@ test "after ten invites that fit no room an address has to wait, even with the r
 }
 
 test "a stranger in a tunnel can't lock out the others" {
-    provide { std.sys.Host, Guide.Here, Callers.Tunnel } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here, Callers.Tunnel } {
         let now = std.sys.Clock.now()
         let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
         defer g.close()
@@ -170,7 +170,7 @@ test "a stranger in a tunnel can't lock out the others" {
 }
 
 test "nobody who listens in hears the password, or gets in by saying the same again" {
-    provide { std.sys.Host, Guide.Here, Callers.Near } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here, Callers.Near } {
         let now = std.sys.Clock.now()
         let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
         defer g.close()
@@ -223,7 +223,7 @@ test "nobody who listens in hears the password, or gets in by saying the same ag
 }
 
 test "a stranger who floods the way in gets twelve lines, and noise costs the line" {
-    provide { std.sys.Host, Guide.Here, Callers.Near } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here, Callers.Near } {
         let now = std.sys.Clock.now()
         let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, true, now)?
         defer g.close()
@@ -268,7 +268,7 @@ test "a stranger who floods the way in gets twelve lines, and noise costs the li
 }
 
 test "silent lines don't keep out the others in the house, but nobody who plays has to go" {
-    provide { std.sys.Host, Guide.Here, Callers.Near } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here, Callers.Near } {
         let now = std.sys.Clock.now()
         let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, true, now)?
         defer g.close()
@@ -297,7 +297,7 @@ test "silent lines don't keep out the others in the house, but nobody who plays 
 }
 
 test "long messages pass a server's own way in, both ways" {
-    provide { std.sys.Host, Guide.Here, Callers.Near } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here, Callers.Near } {
         let now = std.sys.Clock.now()
         let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
         defer g.close()

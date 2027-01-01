@@ -520,7 +520,7 @@ test "a frame's sides are cut to length" {
 }
 
 test "on every map, in every mode and from every side, whoever plays alone is blue around their own flag" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let a = load()?
         a.name = "Ada"
         for n in 0..a.boards.len() {

@@ -36,7 +36,7 @@ fn Line.stays(l: Line, over: bool) -> bool {
 }
 
 /// A guest who goes before the match is `over` gives it up and waits for the others in the room.
-fn Line.sit_out(mut l: Line, over: bool) needs { std.sys.Net } { for g in mut l.guest { if !over && !g.over() { g.sit_out() } } }
+fn Line.sit_out(mut l: Line, over: bool) needs { std.sys.Net, std.os.Libc } { for g in mut l.guest { if !over && !g.over() { g.sit_out() } } }
 
 /// Tells the room once when this player goes to build an army or to recruit, and when they are back.
 fn Line.build(mut l: Line, on: bool) {
@@ -46,7 +46,7 @@ fn Line.build(mut l: Line, on: bool) {
     for g in mut l.guest { g.build(on) }
 }
 
-fn Line.hang_up(mut l: Line) needs { std.sys.Net } {
+fn Line.hang_up(mut l: Line) needs { std.sys.Net, std.os.Libc } {
     for t in mut l.table { t.close() }
     for g in mut l.guest { g.close() }
     l.table.clear()
@@ -56,7 +56,7 @@ fn Line.hang_up(mut l: Line) needs { std.sys.Net } {
 }
 
 /// Leaves for good: a guest gives up their seat, a host ends the match.
-fn Line.leave(mut l: Line) needs { std.sys.Net } {
+fn Line.leave(mut l: Line) needs { std.sys.Net, std.os.Libc } {
     for t in mut l.table { t.leave() }
     for g in mut l.guest { g.leave() }
     l.parting = true
@@ -64,10 +64,10 @@ fn Line.leave(mut l: Line) needs { std.sys.Net } {
 
 /// Back from the join screen. Only a place that is kept for a broken line stays kept. Everyone else says goodbye, also one
 /// who is still being let in: their place would stand empty in the room for minutes, and calling again would take another.
-fn Line.back_out(mut l: Line) needs { std.sys.Net } { if l.guest.any({ g => g.hope() is .Some(_) }) { l.hang_up() } else { l.leave() } }
+fn Line.back_out(mut l: Line) needs { std.sys.Net, std.os.Libc } { if l.guest.any({ g => g.hope() is .Some(_) }) { l.hang_up() } else { l.leave() } }
 
 /// Lets the line to the relay carry this connection, if it goes that way. A guest's relay is the one in their invite.
-fn Line.carry(mut l: Line, move up: online.Uplink, relay: str) -> online.Uplink needs { std.sys.Net, online.Guide, std.sys.TlsRoots, std.sys.Random, std.sys.Clock } {
+fn Line.carry(mut l: Line, move up: online.Uplink, relay: str) -> online.Uplink needs { std.sys.Net, online.Guide, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let now = std.sys.Clock.now()
     let up = move up
     if !l.table.is_empty() {

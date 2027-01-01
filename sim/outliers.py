@@ -302,7 +302,7 @@ def pack(to):
     with tempfile.TemporaryDirectory(dir=measure.KEEP) as small:  # only these two members: the others want packages that the simulator does not
         small = pathlib.Path(small)
         for d in ("rules", "sim"): shutil.copytree(ROOT / d, small / d)
-        (small / "workspace.blood").write_text('Workspace { members: ["rules", "sim"], toolchain: "0.0.25" }\n')
+        (small / "workspace.blood").write_text('Workspace { members: ["rules", "sim"], toolchain: "0.0.30" }\n')
         code = measure.build(small, measure.KEEP / f"windows-{measure.fingerprint(measure.sources())}", "windows", only=("outliers", "abuse", "duel"))
     shutil.copytree(ROOT / "data/maps", to / "data/maps", dirs_exist_ok=True)
     for f in ("units.txt", "matchups.txt"): shutil.copy(ROOT / "data" / f, to / "data")

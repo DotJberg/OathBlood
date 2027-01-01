@@ -82,7 +82,7 @@ fn Tour.goes(mut t: Tour, part: Stretch) needs { raylib.RL, std.sys.Fs } {
 }
 
 /// The first thing in a frame: moves the scene on.
-fn Tour.step(mut t: Tour, mut a: App, mut battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+fn Tour.step(mut t: Tour, mut a: App, mut battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc } {
     let dt = raylib.RL.GetFrameTime()
     t.began = raylib.RL.GetTime()
     t.age += dt
@@ -130,7 +130,7 @@ fn Tour.step(mut t: Tour, mut a: App, mut battle: Option<Battle>, mut kit: Kit) 
     }
 }
 
-fn Tour.open(mut t: Tour, s: Scene, art: Art, mut a: App, mut battle: Option<Battle>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+fn Tour.open(mut t: Tour, s: Scene, art: Art, mut a: App, mut battle: Option<Battle>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc } {
     let which = "${s.map} ${s.hard}"
     if s.points > 0 && which == t.match_of { return }
     t.match_of = which

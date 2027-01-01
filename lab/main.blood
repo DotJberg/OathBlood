@@ -75,7 +75,7 @@ fn file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malf
 /// place back by that.
 fn known_as(me: str) -> str { if me.len() < 3 { "lab-$me" } else { me.clone() } }
 
-fn host(o: Opt, book: rules.Book) needs { std.sys.Env, World } fails { std.sys.IoError, std.os.Errno, std.Malformed, rules.BadData, rules.Illegal } {
+fn host(o: Opt, book: rules.Book) needs { std.sys.Env, World, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, rules.BadData, rules.Illegal } {
     let me = o.get("name", "host")
     let relay = o.get("relay", "")
     let board = rules.parse_board("map", file("data/maps/${o.get("map", "council-ring")}.txt")?)?
@@ -181,7 +181,7 @@ fn host(o: Opt, book: rules.Book) needs { std.sys.Env, World } fails { std.sys.I
     }
 }
 
-fn guest(o: Opt, book: rules.Book) needs { World } fails { std.sys.IoError, std.os.Errno, std.Malformed, rules.BadData, rules.Illegal } {
+fn guest(o: Opt, book: rules.Book) needs { World, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, rules.BadData, rules.Illegal } {
     let me = o.get("name", "guest")
     let relay = o.get("relay", "")
     let path = o.get("file", "code")
@@ -288,7 +288,7 @@ fn guest(o: Opt, book: rules.Book) needs { World } fails { std.sys.IoError, std.
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         let o = Opt { all: [(("${a[..a.find("=") ?? a.len()]}"), "${a[std.num.min((a.find("=") ?? a.len()) + 1, a.len())..]}") for a in std.os.args()] }
         try {
             let book = rules.Book { units: rules.parse_units(file("data/units.txt")?)?, matchups: rules.parse_matchups(file("data/matchups.txt")?)? }

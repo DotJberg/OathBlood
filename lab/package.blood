@@ -2,5 +2,6 @@ Package {
     name: "lab"
     version: "0.1.0"
     entry: "lab.main"
-    deps: [Dep { name: "rules" }, Dep { name: "online", caps: [.Fs] }]
+    ffi: Ffi {}
+    deps: [Dep { name: "rules" }, Dep { name: "online", allow_ffi: true, caps: [.Fs] }]
 }

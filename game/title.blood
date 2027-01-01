@@ -60,7 +60,7 @@ fn purse(coins: i32, x: i32, y: i32) needs { raylib.RL, Lettering } {
     icon(I_COIN, x - w - 34, y, 26, GOLD)
 }
 
-fn App.menu(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock } {
+fn App.menu(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.os.Libc } {
     if online.name_problem(a.mine.name) is .Some(_) { return a.go(.Name) }
     let room = Lettering.sheet()
     let left = std.num.max((room.w - 1700) / 2, 0) + 50

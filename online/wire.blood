@@ -33,6 +33,7 @@ const PACKED: str = "~"
 /// A connection that never makes the game wait. Messages are text with their length in front.
 pub struct Wire {
     /// The socket. `std.os.Fd` can't be kept in a list, so it is rebuilt for each call.
+    /// -1 is none. Other numbers below 0 are sockets too, those of the tests' network.
     priv socket: i32 = -1
     priv road: Road = .Direct
     /// On a shared line, the relay's number for this guest.
@@ -61,12 +62,12 @@ pub fn Wire.new(move fd: std.os.Fd, now: u64) -> Wire needs { std.sys.Net } {
 }
 
 /// Calls another computer without waiting for the answer. The line closes if there is none.
-pub fn Wire.dial(addr: std.sys.SocketAddr, now: u64) -> Wire needs { std.sys.Net } fails { std.sys.IoError } {
+pub fn Wire.dial(addr: std.sys.SocketAddr, now: u64) -> Wire needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
     Wire { dialing: true, ..Wire.new(call(addr)?, now) }
 }
 
 /// Starts a call. The socket can be used at once, answered or not.
-fn call(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+fn call(addr: std.sys.SocketAddr) -> std.os.Fd needs { std.sys.Net, std.os.Libc } fails { std.sys.IoError } {
     match move std.sys.Net.connect_start(addr)? {
         .Connected { fd } => fd
         .InProgress { fd } => {
@@ -117,7 +118,7 @@ fn Wire.next_news(mut w: Wire) -> Option<str> fails { std.Malformed } {
 }
 
 /// Sends and receives what it can right now.
-pub fn Wire.pump(mut w: Wire, now: u64) needs { std.sys.Net } {
+pub fn Wire.pump(mut w: Wire, now: u64) needs { std.sys.Net, std.os.Libc } {
     if !w.open || w.road == .Shared { return }
     if now > w.spoke + PING && w.outbox.len() == 0 { w.put("") }
     if w.road == .Direct { w.trade(now) }
@@ -126,7 +127,7 @@ pub fn Wire.pump(mut w: Wire, now: u64) needs { std.sys.Net } {
     if w.open && now > w.heard + SILENCE { w.shut("it went silent") }
 }
 
-fn Wire.trade(mut w: Wire, now: u64) needs { std.sys.Net } {
+fn Wire.trade(mut w: Wire, now: u64) needs { std.sys.Net, std.os.Libc } {
     let before = (w.inbox.len(), w.outbox.len())
     w.open = trade(w.socket, mut w.inbox, mut w.outbox, w.most + 4) && w.open
     if w.dialing && w.open && (w.inbox.len(), w.outbox.len()) != before {
@@ -139,7 +140,7 @@ fn Wire.trade(mut w: Wire, now: u64) needs { std.sys.Net } {
 }
 
 /// Makes small messages on a connected socket leave at once. False if it isn't connected.
-fn hurry(socket: i32) -> bool needs { std.sys.Net } {
+fn hurry(socket: i32) -> bool needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(socket)
     let fine = try { std.sys.Net.connect_finish(fd)?; true } catch { std.sys.IoError { .. } => false }
     let _ = std.os.into_raw(move fd)
@@ -147,9 +148,9 @@ fn hurry(socket: i32) -> bool needs { std.sys.Net } {
 }
 
 /// Whether a call has failed: nobody can be reached there, or nobody listens.
-fn turned_down(socket: i32) -> bool needs { std.sys.Net } { refusal_of(socket) is .Some(_) }
+fn turned_down(socket: i32) -> bool needs { std.sys.Net, std.os.Libc } { refusal_of(socket) is .Some(_) }
 
-fn refusal_of(socket: i32) -> Option<std.sys.IoKind> needs { std.sys.Net } {
+fn refusal_of(socket: i32) -> Option<std.sys.IoKind> needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(socket)
     let kind = try { std.sys.Net.connect_finish(fd)?; Option<std.sys.IoKind>.None } catch { std.sys.IoError { kind, .. } => if ringing(kind) { .None } else { .Some(kind) } }
     let _ = std.os.into_raw(move fd)
@@ -187,7 +188,7 @@ fn receive(fd: std.os.Fd, mut inbox: std.bytes.Bytes, most: u64) -> bool needs {
 }
 
 /// Moves bytes between a socket and two buffers without waiting. False once the other side is gone.
-fn trade(socket: i32, mut inbox: std.bytes.Bytes, mut outbox: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net } {
+fn trade(socket: i32, mut inbox: std.bytes.Bytes, mut outbox: std.bytes.Bytes, most: u64) -> bool needs { std.sys.Net, std.os.Libc } {
     let fd = std.os.from_raw(socket)
     // Reading comes first: the other side may have said why it hangs up, and a line that broke gives nothing more.
     let open = receive(fd, mut inbox, most)
@@ -233,13 +234,13 @@ pub fn Wire.next(mut w: Wire) -> Option<str> {
     .None
 }
 
-pub fn Wire.close(mut w: Wire) needs { std.sys.Net } {
+pub fn Wire.close(mut w: Wire) needs { std.sys.Net, std.os.Libc } {
     if w.road == .Shared {
         // An empty message for a guest tells the relay to hang up on them.
         w.open = true
         w.put("")
     }
-    if w.socket >= 0 { std.sys.Net.close_quiet(std.os.from_raw(w.socket)) }
+    if w.socket != -1 { std.sys.Net.close_quiet(std.os.from_raw(w.socket)) }
     w.socket = -1
     w.open = false
 }

@@ -120,7 +120,7 @@ fn certificate(key: [u8; 32]) -> Vec<u8> needs { std.sys.Random } fails { std.os
 
 /// Opens the way in at this address, for everyone who can reach it or only for the home network. `key` comes from
 /// `new_key`.
-pub fn Gate.open(at: std.sys.SocketAddr, key: str, open: bool, now: u64) -> Gate needs { std.sys.Net, std.sys.Random, Callers } fails { NoGate, std.sys.IoError } {
+pub fn Gate.open(at: std.sys.SocketAddr, key: str, open: bool, now: u64) -> Gate needs { std.sys.Net, std.sys.Random, Callers, std.os.Libc } fails { NoGate, std.sys.IoError } {
     let (server, greeting, mark) = try {
         let bytes = std.enc.hex_decode_vec(key)?
         if bytes.len() != 32 { fail NoGate { why: "" } }
@@ -151,7 +151,7 @@ pub fn at_home(from: u32) -> bool {
 }
 
 /// Lets callers in and moves their bytes. Call it before and after the relay's own `pump`.
-pub fn Gate.pump(mut g: Gate, mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Random, Callers } {
+pub fn Gate.pump(mut g: Gate, mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Random, Callers, std.os.Libc } {
     if now > g.since + 60 * SECOND {
         g.since = now
         g.calls = Map.new()
@@ -202,7 +202,7 @@ fn Gate.welcome(mut g: Gate, mut r: Relay, from: u32) -> Option<tls.ServerHandsh
 }
 
 /// Moves what it can for a caller. `.None` once the line is closed.
-fn Door.step(move d: Door, mut w: Wire, now: u64) -> Option<Door> needs { std.sys.Net } {
+fn Door.step(move d: Door, mut w: Wire, now: u64) -> Option<Door> needs { std.sys.Net, std.os.Libc } {
     let Door { who, from, socket, rx, tx, lock, known } = move d
     match move lock {
         .Greeting { hs } => {
@@ -233,7 +233,7 @@ fn Door.step(move d: Door, mut w: Wire, now: u64) -> Option<Door> needs { std.sy
     }
 }
 
-fn lost(socket: i32, mut w: Wire, why: str) -> Option<Door> needs { std.sys.Net } {
+fn lost(socket: i32, mut w: Wire, why: str) -> Option<Door> needs { std.sys.Net, std.os.Libc } {
     std.sys.Net.close_quiet(std.os.from_raw(socket))
     w.open = false
     if w.why.is_empty() { w.why = why.clone() }
@@ -241,7 +241,7 @@ fn lost(socket: i32, mut w: Wire, why: str) -> Option<Door> needs { std.sys.Net 
 }
 
 /// The relay is done with this caller. The line closes once the last words are out.
-fn Door.part(move d: Door, now: u64) -> Option<Door> needs { std.sys.Net } {
+fn Door.part(move d: Door, now: u64) -> Option<Door> needs { std.sys.Net, std.os.Libc } {
     let open = trade(d.socket, mut d.rx, mut d.tx, FEW)
     d.rx.clear()
     if open && d.tx.len() > 0 && now < d.known + PARTING { return .Some(d) }
@@ -249,7 +249,7 @@ fn Door.part(move d: Door, now: u64) -> Option<Door> needs { std.sys.Net } {
     .None
 }
 
-fn Door.shut(move d: Door) needs { std.sys.Net } {
+fn Door.shut(move d: Door) needs { std.sys.Net, std.os.Libc } {
     let Door { socket, rx, tx, lock, .. } = move d
     match move lock {
         .Greeting { hs } => { let _ = hs.abort() }
@@ -259,7 +259,7 @@ fn Door.shut(move d: Door) needs { std.sys.Net } {
     std.sys.Net.close_quiet(std.os.from_raw(socket))
 }
 
-pub fn Gate.close(move g: Gate) needs { std.sys.Net } {
+pub fn Gate.close(move g: Gate) needs { std.sys.Net, std.os.Libc } {
     let Gate { listener, server, doors, .. } = move g
     std.sys.Net.close_quiet(std.os.from_raw(listener))
     doors.drain_with({ move d => d.shut() })

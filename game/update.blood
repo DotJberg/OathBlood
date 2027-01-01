@@ -193,7 +193,7 @@ fn Home.hold(h: Home, how: std.os.FlockMode) -> i32 needs { std.sys.Fs } {
     } catch { std.sys.IoError { .. } => -1 }
 }
 
-fn let_loose(hold: i32) needs { std.sys.Fs } { if hold >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(hold)) } }
+fn let_loose(hold: i32) needs { std.sys.Fs, std.os.Libc } { if hold >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(hold)) } }
 
 /// Locks a file of ours, made if it isn't there, for this game alone. `.None` if another one has it, -1 where there are no
 /// locks. Reading and writing it go on, on Windows too.
@@ -525,7 +525,7 @@ fn Home.opens(h: Home, key: str, patience: u64) -> bool needs { std.sys.Fs, std.
 
 /// The last thing the old game does, with its window closed and everything saved: the new version takes its place and
 /// starts. If that opens no window, the old one comes back. `hold` is the lock that says no other game is open.
-fn Home.hand_over(h: Home, key: str, hold: i32, patience: u64) needs { std.sys.Fs, std.sys.Process } {
+fn Home.hand_over(h: Home, key: str, hold: i32, patience: u64) needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     h.tidy_old()
     // With something still there `settle` would take it for this version. Without the note nobody could tell whether the
     // new one runs.
@@ -595,7 +595,7 @@ fn Home.look(h: Home, ours: str, halt: std.sync.Atomic<bool>) -> Update needs { 
 }
 
 /// Gets the version that the player said yes to.
-fn Home.update(h: Home, o: Release, halt: std.sync.Atomic<bool>) -> Update needs { std.sys.Fs, std.sys.Process } {
+fn Home.update(h: Home, o: Release, halt: std.sync.Atomic<bool>) -> Update needs { std.sys.Fs, std.sys.Process, std.os.Libc } {
     // Two open games may both hear yes. The second would write into what the first one is making.
     let mine = if o.small is .Some(_) { take(o.package().file) ?? return .Offered { o: o.clone(), why: IN_USE.clone() } } else { -1 }
     defer let_loose(mine)
@@ -610,7 +610,7 @@ fn Home.update(h: Home, o: Release, halt: std.sync.Atomic<bool>) -> Update needs
 }
 
 /// The worker for updates. It answers all but `Tidy`.
-fn Bench.herald(b: Bench, home: Option<Home>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn Bench.herald(b: Bench, home: Option<Home>) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let .Some(h) = home else { return }
     loop {
         let n = match b.errands.recv() catch { std.sync.ChannelClosed => return } {
@@ -626,7 +626,7 @@ fn Bench.herald(b: Bench, home: Option<Home>) needs { std.sys.Fs, std.sys.Proces
 }
 
 /// Whether no other game is open here, and then none can open until this one lets go.
-fn App.only_one(mut a: App) -> bool needs { std.sys.Fs } {
+fn App.only_one(mut a: App) -> bool needs { std.sys.Fs, std.os.Libc } {
     let .Some(h) = a.home.clone() else { return false }
     let_loose(a.hold)
     a.hold = h.hold(.ExclusiveNonBlocking)
@@ -707,7 +707,7 @@ fn App.update_button(mut a: App, at: Area) needs { raylib.RL, Lettering, Worksho
 }
 
 /// Closes the game for the version that is ready, unless another one is open. Looks again every two seconds.
-fn App.try_restart(mut a: App) needs { std.sys.Fs } {
+fn App.try_restart(mut a: App) needs { std.sys.Fs, std.os.Libc } {
     let (.Ready { o }, .Some(h)) = (a.update.clone(), a.home.clone()) else { return }
     if a.now < a.again { return }
     a.again = a.now + 2.0
@@ -722,7 +722,7 @@ fn App.try_restart(mut a: App) needs { std.sys.Fs } {
 }
 
 /// Asks whether to update, says what went wrong, and shows how it goes. Until that is over the menu stays locked.
-fn App.ask_update(mut a: App, mut kit: Kit) -> bool needs { raylib.RL, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn App.ask_update(mut a: App, mut kit: Kit) -> bool needs { raylib.RL, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     a.try_restart()
     curtain()
     let room = Lettering.sheet()
@@ -896,7 +896,7 @@ fn outcome(h: Home, n: Update) -> (str, u64) needs { std.sys.Fs } {
 fn launch(h: Home) -> (str, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } { outcome(h, h.look("0.1.4", std.sync.Atomic.new(false))) }
 
 /// One launch where the player says yes.
-fn accept(h: Home) -> (str, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+fn accept(h: Home) -> (str, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.os.Libc } {
     let halt = std.sync.Atomic.new(false)
     let n = h.look("0.1.4", halt)
     if n is .Offered { o, .. } { return outcome(h, h.update(o, halt)) }
@@ -906,7 +906,7 @@ fn accept(h: Home) -> (str, u64) needs { std.sys.Fs, std.sys.Process, std.sys.Cl
 fn on_linux() -> bool { std.os.target() is .Linux }
 
 test "nothing is downloaded before a yes, and then once, however often it takes to put it in place" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         if on_linux() {
             let h = trial_home()?
             let key = publish(h, "new", true)?
@@ -941,7 +941,7 @@ test "nothing is downloaded before a yes, and then once, however often it takes 
 }
 
 test "a package that is right is never given up when unpacking it fails, nor downloaded again" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         if on_linux() {
             // `chmod` stands for the unpacking on all three systems. It fails as often as `bad` has lines.
             let h = trial_home()?
@@ -987,7 +987,7 @@ test "on the Mac an image that an earlier start left open is closed first, and n
 }
 
 test "a package that is wrong never takes the game's place, and one that was put right does" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         if on_linux() {
             let h = trial_home()?
             let _ = publish(h, "bad", false)?
@@ -1004,7 +1004,7 @@ test "a package that is wrong never takes the game's place, and one that was put
 }
 
 test "a download that is stopped halfway goes, and one that is whole stays" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.os.Libc, std.sys.Host, std.tasks.PoolTasks } {
         if on_linux() {
             let h = trial_home()?
             let _ = publish(h, "new", true)?
@@ -1087,7 +1087,7 @@ test "a new try after a cancel isn't stopped by it" {
 }
 
 test "a small package makes the new version, and one that doesn't fit leads to the question about the whole one" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         if on_linux() {
             let words = "the old one, renewed"
             // Fits, is another file than published, was made for another old version, makes something else, or can't be read.
@@ -1117,7 +1117,7 @@ test "a small package makes the new version, and one that doesn't fit leads to t
 }
 
 test "of two open games only one makes the small update, and the other one touches nothing of it" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         if on_linux() {
             let h = trial_home()?
             let dir = folder_of(h.game)
@@ -1142,7 +1142,7 @@ test "of two open games only one makes the small update, and the other one touch
 }
 
 test "a disk without room for the update costs no download" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         if on_linux() {
             let h = trial_home()?
             let _ = publish(h, "new", true)?
@@ -1205,7 +1205,7 @@ fn came_back(h: Home) -> bool needs { std.sys.Fs, std.sys.Clock } {
 }
 
 test "the old game goes when the new one has its window, and comes back when that never opens" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         if on_linux() {
             let good = trial_home()?
             let key = staged(good, "rm ${good.game}.trial")?
@@ -1228,7 +1228,7 @@ test "the old game goes when the new one has its window, and comes back when tha
 }
 
 test "a change of versions that fails starts the old game, which says so once and downloads nothing again" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         if on_linux() {
             let h = trial_home()?
             let key = publish(h, "new", true)?
@@ -1305,7 +1305,7 @@ test "the parts of a game change place whole or not at all, and a change that br
 }
 
 test "every open game holds the lock, and only one that is alone gets it whole" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let h = trial_home()?
         if on_linux() {
             let (one, two) = (h.hold(.SharedNonBlocking), h.hold(.SharedNonBlocking))

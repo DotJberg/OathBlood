@@ -9,7 +9,7 @@ pub enum Way {
     Far { server: str, code: str, pass: str }
 }
 
-fn Way.wire(way: Way, now: u64) -> Wire needs { std.sys.Net } {
+fn Way.wire(way: Way, now: u64) -> Wire needs { std.sys.Net, std.os.Libc } {
     match way {
         .Near { ip, port } => Wire.dial(std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(ip), port), now) catch { std.sys.IoError { .. } => Wire.unused() }
         .Far { server, code, pass } => Call.Join { code: code.clone(), pass: pass.clone() }.wire(server, now)
@@ -143,7 +143,7 @@ fn Guest.fresh(way: Way, move wire: Wire, move witness: Witness, now: u64) -> Gu
 pub fn Guest.server(g: Guest) -> str { if g.way is .Far { server, .. } { server.clone() } else { "" } }
 
 /// Calls the host and introduces the player.
-pub fn Guest.join(way: Way, book: rules.Book, name: str, now: u64) -> Guest needs { std.sys.Net, std.sys.Random } fails { std.os.Errno } {
+pub fn Guest.join(way: Way, book: rules.Book, name: str, now: u64) -> Guest needs { std.sys.Net, std.sys.Random, std.os.Libc } fails { std.os.Errno } {
     let salt = random_text()?
     let g = Guest.fresh(way, way.wire(now), Witness { pledge: "", seat: 0, salt, army: [] }, now)
     g.chance = random_text()?
@@ -256,7 +256,7 @@ pub fn Guest.next_view(mut g: Guest) -> Option<rules.View> { g.views.pop_front()
 pub fn Guest.next_is(g: Guest, player: u64) -> bool { if g.views.back() is .Some(v) { v.turn == player } else { false } }
 pub fn Guest.behind(g: Guest) -> bool { !g.views.is_empty() }
 
-pub fn Guest.pump(mut g: Guest, now: u64) needs { std.sys.Net } {
+pub fn Guest.pump(mut g: Guest, now: u64) needs { std.sys.Net, std.os.Libc } {
     g.napped = now > g.now + NAP
     g.now = now
     if g.ended is .Some(_) { return }
@@ -290,7 +290,7 @@ fn Guest.excuse(g: Guest) -> str {
 }
 
 /// Keeps trying to reach the host for as long as a seat is kept.
-fn Guest.call_again(mut g: Guest) needs { std.sys.Net } {
+fn Guest.call_again(mut g: Guest) needs { std.sys.Net, std.os.Libc } {
     if g.lost is .None {
         g.lost = .Some(g.now)
         g.proof = false
@@ -324,7 +324,7 @@ const CUT_OFF: str = "You were cut off for too long. Join again with the same in
 /// The host isn't there, or not yet.
 fn Guest.miss(mut g: Guest) { if g.lost is .Some(since) && g.now < since + PROMPT { g.proof = true } }
 
-fn Guest.hear(mut g: Guest, move news: News) needs { std.sys.Net } {
+fn Guest.hear(mut g: Guest, move news: News) needs { std.sys.Net, std.os.Libc } {
     match move news {
         .Refused { why } => {
             // The others still play, so the room is there.
@@ -423,7 +423,7 @@ fn Guest.hear(mut g: Guest, move news: News) needs { std.sys.Net } {
 }
 
 /// Takes the place the host gave, with everything the room has agreed on.
-fn Guest.sit(mut g: Guest, seat: u64, key: str, move game: Game, pledge: str, move chairs: Vec<Chair>, move lot: Lot) needs { std.sys.Net } {
+fn Guest.sit(mut g: Guest, seat: u64, key: str, move game: Game, pledge: str, move chairs: Vec<Chair>, move lot: Lot) needs { std.sys.Net, std.os.Libc } {
     if g.witness.pledge.is_empty() {
         g.witness.pledge = pledge.clone()
     } else if pledge != g.witness.pledge {
@@ -458,7 +458,7 @@ const MOST_DEALS: u64 = 3
 pub fn Guest.invited_back(g: Guest) -> bool { g.room is .Some(_) }
 
 /// Goes back to the room after a match, to the same place. Call it when the player has seen the result.
-pub fn Guest.again(mut g: Guest) needs { std.sys.Net } {
+pub fn Guest.again(mut g: Guest) needs { std.sys.Net, std.os.Libc } {
     let .Some(.Lobby { seat, key, game, pledge, chairs, lot }) = std.mem.take(mut g.room) else { return }
     g.started = false
     g.playing = false
@@ -512,7 +512,7 @@ pub fn Game.sound(g: Game) -> bool { g.points > 0 && g.points <= MOST_POINTS && 
 fn Game.terms(g: Game) -> str { hex(std.json.encode(Game { timer: 0, draw: if g.same { g.draw } else { .None }, ..g.clone() })) }
 
 /// Takes the seat the host gave for the match.
-fn Guest.take_part(mut g: Guest, move game: Game, move c: Cast) needs { std.sys.Net } {
+fn Guest.take_part(mut g: Guest, move game: Game, move c: Cast) needs { std.sys.Net, std.os.Libc } {
     let fits = c.players >= 2 && c.players <= game.board.sides(game.goal) && c.player < c.players && c.teams.len() == c.players && c.names.len() == c.players
     if !fits || c.teams.find_index({ t => t >= c.players }) is .Some(_) { return g.stop("The host started a match that can't exist.") }
     g.points = game.points
@@ -532,7 +532,7 @@ pub fn Guest.begin(g: Guest, book: rules.Book) -> rules.Match fails { rules.Ille
     rules.Match.new(game.board, book, rules.Setup { goal: game.goal, armies: [[] for _ in g.teams], teams: g.teams.clone(), seed: 0 })
 }
 
-fn Guest.stop(mut g: Guest, why: str) needs { std.sys.Net } {
+fn Guest.stop(mut g: Guest, why: str) needs { std.sys.Net, std.os.Libc } {
     g.ended = .Some(why.clone())
     g.wire.close()
 }
@@ -555,7 +555,7 @@ pub fn Guest.judge(mut g: Guest, book: rules.Book) -> Option<str> {
 pub fn Guest.abandoned_pay(g: Guest) -> i32 { if g.won && !g.aside { rules.pay(g.points, g.sides, g.round, true) } else { 0 } }
 
 /// Gives up the seat for good.
-pub fn Guest.leave(mut g: Guest) needs { std.sys.Net } {
+pub fn Guest.leave(mut g: Guest) needs { std.sys.Net, std.os.Libc } {
     g.witness.left = true
     g.away_for_good = g.aside
     g.ask(.Leave)
@@ -563,10 +563,10 @@ pub fn Guest.leave(mut g: Guest) needs { std.sys.Net } {
 }
 
 /// Leaves the match but not the room: gives up what is left of it and keeps the line, to be there for the next one.
-pub fn Guest.sit_out(mut g: Guest) needs { std.sys.Net } {
+pub fn Guest.sit_out(mut g: Guest) needs { std.sys.Net, std.os.Libc } {
     if !g.witness.left { g.leave() }
     g.aside = true
     g.views.clear()
 }
 
-pub fn Guest.close(mut g: Guest) needs { std.sys.Net } { g.wire.close() }
+pub fn Guest.close(mut g: Guest) needs { std.sys.Net, std.os.Libc } { g.wire.close() }

@@ -50,7 +50,7 @@ fn Battle.recall(mut b: Battle) {
 }
 
 /// One frame of it, until everything was shown or the player has seen enough.
-fn Battle.relive(mut b: Battle, book: rules.Book, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+fn Battle.relive(mut b: Battle, book: rules.Book, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } fails { rules.Illegal } {
     let over = key('R')
     for r in mut b.recalled {
         over = r.frame(book, mut Line {}, mut kit)? || over

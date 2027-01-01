@@ -25,18 +25,18 @@ fn far(t: Table) -> Way { way_to(t.invite()) ?? .Near { ip: 0, port: 0 } }
 fn near(t: Table) -> Way { .Near { ip: 0x7f000001, port: t.port } }
 
 /// A guest calling a table on this computer.
-fn caller(t: Table, book: rules.Book, name: str) -> Guest needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { std.sys.IoError, std.os.Errno } {
+fn caller(t: Table, book: rules.Book, name: str) -> Guest needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { std.sys.IoError, std.os.Errno } {
     Guest.join(near(t), book, name, std.sys.Clock.now())?
 }
 
 /// Moves messages both ways for a moment, long enough for a lobby that waits to tell everyone.
-fn settle(mut t: Table, mut g: Guest, book: rules.Book) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+fn settle(mut t: Table, mut g: Guest, book: rules.Book) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs, std.os.Libc } {
     let none: Vec<Relay> = []
     settle_through(mut none, mut t, mut g, book)
 }
 
 /// The same, with a relay in between if there is one.
-fn settle_through(mut relay: Vec<Relay>, mut t: Table, mut g: Guest, book: rules.Book) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs } {
+fn settle_through(mut relay: Vec<Relay>, mut t: Table, mut g: Guest, book: rules.Book) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs, std.os.Libc } {
     // A connection can take a quarter of a second, so the moment only begins once every call got through.
     let quiet: u64 = 0
     for _ in 0..1000u64 {
@@ -102,7 +102,7 @@ fn advice(m: rules.Match, player: u64, mut bot: rules.Bot) -> rules.Order fails 
 }
 
 /// Two computer players play a whole match, one of them as a guest, and the guest checks the record.
-fn whole_match(mut relay: Vec<Relay>, mut t: Table, mut g: Guest, book: rules.Book) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs } fails { rules.Illegal } {
+fn whole_match(mut relay: Vec<Relay>, mut t: Table, mut g: Guest, book: rules.Book) needs { std.sys.Net, std.sys.Random, std.sys.Clock, std.sys.Fs, std.os.Libc } fails { rules.Illegal } {
     settle_through(mut relay, mut t, mut g, book)
     assert g.seat == 1 && g.chairs[0].name == "Host" && t.missing() is .Some(_)
     // The host's last points buy extras, and the guest's record must show the same.
@@ -153,7 +153,7 @@ fn whole_match(mut relay: Vec<Relay>, mut t: Table, mut g: Guest, book: rules.Bo
 }
 
 test "a whole match over the network, checked afterwards" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let book = book()?
         let t = lobby(book, "Host")?
         let g = caller(t, book, "Guest")?
@@ -183,7 +183,7 @@ test "a whole match over the network, checked afterwards" {
 }
 
 test "a friend and the host hold a shrine against waves, and it all adds up afterwards" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let book = book()?
         let row = "...........\n"
         let board = rules.parse_board("w", "name: w\npoints: 400\nmode: waves 3\nstart: 3 4 2 2 5 5\nstart: 6 4 2 2 5 5\nmap:\n$row$row$row$row$row.....S.....\n$row$row$row$row$row")?
@@ -207,7 +207,7 @@ test "a friend and the host hold a shrine against waves, and it all adds up afte
 }
 
 test "friends in other homes play through the relay" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let book = book()?
         let relay: Vec<Relay> = [Relay.open(0, "", "", std.sys.Clock.now())?]
         let t = lobby(book, "Host")?
@@ -250,7 +250,7 @@ test "friends in other homes play through the relay" {
 }
 
 test "the relay hangs up on nonsense and keeps lobbies apart" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let book = book()?
         let relay: Vec<Relay> = [Relay.open(0, "", "", std.sys.Clock.now())?]
         let one = lobby(book, "One")?
@@ -295,7 +295,7 @@ test "the relay hangs up on nonsense and keeps lobbies apart" {
 }
 
 test "the door stays shut for the wrong people" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let book = book()?
         let t = lobby(book, "Host")?
         let other = rules.Book { units: rules.parse_units(UNITS)?, matchups: rules.parse_matchups(MATCHUPS.replace("200", "150"))? }
@@ -368,7 +368,7 @@ test "the door stays shut for the wrong people" {
 }
 
 test "guests can't move other people's squads" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let book = book()?
         let t = lobby(book, "Host")?
         let g = caller(t, book, "Guest")?

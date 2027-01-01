@@ -316,11 +316,11 @@ fn listen_from(first: u16) -> (i32, u16) needs { std.sys.Net, std.sys.Env } fail
 pub fn Table.online(t: Table) -> bool { t.friends }
 
 /// Whether friends can come in from the home network, with the code of this computer's address.
-pub fn Table.at_home(t: Table) -> bool { t.listener >= 0 }
+pub fn Table.at_home(t: Table) -> bool { t.listener != -1 }
 
 /// Lets friends in from the home network too. Only when the host asks for it.
 pub fn Table.open_at_home(mut t: Table) needs { std.sys.Net, std.sys.Env } fails { std.sys.IoError } {
-    if !t.friends || t.listener >= 0 { return }
+    if !t.friends || t.listener != -1 { return }
     let (listener, port) = listen_from(t.port)?
     t.listener = listener
     t.port = port
@@ -548,7 +548,7 @@ pub fn Table.missing(t: Table) -> Option<str> {
 /// Lets people in, moves messages, and answers the lobby ones. Returns orders for the match, with
 /// the player number of who gave each. Some come from the table: a turn that took too long, and players who
 /// left. Give them all to `obey`, then call `catch_up`.
-pub fn Table.pump(mut t: Table, book: rules.Book, now: u64) -> Vec<(u64, rules.Order)> needs { std.sys.Net, std.sys.Random } {
+pub fn Table.pump(mut t: Table, book: rules.Book, now: u64) -> Vec<(u64, rules.Order)> needs { std.sys.Net, std.sys.Random, std.os.Libc } {
     // A match alone starts before the first call.
     let first = t.now == 0
     t.now = now
@@ -584,7 +584,7 @@ pub fn Table.pump(mut t: Table, book: rules.Book, now: u64) -> Vec<(u64, rules.O
 }
 
 /// Handles everything one guest sent, and notices when their line breaks.
-fn Table.listen_to(mut t: Table, i: u64, book: rules.Book, mut orders: Vec<(u64, rules.Order)>) needs { std.sys.Net } {
+fn Table.listen_to(mut t: Table, i: u64, book: rules.Book, mut orders: Vec<(u64, rules.Order)>) needs { std.sys.Net, std.os.Libc } {
     t.seats[i].wire.pump(t.now)
     if t.seats[i].closed { t.seats[i].wire.shut("the host closed their place") }
     let asked: Vec<Ask> = []
@@ -744,8 +744,8 @@ fn Table.report(mut t: Table) {
 }
 
 /// Accepts connections and seats whoever plays by the same rules.
-fn Table.greet(mut t: Table, now: u64) needs { std.sys.Net, std.sys.Random } {
-    if t.listener >= 0 {
+fn Table.greet(mut t: Table, now: u64) needs { std.sys.Net, std.sys.Random, std.os.Libc } {
+    if t.listener != -1 {
         let fd = std.os.from_raw(t.listener)
         // At most a few strangers at the door at once.
         while t.door.len() < 8 {
@@ -1089,7 +1089,7 @@ pub fn Table.publish(mut t: Table, m: rules.Match) {
 
 /// Back to the room after a match, with everybody who is still there in their place and the same invite. The luck
 /// is promised anew, so everyone brings an army again. Call it when the host has seen the result.
-pub fn Table.again(mut t: Table) needs { std.sys.Net, std.sys.Random } fails { std.os.Errno } {
+pub fn Table.again(mut t: Table) needs { std.sys.Net, std.sys.Random, std.os.Libc } fails { std.os.Errno } {
     if !(t.phase is .Over) { return }
     let (secret, lot, salt) = (random_text()?, random_text()?, random_text()?)
     // The last lines of this match go now, and the next match gets a log of its own.
@@ -1157,7 +1157,7 @@ pub fn Table.call_off(mut t: Table) {
 }
 
 /// Ends the match and closes the room for everyone, because the host wants to go.
-pub fn Table.leave(mut t: Table) needs { std.sys.Net } {
+pub fn Table.leave(mut t: Table) needs { std.sys.Net, std.os.Libc } {
     if t.phase is .Placing | .Playing { t.note_abandoned() }
     for i in 1..t.seats.len() {
         t.tell(i, .Bye)
@@ -1172,8 +1172,8 @@ pub fn Table.leave(mut t: Table) needs { std.sys.Net } {
     t.post.pump(t.now)
 }
 
-pub fn Table.close(mut t: Table) needs { std.sys.Net } {
-    if t.listener >= 0 { std.sys.Net.close_quiet(std.os.from_raw(t.listener)) }
+pub fn Table.close(mut t: Table) needs { std.sys.Net, std.os.Libc } {
+    if t.listener != -1 { std.sys.Net.close_quiet(std.os.from_raw(t.listener)) }
     t.listener = -1
     t.friends = false
     for s in mut t.seats { s.wire.close() }

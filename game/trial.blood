@@ -298,7 +298,7 @@ fn posed(book: rules.Book, board: rules.Board, move all: Vec<Posed>, siege: bool
 fn Battle.posed_as(b: Battle, book: rules.Book, unit: str) -> u64 { b.m.squads.find_index({ q => q.owner == b.me && book.units[q.kind].id == unit }) ?? 0 }
 
 /// The first thing in a frame.
-fn Trial.step(mut t: Trial, mut a: App, mut battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, raylib.Pixels, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+fn Trial.step(mut t: Trial, mut a: App, mut battle: Option<Battle>, mut kit: Kit) needs { raylib.RL, raylib.Pixels, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } {
     kit.tick = TICK
     kit.settings.vsync = false
     if t.left.is_empty() { return a.quit = true }

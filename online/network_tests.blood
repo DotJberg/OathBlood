@@ -14,7 +14,7 @@ bundle Sky = { Street, std.sim.ClockCtrl, std.sim.NetCtrl }
 fn slow(ms: u64) needs { std.sim.NetCtrl } { std.sim.Env.set_net_faults(std.sim.NetFaults { base_delay_ns: ms * 1_000_000 }) }
 
 /// Calls until the server says something or the game gives up. What the caller hears, and after how many seconds.
-fn ring(mut g: Gate, mut r: Relay, move up: Uplink, line: str, mut now: u64) -> (Uplink, str, u64) needs { Sky } {
+fn ring(mut g: Gate, mut r: Relay, move up: Uplink, line: str, mut now: u64) -> (Uplink, str, u64) needs { Sky, std.os.Libc } {
     let phone = Phone { wire: Call.Host.wire(line, now), up, line: line.clone() }
     let began = now
     let heard: Option<str> = .None
@@ -39,7 +39,7 @@ fn place(hosts: Vec<str>) -> Place { Place { host: "blood.test", hosts: hosts.cl
 test "a line as slow as a satellite's gets through, and a dead address doesn't keep the caller from the next" {
     let answers: std.sync.Channel<Place> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move answers)
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         provide { Guide.Told(answers), Callers.Near, std.sys.TlsRoots.Live } {
             let now = std.sys.Clock.now()
             let g = Gate.open(std.sys.SocketAddr.localhost(0), new_key()?, false, now)?
@@ -102,7 +102,7 @@ test "a line as slow as a satellite's gets through, and a dead address doesn't k
 test "a login page in the server's place is told apart from another server" {
     let answers: std.sync.Channel<Place> = std.sync.Channel.new(0)
     defer std.sync.Channel.release(move answers)
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         provide { Guide.Told(answers), Callers.Near, std.sys.TlsRoots.Live } {
             let now = std.sys.Clock.now()
             for (says, hears) in [("HTTP/1.1 302 Found\r\n\r\n", LOGIN), ("SSH-2.0-OpenSSH", STRANGER)] {
@@ -127,7 +127,7 @@ test "a login page in the server's place is told apart from another server" {
 
 test "what goes wrong with the secure line reaches the player in whole" {
     for why in [LOGIN, STRANGER, NO_MARK, SILENT, UNREACHED] { assert Wire { why: why.clone(), ..Wire.unused() }.excuse() == why }
-    provide { std.sys.Host, Guide.Here } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here } {
         // Whoever answers there doesn't speak TLS.
         let now = std.sys.Clock.now()
         let other = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
@@ -151,7 +151,7 @@ test "what goes wrong with the secure line reaches the player in whole" {
 }
 
 test "a server that isn't running yet on this computer is called again for a moment, not for long" {
-    provide { std.sys.Host, Guide.Here } {
+    provide { std.os.Libc, std.sys.Host, Guide.Here } {
         let now = std.sys.Clock.now()
         let gone = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         let port = std.sys.Net.local_port(gone) catch { std.sys.IoError { .. } => 0u16 }
@@ -189,7 +189,7 @@ test "networks inside this computer come last, and IPv4 has a way out of a netwo
 }
 
 test "an order given as the clock runs out still counts on a slow line, and a player hears that it is slow" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let ann = w.player(0)
         w.until_open(ann)
@@ -218,7 +218,7 @@ test "an order given as the clock runs out still counts on a slow line, and a pl
 }
 
 test "an order that comes after the time was up doesn't count in a later go" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let ann = w.player(0)
         w.until_open(ann)
@@ -254,7 +254,7 @@ test "games that don't say what they have seen still understand each other" {
 }
 
 test "a guest's clock is right again when the host's game was closed in the middle of the turn" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let (ann, me) = (w.player(0), w.table.me())
         w.until_open(ann)
@@ -281,7 +281,7 @@ test "a guest's clock is right again when the host's game was closed in the midd
 }
 
 test "a stopped host doesn't call the server, and calls at once when asked again" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let book = book()?
         // Not on this computer, so the call waits for a line that nobody carries here.
         let t = Table.open(small()?, book, "Host", true, "relay.example:1")?
@@ -303,7 +303,7 @@ test "a stopped host doesn't call the server, and calls at once when asked again
 }
 
 test "whoever loses the line in the room keeps their place and is back by themselves" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         for logs in [Option<str>.None, .Some("")] {
             let w = World.new(small()?, logs)?
             w.wait(2)
@@ -332,7 +332,7 @@ test "whoever loses the line in the room keeps their place and is back by themse
 }
 
 test "long news go over the line as what changed, and come out whole" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let w = World.duel(60)?
         let view = std.json.encode(w.m[0].view_for(w.m[0].players[w.player(0)].team, w.table.game.board))
         let (host, guest) = (Wire.uplink(w.now), Wire.uplink(w.now))

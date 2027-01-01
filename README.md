@@ -22,11 +22,11 @@ OathBlood is written in the language [Blood](https://blood-lang.org) and has its
 
 ## Build it
 
-Install Blood 0.0.25: `curl -fsSL https://blood-lang.org/install.sh | sh`, then put `~/.blood/bin` on your `PATH`.
+Install Blood 0.0.30: `curl -fsSL https://blood-lang.org/install.sh | sh`, then put `~/.blood/bin` on your `PATH`.
 
 - **Linux** (Ubuntu/Debian): `sudo apt install clang libx11-dev libxrandr-dev libxinerama-dev libxcursor-dev libxi-dev libgl-dev`
 - **macOS** 15+ on Apple silicon: `xcode-select --install`
-- **Windows** 10/11: see [Blood's guide](https://github.com/anomalyco/blood/blob/v0.0.25/docs/windows-bootstrap.md)
+- **Windows** 10/11: see [Blood's guide](https://github.com/anomalyco/blood/blob/v0.0.30/docs/windows-bootstrap.md)
 
 From this folder:
 

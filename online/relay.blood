@@ -34,7 +34,7 @@ pub enum Call {
 
 /// A line to the relay that starts with what the caller wants. An `Uplink` carries it and encrypts it, except to a
 /// relay on this computer, such as "localhost:47400".
-pub fn Call.wire(c: Call, relay: str, now: u64) -> Wire needs { std.sys.Net } {
+pub fn Call.wire(c: Call, relay: str, now: u64) -> Wire needs { std.sys.Net, std.os.Libc } {
     let w = Wire.uplink(now)
     let to = Address.of(relay)
     if to.host == HERE && to.mark.is_empty() { w = Wire.dial(std.sys.SocketAddr.localhost(to.port), now) catch { std.sys.IoError { .. } => Wire.unused() } }
@@ -249,8 +249,8 @@ fn Relay.host_of(r: Relay, code: str) -> Option<u64> { r.callers.find_index({ c 
 fn Relay.room_of(r: Relay, code: str) -> Option<u64> { r.rooms.find_index({ room => room.code == code }) }
 
 /// Lets callers in, passes messages on, and hangs up on whoever is done.
-pub fn Relay.pump(mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
-    if r.listener >= 0 {
+pub fn Relay.pump(mut r: Relay, now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.os.Libc } {
+    if r.listener != -1 {
         let fd = std.os.from_raw(r.listener)
         for _ in 0..PASS {
             if !r.has_room() { break }
@@ -321,7 +321,7 @@ fn Relay.note_guest(mut r: Relay, i: u64, now: u64) needs { std.sys.Fs, std.sys.
 }
 
 /// Closes a caller's line and tells whoever needs to know.
-fn Relay.hang_up(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+fn Relay.hang_up(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     r.callers[i].wire.close()
     r.note_guest(i, now)
     let c = r.callers[i].code.clone()
@@ -347,7 +347,7 @@ fn Relay.hang_up(mut r: Relay, i: u64, now: u64) needs { std.sys.Net, std.sys.Fs
 }
 
 /// Handles one message from a caller.
-fn Relay.pass(mut r: Relay, i: u64, text: str, now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock } {
+fn Relay.pass(mut r: Relay, i: u64, text: str, now: u64) needs { std.sys.Net, std.sys.Random, std.sys.Fs, std.sys.Clock, std.os.Libc } {
     let mine = r.callers[i].code.clone()
     if mine.is_empty() {
         let talk = std.json.decode<Talk>(text) catch { std.json.Bad { .. } => Talk {} }
@@ -378,7 +378,7 @@ fn Relay.pass(mut r: Relay, i: u64, text: str, now: u64) needs { std.sys.Net, st
         }
         r.callers[i].wire.most = LONGEST
         // Behind a tunnel the greeting takes one trip there and back, at a `Gate` two.
-        r.callers[i].trip = (now - r.callers[i].came) / (if r.listener >= 0 { 1 } else { 2 })
+        r.callers[i].trip = (now - r.callers[i].came) / (if r.listener != -1 { 1 } else { 2 })
         match hello.call {
             .Host => {
                 let luck = std.sys.Random.bytes(6) catch { std.os.Errno { .. } => { r.callers[i].wire.open = false; return } }
@@ -483,8 +483,8 @@ fn Relay.refuse(mut r: Relay, i: u64, why: str, reason: str) {
 /// The beginning of what someone sent, fit for a log and the window.
 fn head_of(text: str) -> str { plain(text[..text.floor_char_boundary(std.num.min(text.len(), 80))]) }
 
-pub fn Relay.close(mut r: Relay) needs { std.sys.Net } {
-    if r.listener >= 0 { std.sys.Net.close_quiet(std.os.from_raw(r.listener)) }
+pub fn Relay.close(mut r: Relay) needs { std.sys.Net, std.os.Libc } {
+    if r.listener != -1 { std.sys.Net.close_quiet(std.os.from_raw(r.listener)) }
     r.listener = -1
     for c in mut r.callers { c.wire.close() }
 }
@@ -512,7 +512,7 @@ pub fn Table.stop_calls(mut t: Table, stop: bool) {
 }
 
 /// Calls the relay, and calls again when the line breaks.
-fn Table.call_relay(mut t: Table) needs { std.sys.Net } {
+fn Table.call_relay(mut t: Table) needs { std.sys.Net, std.os.Libc } {
     if t.relay.is_empty() || t.post.open || !t.online() || t.given_up() || t.stopped { return }
     if t.post_gone is .None {
         t.post_gone = .Some(t.now)
@@ -541,7 +541,7 @@ pub fn Table.use_relay(mut t: Table, relay: str) {
 }
 
 /// Seats and the door share the host's line to the relay. Hands out what came for each guest.
-fn Table.fetch(mut t: Table, now: u64) needs { std.sys.Net } {
+fn Table.fetch(mut t: Table, now: u64) needs { std.sys.Net, std.os.Libc } {
     t.post.pump(now)
     while t.post.next() is .Some(text) {
         let .Some((who, said)) = addressed(text) else { t.turned_away(text); break }

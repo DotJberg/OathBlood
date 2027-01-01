@@ -283,7 +283,7 @@ fn App.teach(mut a: App) {
     a.go(.Lesson)
 }
 
-fn App.lesson_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+fn App.lesson_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } fails { rules.Illegal } {
     let n = a.lesson
     if std.mem.take(mut a.anew) || a.class.is_empty() {
         let m = lesson_match(a.book, n) catch { rules.BadData { why, .. } => {
@@ -363,7 +363,7 @@ fn Battle.go_on_from(mut b: Battle, old: Battle) {
 }
 
 /// One frame of a lesson: whether it is won and whether it is lost. `back` stays true if there was no choice to take back.
-fn Battle.taught(mut b: Battle, book: rules.Book, n: u64, mut kit: Kit, mut back: bool) -> (bool, bool) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } fails { rules.Illegal } {
+fn Battle.taught(mut b: Battle, book: rules.Book, n: u64, mut kit: Kit, mut back: bool) -> (bool, bool) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } fails { rules.Illegal } {
     if back && b.step_back() { back = false }
     if !b.m.over && b.m.turn == 1 && b.stage.ready() {
         drill(mut b.m, n)?

@@ -3,5 +3,5 @@ Package {
     version: "0.1.0"
     entry: "relay.main"
     ffi: Ffi {}
-    deps: [Dep { name: "online", caps: [.Fs] }]
+    deps: [Dep { name: "online", allow_ffi: true, caps: [.Fs] }]
 }

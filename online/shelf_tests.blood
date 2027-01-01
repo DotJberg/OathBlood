@@ -3,7 +3,7 @@ namespace online
 fn files(folder: str) -> Vec<str> needs { std.sys.Fs } fails { std.sys.IoError } { [f.name.clone() for f in std.sys.Fs.list(folder)?] }
 
 test "a match leaves a log that people can read and that plays again" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let folder = std.r#test.TempDir.with_prefix("logs")?.keep()
         let w = World.new(Game { timer: 0, ..small()? }, .Some(folder.clone()))?
         w.wait(2)

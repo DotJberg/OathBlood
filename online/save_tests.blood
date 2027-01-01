@@ -42,7 +42,7 @@ fn Copy.tell(mut c: Copy, mut t: Table, p: u64) {
 
 /// Plays the same match twice, once in one go and once closed and opened again after every 17th order. Nearly all of the
 /// time goes into thinking, so both copies think at once.
-fn goes_on(map: str, goal: rules.Goal, levels: Vec<rules.Level>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks } fails { std.sys.IoError, std.os.Errno, std.Malformed, rules.BadData, Unusable } {
+fn goes_on(map: str, goal: rules.Goal, levels: Vec<rules.Level>) needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.tasks.Tasks, std.os.Libc } fails { std.sys.IoError, std.os.Errno, std.Malformed, rules.BadData, Unusable } {
     let book = rules.Book { units: rules.parse_units(std.sys.Fs.read_text("data/units.txt")?)?, matchups: rules.parse_matchups(std.sys.Fs.read_text("data/matchups.txt")?)? }
     let (t, m) = alone(book, map, goal, levels, 5)?
     // The one that is closed. Its file is all it takes along.
@@ -81,19 +81,19 @@ fn goes_on(map: str, goal: rules.Goal, levels: Vec<rules.Level>) needs { std.sys
 }
 
 test "a siege alone goes on as if it had never stopped" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.tasks.PoolTasks } { goes_on("border-fort", .Siege, [.Hard])? }
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.tasks.PoolTasks } { goes_on("border-fort", .Siege, [.Hard])? }
 }
 
 test "waves alone go on as if they had never stopped" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.tasks.PoolTasks } { goes_on("thirteenth-night", .Waves, [.Hard, .Easy, .Normal])? }
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.tasks.PoolTasks } { goes_on("thirteenth-night", .Waves, [.Hard, .Easy, .Normal])? }
 }
 
 test "a match alone against three goes on as if it had never stopped" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.tasks.PoolTasks } { goes_on("four-rivers", .Shrines, [.Hard, .Normal, .Easy])? }
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore(), std.tasks.PoolTasks } { goes_on("four-rivers", .Shrines, [.Hard, .Normal, .Easy])? }
 }
 
 test "a match with extras goes on with them" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let book = book()?
         let t = Table.open(small()?, book, "Ann", false, "")?
         t.bring_with([0, 1], rules.EXTRA_BANNER | rules.EXTRA_SHIELDS)
@@ -114,7 +114,7 @@ test "a match with extras goes on with them" {
 }
 
 test "a file that is damaged or from other rules is refused in words" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let book = book()?
         let t = Table.open(small()?, book, "Ann", false, "")?
         t.bring([0])
@@ -162,7 +162,7 @@ test "a file that is damaged or from other rules is refused in words" {
 }
 
 /// Why a file is no use, or nothing.
-fn says(book: rules.Book, file: str) -> str needs { std.sys.Env, std.sys.Net } {
+fn says(book: rules.Book, file: str) -> str needs { std.sys.Env, std.sys.Net, std.os.Libc } {
     try {
         let (t, _) = Table.resume(file, book, "", 0)?
         t.close()
@@ -171,7 +171,7 @@ fn says(book: rules.Book, file: str) -> str needs { std.sys.Env, std.sys.Net } {
 }
 
 test "a match alone has time to place squads, and closing the game doesn't turn the clock back" {
-    provide { InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
+    provide { std.os.Libc, InMemory, std.sim.SimTapeStore(), std.sim.SimClockStore(), std.sim.SimNetStore() } {
         let book = book()?
         let t = Table.open(small()?, book, "Ann", false, "")?
         t.set_timer(60)

@@ -279,7 +279,7 @@ fn Battle.look_back(b: Battle, book: rules.Book, line: Line, points: i32) -> Aft
     After { m: b.m.clone(), star, called, me: b.me, names: b.stage.names.clone(), raw: b.names.clone(), tale, prize: b.prize, pay, verdict: b.verdict.clone(), cut, again, tape }
 }
 
-fn App.after_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random } {
+fn App.after_screen(mut a: App, mut kit: Kit) needs { raylib.RL, raylib.Pixels, Lettering, Workshop, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.os.Libc } {
     wall()
     let t = a.now - a.since
     // With friends the room is still there, and the way back leads to it.

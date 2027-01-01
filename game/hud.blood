@@ -405,7 +405,7 @@ fn Battle.goal_line(b: Battle) -> str {
 }
 
 test "the sheet before a match says what wins it, on every map and in every mode" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let a = load()?
         a.name = "Ada"
         for n in 0..a.boards.len() {

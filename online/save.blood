@@ -159,7 +159,7 @@ fn Table.follow_file(mut t: Table, mut m: rules.Match, lines: Vec<str>) fails { 
 }
 
 /// Goes on with a match from its file. Everyone else is away until they call again.
-pub fn Table.resume(text: str, book: rules.Book, relay: str, now: u64) -> (Table, rules.Match) needs { std.sys.Env, std.sys.Net } fails { Unusable, std.sys.IoError } {
+pub fn Table.resume(text: str, book: rules.Book, relay: str, now: u64) -> (Table, rules.Match) needs { std.sys.Env, std.sys.Net, std.os.Libc } fails { Unusable, std.sys.IoError } {
     let lines = text.lines()
     let s = read_start(lines, book)?
     // Nobody comes back to a match alone against computers.

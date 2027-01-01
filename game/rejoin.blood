@@ -41,7 +41,7 @@ fn forget(hosted: bool) needs { std.sys.Env, std.sys.Fs } { if match_file(hosted
 fn drop_file(path: str) needs { std.sys.Fs } { std.sys.Fs.remove(path) catch { std.sys.IoError { .. } => {} } }
 
 /// Lets the version that takes over have the match that waits.
-fn App.unlock(mut a: App) needs { std.sys.Fs } {
+fn App.unlock(mut a: App) needs { std.sys.Fs, std.os.Libc } {
     if a.lock >= 0 { std.sys.Fs.close_quiet(std.os.from_raw(a.lock)) }
     a.lock = -1
 }
@@ -90,7 +90,7 @@ fn App.shelve(mut a: App, path: str, why: str) needs { std.sys.Fs } {
 }
 
 /// Opens the match alone that waits. `.None` if it can't go on, and then the notice says why.
-fn App.unpack(mut a: App) -> Option<(online.Table, rules.Match)> needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn App.unpack(mut a: App) -> Option<(online.Table, rules.Match)> needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } {
     a.waiting = .None
     a.notice = ""
     let path = file_of("alone")?
@@ -104,7 +104,7 @@ fn App.unpack(mut a: App) -> Option<(online.Table, rules.Match)> needs { std.sys
 }
 
 /// Goes on with the match alone. The choices for the next one are those of this one, so "Fight again" means the same.
-fn App.go_on(mut a: App) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn App.go_on(mut a: App) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } {
     let (t, m) = a.unpack() ?? return
     a.clock = t.game.timer
     let levels = t.sitters()
@@ -122,7 +122,7 @@ fn App.go_on(mut a: App) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sy
 }
 
 /// Leaves the match alone so that it waits. False if it can't be saved.
-fn App.put_by(mut a: App) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn App.put_by(mut a: App) -> bool needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } {
     a.pen.again = 0
     a.remember()
     if !a.kept || !a.pen.text.is_empty() { return false }
@@ -170,7 +170,7 @@ fn Battle.recollect(mut b: Battle, book: rules.Book, t: Tape) {
 }
 
 /// Ends the match that waits as if the player had left it through its menu.
-fn App.let_go(mut a: App) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn App.let_go(mut a: App) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } {
     let (t, m) = a.unpack() ?? return
     // The next match keeps its size, and a lobby that is open stays open.
     let (points, same) = (a.points, a.same)
@@ -188,7 +188,7 @@ fn App.let_go(mut a: App) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.s
 }
 
 /// Asks before a new match takes the place of the one that waits.
-fn App.ask_replace(mut a: App) -> bool needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock } {
+fn App.ask_replace(mut a: App) -> bool needs { raylib.RL, Lettering, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Random, std.sys.Clock, std.os.Libc } {
     let .Some(w) = a.waiting else { return true }
     curtain()
     let middle = Lettering.sheet().w / 2
@@ -206,7 +206,7 @@ fn App.ask_replace(mut a: App) -> bool needs { raylib.RL, Lettering, std.sys.Env
 }
 
 /// Saves what is new about an online match, then moves its messages. Call it once a frame, before anything else.
-fn App.carry(mut a: App, move up: online.Uplink) -> online.Uplink needs { std.sys.Net, online.Guide, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn App.carry(mut a: App, move up: online.Uplink) -> online.Uplink needs { std.sys.Net, online.Guide, std.sys.TlsRoots, std.sys.Random, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } {
     a.remember()
     a.line.carry(move up, a.relay)
 }
@@ -290,7 +290,7 @@ fn App.waiting_match(mut a: App) -> Option<Offer> needs { std.sys.Clock, std.sys
     a.offer
 }
 
-fn App.rejoin(mut a: App, o: Offer) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+fn App.rejoin(mut a: App, o: Offer) needs { std.sys.Net, std.sys.Clock, std.sys.Env, std.sys.Fs, std.os.Libc } {
     a.offer = .None
     a.notice = ""
     let now = std.sys.Clock.now()
@@ -473,7 +473,7 @@ test "the file of a match is for its owner alone" {
 }
 
 /// What the system does when a game is closed.
-fn App.closes(mut a: App) needs { std.sys.Fs, std.sys.Net } {
+fn App.closes(mut a: App) needs { std.sys.Fs, std.sys.Net, std.os.Libc } {
     a.line.hang_up()
     std.sys.Fs.close_quiet(std.os.from_raw(a.lock))
     a.lock = -1
@@ -502,7 +502,7 @@ test "after a restart the army of the last match is chosen again, with its name"
 }
 
 test "a match that ends pays once and stands among the past ones at once, and a full disk loses nothing" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let save = "${std.r#test.TempDir.with_prefix("ends")?.keep()}/save.json"
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
             let a = load()?
@@ -554,7 +554,7 @@ test "a match that ends pays once and stands among the past ones at once, and a 
 }
 
 test "a match alone waits for the next start, goes on as it was, and is only left when the player says so" {
-    provide { std.sys.Host } {
+    provide { std.os.Libc, std.sys.Host } {
         let save = "${std.r#test.TempDir.with_prefix("waits")?.keep()}/save.json"
         provide { std.sys.Env.Overlay(std.sys.EnvPatch.new().set("BLOOD_GAME_SAVE", save)?) } {
             let a = load()?
