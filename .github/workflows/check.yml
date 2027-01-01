@@ -9,6 +9,9 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+env:
+  # The longest test takes over the usual 30 seconds on GitHub's Mac.
+  BLOOD_TEST_TIMEOUT_MS: 120000
 concurrency:
   # A push must not stop the nightly run.
   group: ${{ github.ref }}-${{ github.event_name }}
