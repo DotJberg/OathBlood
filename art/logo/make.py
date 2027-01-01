@@ -4,7 +4,7 @@
 
 Writes, with outlines only and no live text:
   art/logo/oathblood-{line,stacked}-on-{dark,light}.svg   the name in one line and in two, for dark and for light pages
-  art/logo/icon.svg                                       the O with the drop on a dark square
+  art/logo/icon.svg                                       OB on a dark square, with the drop in the O
   docs/logo-on-{dark,light}.svg                           the one line again, for the README
   data/art/interface/title.png                            the two lines for the title screen: pale stone and red wax,
                                                           cut and lit like the buttons of art/interface.py
@@ -133,12 +133,13 @@ def lettering(oath):
 
 
 def icon():
-    """The O with the drop, heavier, on the dark square that a taskbar needs."""
-    o = drop_o(124)
-    x0, y0, x1, y1 = o.bounds
-    k = 800 / (x1 - x0)
+    """OB on the dark square that a taskbar needs: a pale O with the drop as its inside, and a red B."""
+    o, b = set_line([drop_o(), letter("B")], 130)   # closer than in the name, to be larger
+    piece = [(o, PALE), (b, RED)]
+    x0, y0, x1, y1 = bounds(piece)
+    k = 840 / (x1 - x0)
     square = box(0, 0, 1000, 1000).buffer(-150).buffer(150)
-    return [(square, DARK)] + move([(o, RED)], 500 - (x0 + x1) / 2 * k, 500 - (y0 + y1) / 2 * k, k)
+    return [(square, DARK)] + move(piece, 500 - (x0 + x1) / 2 * k, 500 - (y0 + y1) / 2 * k, k)
 
 
 def contrast(a, b):
